@@ -46,6 +46,8 @@ def read_gpu_runtime_identity() -> dict[str, Any]:
                 pod_uid = pm.group(1).replace("_", "-")
     except Exception:
         pass
+    if not container_id and pod_uid:
+        container_id = f"pod-{pod_uid}-runtime"
     sup_pid = os.getpid()
     sup_ticks = 0
     try:
