@@ -2942,6 +2942,8 @@ class VideoExecutor:
             return self.processing[record.service].status(video_task_id)
         if record.service == "depth":
             return self.depth.status(video_task_id)
+        if record.service == "world_reconstruct":
+            return self.world_reconstruct.status(video_task_id)
 
         if (
             record.service in LOCAL_H3_SERVICES

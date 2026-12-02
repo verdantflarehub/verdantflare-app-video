@@ -26,6 +26,8 @@ class FakeRecord:
     request: dict[str, Any]
     runtime_task_id: str = ""
     status: str = "queued"
+    runtime_stage: str = ""
+    error: dict[str, Any] | None = None
     service: str = ""
     runtime_version: str = ""
     provider_state: dict[str, Any] = field(default_factory=dict)
@@ -175,7 +177,8 @@ class TestWorldReconstruct(unittest.TestCase):
             upload_fn=lambda pid, path, size, sha: f"cref-{path}",
             commit_revision_fn=lambda pid, m, refs: "rev-0002",
         )
-        self.assertEqual(r3_ok.status, "completed")
+        self.assertEqual(r3_ok.status, "succeeded")
+        self.assertEqual(r3_ok.runtime_stage, "completed")
         self.assertEqual(r3_ok.provider_state["published_revisions"], 1)
         self.assertIn(r3.video_task_id, ex.leases_released)
 
@@ -192,6 +195,65 @@ class TestWorldReconstruct(unittest.TestCase):
         with self.assertRaises(wr.WorldReconstructError) as ctx:
             stub.run({})
         self.assertEqual(ctx.exception.code, "ENGINE_ROUTE_NOT_ENABLED_IN_PHASE1")
+
+    def test_submit_runtime_failure_marks_failed_and_releases_lease(self) -> None:
+        class FailingEngine(wr.ReconstructEngine):
+            route = "route_a_worldmirror2"
+
+            def run(self, payload, *, headers=None):
+                raise wr.WorldReconstructError("RECONSTRUCT_RUNTIME_ERROR", "boom", 500)
+
+        ex = FakeExecutor()
+        ctrl = wr.WorldReconstructExecutor(ex, engine=FailingEngine())
+        with self.assertRaises(wr.WorldReconstructError):
+            ctrl.submit(
+                project_id="proj-1",
+                idempotency_key="idem-fail",
+                priors_bundle_sha256="a" * 64,
+                lookdev_bundle_sha256="b" * 64,
+                input_dir="/tmp/inputs",
+            )
+        rec = ex.tasks.find_idempotency("proj-1", "idem-fail")
+        self.assertEqual(rec.status, "failed")
+        self.assertEqual(rec.runtime_stage, "engine_failed")
+        self.assertEqual(rec.error["code"], "RECONSTRUCT_RUNTIME_ERROR")
+        self.assertIn(rec.video_task_id, ex.leases_released)
+
+    def test_submit_success_with_deferred_release_stays_succeeded(self) -> None:
+        class OkEngine(wr.ReconstructEngine):
+            route = "route_a_worldmirror2"
+
+            def run(self, payload, *, headers=None):
+                return {"task_id": "wr-1", "worker_settled": True, "gpu_epoch": 1, "result": {"ok": True}}
+
+        class FlakyReleaseScheduler:
+            enabled = True
+
+            def release(self, *args, **kwargs):
+                raise RuntimeError("worker_still_holding_vram")
+
+        ex = FakeExecutor()
+        ex.scheduler = FlakyReleaseScheduler()
+
+        def grant_with_lease(record, service, runtime_url, bind_immediately=True):
+            pstate = dict(record.provider_state or {})
+            pstate["_gpu_lease"] = {"lease_id": "lease-1", "fencing_token": 7, "version": 2}
+            record = ex.tasks.update(record, provider_state=pstate)
+            return True, record, {"X-Grant": "ok"}
+
+        ex.acquire_scheduler_grant = grant_with_lease
+        ctrl = wr.WorldReconstructExecutor(ex, engine=OkEngine())
+        rec = ctrl.submit(
+            project_id="proj-1",
+            idempotency_key="idem-ok",
+            priors_bundle_sha256="a" * 64,
+            lookdev_bundle_sha256="b" * 64,
+            input_dir="/tmp/inputs",
+        )
+        self.assertEqual(rec.status, "succeeded")
+        self.assertEqual(rec.runtime_stage, "completed")
+        self.assertIn("worker_still_holding_vram", rec.provider_state["scheduler_release_deferred"])
+        self.assertEqual(ctrl.status(rec.video_task_id).status, "succeeded")
 
 
 if __name__ == "__main__":

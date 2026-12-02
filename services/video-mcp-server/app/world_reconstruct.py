@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 from abc import ABC, abstractmethod
@@ -270,7 +271,31 @@ class WorldReconstructExecutor:
                 runtime_payload["input_dir"] = input_dir
             if input_images_b64:
                 runtime_payload["input_images_b64"] = input_images_b64
-            runtime_resp = self.engine.run(runtime_payload, headers=grant_headers)
+            try:
+                runtime_resp = self.engine.run(runtime_payload, headers=grant_headers)
+            except Exception as exc:
+                pstate = dict(record.provider_state or {})
+                pstate["gpu_dispatched"] = True
+                pstate["worker_settled"] = True
+                record = self.tasks.update(
+                    record,
+                    status="failed",
+                    runtime_stage="engine_failed",
+                    error={
+                        "code": str(getattr(exc, "code", None) or "RECONSTRUCT_RUNTIME_ERROR"),
+                        "message": str(exc)[:500],
+                    },
+                    provider_state=pstate,
+                )
+                try:
+                    self.executor.maybe_release_scheduler_lease(record)
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Failed to release GPU lease after world_reconstruct error for %s",
+                        record.video_task_id,
+                        exc_info=True,
+                    )
+                raise
             pstate = dict(record.provider_state or {})
             pstate["gpu_dispatched"] = True
             pstate["worker_settled"] = bool(runtime_resp.get("worker_settled", True))
@@ -281,7 +306,8 @@ class WorldReconstructExecutor:
             pstate["runtime_result"] = runtime_resp.get("result")
             record = self.tasks.update(
                 record,
-                status="completed",
+                status="succeeded",
+                runtime_stage="completed",
                 runtime_task_id=str(runtime_resp.get("task_id") or record.runtime_task_id),
                 provider_state=pstate,
             )
@@ -292,19 +318,41 @@ class WorldReconstructExecutor:
                 and isinstance(lease_doc, dict)
                 and lease_doc.get("lease_id")
             ):
-                rel_receipt = self.executor.scheduler.release(
-                    str(lease_doc["lease_id"]),
-                    fencing_token=int(lease_doc.get("fencing_token") or 0),
-                    worker_settled=True,
-                    reclaim_mode="epoch_unload",
-                    reclaim_proof=pstate.get("reclaim_proof"),
-                    current_identity=pstate.get("runtime_identity") or pstate.get("_gpu_target_identity"),
-                    gpu_epoch=int(pstate.get("gpu_epoch") or 0),
-                    expected_version=int(lease_doc.get("version") or 0),
-                )
-                pstate["_gpu_lease_released"] = True
-                pstate["scheduler_release_receipt"] = dict(rel_receipt) if isinstance(rel_receipt, dict) else rel_receipt
+                try:
+                    rel_receipt = self.executor.scheduler.release(
+                        str(lease_doc["lease_id"]),
+                        fencing_token=int(lease_doc.get("fencing_token") or 0),
+                        worker_settled=True,
+                        reclaim_mode="epoch_unload",
+                        reclaim_proof=pstate.get("reclaim_proof"),
+                        current_identity=pstate.get("runtime_identity") or pstate.get("_gpu_target_identity"),
+                        gpu_epoch=int(pstate.get("gpu_epoch") or 0),
+                        expected_version=int(lease_doc.get("version") or 0),
+                    )
+                    pstate["_gpu_lease_released"] = True
+                    pstate["scheduler_release_receipt"] = dict(rel_receipt) if isinstance(rel_receipt, dict) else rel_receipt
+                except Exception as rel_exc:
+                    logging.getLogger(__name__).warning(
+                        "Deferred GPU lease release for world_reconstruct %s (%s): %s",
+                        record.video_task_id,
+                        lease_doc.get("lease_id"),
+                        rel_exc,
+                    )
+                    pstate["scheduler_release_deferred"] = str(rel_exc)[:500]
                 record = self.tasks.update(record, provider_state=pstate)
+        return record
+
+    def status(self, video_task_id: str) -> Any:
+        """Dashboard/executor status hook: reconcile expired admission or return persisted record."""
+        record = self.tasks.get(video_task_id) if hasattr(self.tasks, "get") else self.tasks._records.get(video_task_id)
+        if record is None:
+            raise WorldReconstructError("TASK_NOT_FOUND", f"task not found: {video_task_id}", 404)
+        if (
+            record.status == "queued"
+            and (record.error or {}).get("code") == "gpu_admission_reconciliation_required"
+            and hasattr(self.executor, "reconcile_expired_scheduler_admission")
+        ):
+            return self.executor.reconcile_expired_scheduler_admission(record)
         return record
 
     def get_scoped(self, video_task_id: str, *, project_id: str) -> Any:
@@ -361,6 +409,6 @@ class WorldReconstructExecutor:
         pstate["published_revisions"] = 1
         pstate["revision_id"] = revision_id
         pstate["package_summary"] = summary
-        updated = self.tasks.update(record, status="completed", provider_state=pstate)
+        updated = self.tasks.update(record, status="succeeded", runtime_stage="completed", provider_state=pstate)
         self.executor.maybe_release_scheduler_lease(updated)
         return updated
