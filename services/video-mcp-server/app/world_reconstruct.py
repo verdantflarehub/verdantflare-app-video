@@ -241,8 +241,7 @@ class WorldReconstructExecutor:
             record,
             service=self.service,
             runtime_version=ver,
-            runtime_task_id=record.video_task_id,
-            provider_state={"owner": "verdantflare-app-video", "worker_settled": False, "published_revisions": 0},
+            provider_state={"owner": "verdantflare-app-video", "published_revisions": 0},
         )
         grant_headers: dict[str, str] = {}
         if getattr(self.executor, "scheduler", None) and self.executor.scheduler.enabled:
@@ -259,7 +258,14 @@ class WorldReconstructExecutor:
                 pstate["scheduler_acquire_receipt"] = dict(pstate["_gpu_lease"])
                 record = self.tasks.update(record, provider_state=pstate)
 
-        record = self.tasks.update(record, status="running")
+        pstate = dict(record.provider_state or {})
+        pstate["worker_settled"] = False
+        record = self.tasks.update(
+            record,
+            status="running",
+            runtime_task_id=record.video_task_id,
+            provider_state=pstate,
+        )
 
         if input_dir or input_images_b64:
             runtime_payload: dict[str, Any] = {
@@ -353,6 +359,26 @@ class WorldReconstructExecutor:
             and hasattr(self.executor, "reconcile_expired_scheduler_admission")
         ):
             return self.executor.reconcile_expired_scheduler_admission(record)
+        if (
+            record.status == "running"
+            and getattr(self.executor, "scheduler", None)
+            and self.executor.scheduler.enabled
+            and hasattr(self.executor.scheduler, "get_lease")
+            and hasattr(self.executor, "reconcile_expired_scheduler_admission")
+        ):
+            pstate = dict(record.provider_state or {})
+            lease = pstate.get("_gpu_lease")
+            lease_id = str(lease.get("lease_id") or "").strip() if isinstance(lease, dict) else ""
+            if lease_id:
+                try:
+                    refreshed = self.executor.scheduler.get_lease(lease_id)
+                except Exception:
+                    refreshed = None
+                if isinstance(refreshed, dict) and refreshed.get("state") in {"expired", "revoked"}:
+                    pstate["_gpu_lease"] = dict(refreshed)
+                    pstate["lease_state"] = str(refreshed.get("state"))
+                    record = self.tasks.update(record, provider_state=pstate)
+                    return self.executor.reconcile_expired_scheduler_admission(record)
         return record
 
     def get_scoped(self, video_task_id: str, *, project_id: str) -> Any:

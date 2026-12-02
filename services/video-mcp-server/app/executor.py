@@ -359,6 +359,8 @@ class VideoExecutor:
             tok = os.environ.get("VIDEO_DEPTH_RUNTIME_TOKEN", "").strip()
             hdrs = {"Authorization": f"Bearer {tok}"} if tok else {}
             return self.depth.url, hdrs
+        if service == "world_reconstruct":
+            return self.world_reconstruct.url, {}
         route = self._record_route(record) if record is not None else None
         url, hdrs, _, _ = self.runtime(route)
         if record is not None and record.runtime_endpoint:
@@ -588,6 +590,11 @@ class VideoExecutor:
             except (httpx.HTTPError, ValueError, TypeError, AttributeError):
                 return "runtime_unreachable", "", None
 
+        if record.service == "world_reconstruct":
+            # world-reconstruct runs synchronously on /v1/reconstruct and exposes
+            # active work via /health; delegate acceptance/replacement checks there.
+            return "not_found", "", None
+
         if record.runtime_task_id:
             try:
                 resp = self.client.get(
@@ -808,7 +815,11 @@ class VideoExecutor:
         bound_ident = self._bound_lease_identity(lease)
         container_replaced = self._is_bound_container_replaced(bound_ident, live_ident)
         if container_replaced:
-            if pstate.get("worker_settled") is False and str(lease.get("blocking_reason") or "") != "reconciled_terminated":
+            if (
+                record.service != "world_reconstruct"
+                and pstate.get("worker_settled") is False
+                and str(lease.get("blocking_reason") or "") != "reconciled_terminated"
+            ):
                 return self._hold_admission_reconciliation(
                     record, "previous_worker_unsettled", container_check="replaced"
                 )

@@ -149,7 +149,7 @@ def _is_cleanup_unknown_record(
 def task_channel(record):
     route = record.request.get("route") or record.runtime_route or record.service
     local = {"h3", "h3-sol", "h3-vdn", "h3-fasth3", "h3-singularity", "minimax-h3-sol-ref2va",
-             "h3-character-swap", "h3-regenerate-2k", "h3-latent-upscale", "sr", "interpolate", "regenerate_2k", "character_swap", "lipsync", "depth", "comfyui", "local"}
+             "h3-character-swap", "h3-regenerate-2k", "h3-latent-upscale", "sr", "interpolate", "regenerate_2k", "character_swap", "lipsync", "depth", "world_reconstruct", "route_a_worldmirror2", "comfyui", "local"}
     return "local" if route in local else route or "unknown"
 
 
@@ -160,6 +160,10 @@ def channel_label(channel):
 
 def task_presentation(record, catalog=None):
     """UI labels only: keep provider identifiers and stored requests unchanged."""
+    if record.service == "world_reconstruct":
+        return {"is_generation": True, "channel_id": "local", "channel_label": "本地",
+                "channel_icon": "local", "model_label": "WorldMirror 2.0",
+                "generation_code": "3D", "generation_label": "3D 场景重建（WorldMirror 2.0）"}
     if record.service == "lipsync":
         label = next((model.get("display_name") for channel in (catalog or {}).get("channels", [])
                       if channel.get("id") == "local" for model in channel.get("models", [])
@@ -267,6 +271,7 @@ def public_task(record, store=None, ratings_store=None, catalog=None, *, naming=
             "lipsync": "latentsync-1.6",
             "depth": "video-depth-anything",
             "h3-latent-upscale": "h3-latent-upscaler",
+            "world_reconstruct": "worldmirror-2.0",
         }.get(record.service)
     if naming is None:
         naming = titles.project(store, record) if store is not None else {'title': titles.fallback(record), 'title_source': 'fallback', 'title_revision': 0, 'title_updated_at': None}
@@ -584,7 +589,7 @@ class Dashboard:
         errors = 0
         for record in self.records():
             channel_pending = record.service == 'fal' and self.executor.fal._channel_record(record)
-            if record.status in {"queued", "running"} and (record.runtime_task_id or channel_pending or record.service in {"depth", "sr", "interpolate", "regenerate_2k", "h3-fasth3", "h3-singularity", "grok", "google", "google-flow", "higgsfield", "comfyui"}):
+            if record.status in {"queued", "running"} and (record.runtime_task_id or channel_pending or record.service in {"depth", "sr", "interpolate", "regenerate_2k", "world_reconstruct", "h3-fasth3", "h3-singularity", "grok", "google", "google-flow", "higgsfield", "comfyui"}):
                 try:
                     self.executor.status(record.video_task_id)
                 except (ExecutionError, OSError, ValueError):
@@ -603,7 +608,7 @@ class Dashboard:
                 isinstance(pstate.get("_gpu_lease"), dict) or bool(pstate.get("waiting_reason"))
             ):
                 continue
-            if record.status == "queued" and not record.runtime_task_id and record.service not in {"depth", "sr", "interpolate", "regenerate_2k", "grok", "google", "google-flow", "higgsfield", "comfyui"}:
+            if record.status == "queued" and not record.runtime_task_id and record.service not in {"depth", "sr", "interpolate", "regenerate_2k", "world_reconstruct", "grok", "google", "google-flow", "higgsfield", "comfyui"}:
                 self.executor.tasks.update(record, status="queued" if record.service in {"h3-fasth3", "h3-singularity"} else "failed", error={
                     "code": "submission_unconfirmed",
                     "message": "Submission interrupted; do not resubmit automatically"})

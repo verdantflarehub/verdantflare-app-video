@@ -9,7 +9,8 @@ import unicodedata
 PROVIDED_TITLE = ContextVar('video_provided_title', default=None)
 OPERATIONS = {'interpolate': '视频补帧', 'sr': '视频超分', 'depth': '深度视频',
               'character_swap': '视频角色替换', 'lipsync': '视频口型同步',
-              'regenerate_2k': '2K 潜空间重生成', 'h3-latent-upscale': '视频超分'}
+              'regenerate_2k': '2K 潜空间重生成', 'h3-latent-upscale': '视频超分',
+              'world_reconstruct': '3D 场景重建'}
 
 
 class TitleConflict(RuntimeError):

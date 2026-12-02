@@ -255,6 +255,52 @@ class TestWorldReconstruct(unittest.TestCase):
         self.assertIn("worker_still_holding_vram", rec.provider_state["scheduler_release_deferred"])
         self.assertEqual(ctrl.status(rec.video_task_id).status, "succeeded")
 
+    def test_submit_queued_does_not_preset_runtime_task_id_or_unsettled_worker(self) -> None:
+        ex = FakeExecutor()
+
+        def hold_queued(record, service, runtime_url, bind_immediately=True):
+            return False, record, {}
+
+        ex.acquire_scheduler_grant = hold_queued
+        ctrl = wr.WorldReconstructExecutor(ex)
+        rec = ctrl.submit(
+            project_id="proj-1",
+            idempotency_key="idem-queued-only",
+            priors_bundle_sha256="a" * 64,
+            lookdev_bundle_sha256="b" * 64,
+        )
+        self.assertEqual(rec.status, "queued")
+        self.assertEqual(rec.runtime_task_id, "")
+        self.assertNotIn("worker_settled", rec.provider_state)
+
+    def test_status_reconciles_running_task_when_scheduler_lease_expired(self) -> None:
+        class ExpiredLeaseScheduler:
+            enabled = True
+
+            def get_lease(self, lease_id: str) -> dict[str, Any]:
+                return {"lease_id": lease_id, "state": "expired", "blocking_reason": "queue_ttl_or_pod_expired"}
+
+        ex = FakeExecutor()
+        ex.scheduler = ExpiredLeaseScheduler()
+        reconciled: list[str] = []
+
+        def fake_reconcile(record):
+            reconciled.append(record.video_task_id)
+            return ex.tasks.update(record, status="failed", error={"code": "gpu_admission_expired"})
+
+        ex.reconcile_expired_scheduler_admission = fake_reconcile
+        ctrl = wr.WorldReconstructExecutor(ex)
+        rec = ctrl.submit(
+            project_id="proj-1",
+            idempotency_key="idem-stale-running",
+            priors_bundle_sha256="a" * 64,
+            lookdev_bundle_sha256="b" * 64,
+        )
+        rec.provider_state["_gpu_lease"] = {"lease_id": "lease-stale-1", "state": "leased"}
+        updated = ctrl.status(rec.video_task_id)
+        self.assertEqual(reconciled, [rec.video_task_id])
+        self.assertEqual(updated.status, "failed")
+
 
 if __name__ == "__main__":
     unittest.main()
