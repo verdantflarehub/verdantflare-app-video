@@ -50,7 +50,7 @@ H3_DURATION_TOLERANCE_MS = 1000
 MAX_INLINE_IMAGE_BYTES = 3 * 1024 * 1024
 MODERN_H3_SERVICES = {"h3-fasth3", "h3-singularity"}
 LOCAL_H3_SERVICES = {"h3", "h3-vdn", "h3-sol", *MODERN_H3_SERVICES}
-LOCAL_GPU_SERVICES = LOCAL_H3_SERVICES | {"regenerate_2k", "character_swap", "lipsync", "interpolate", "sr", "depth", "h3-latent-upscale"}
+LOCAL_GPU_SERVICES = LOCAL_H3_SERVICES | {"regenerate_2k", "character_swap", "lipsync", "interpolate", "sr", "depth", "h3-latent-upscale", "world_reconstruct"}
 TERMINAL_TASK_STATUS = {"succeeded", "failed", "cancelled", "canceled"}
 
 
