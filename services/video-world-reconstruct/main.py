@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import base64
 import gc
+import json
+import multiprocessing
 import os
 import re
 import time
@@ -80,15 +82,17 @@ def read_gpu_runtime_identity() -> dict[str, Any]:
     }
 
 
-def _default_worldmirror_runner(req: ReconstructRequest, out_dir: Path) -> dict[str, Any]:
-    """Run real HY-WorldMirror-2.0 forward inference + SPZ v2 compression on RTX 5090."""
+def _worldmirror_worker_proc(req_dict: dict[str, Any], out_dir_str: str, result_file_str: str) -> None:
+    """Isolated spawn child process so CUDA context & 100% VRAM are reclaimed by OS on exit."""
     import sys
     import types
     import torch
     import torch.nn.functional as F
     from spz_encoder import encode_ply_to_spz_v2
 
-    repo_root = os.environ.get("WORLDMIRROR_REPO_ROOT", "/work/hyworld2/repo")
+    req = ReconstructRequest(**req_dict)
+    out_dir = Path(out_dir_str)
+    repo_root = os.environ.get("WORLDMIRROR_REPO_ROOT", "/app/hyworld2_repo")
     weights_root = os.environ.get("WORLDMIRROR_WEIGHTS_ROOT", "/models")
     subfolder = os.environ.get("WORLDMIRROR_SUBFOLDER", "HY-WorldMirror-2.0")
 
@@ -168,7 +172,7 @@ def _default_worldmirror_runner(req: ReconstructRequest, out_dir: Path) -> dict[
     ply_path = res_dir / "gaussians.ply"
     spz_path = out_dir / "scene.spz"
     spz_meta = encode_ply_to_spz_v2(ply_path, spz_path, max_points=req.max_points)
-    return {
+    Path(result_file_str).write_text(json.dumps({
         "engine_version": "HY-WorldMirror-2.0",
         "elapsed_sec": elapsed,
         "peak_vram_mib": peak_vram_mib,
@@ -176,7 +180,26 @@ def _default_worldmirror_runner(req: ReconstructRequest, out_dir: Path) -> dict[
         "spz_bytes": spz_meta["output_spz_bytes"],
         "spz_sha256": spz_meta["sha256"],
         "exported_gaussians": spz_meta["exported_gaussians"],
-    }
+    }), encoding="utf-8")
+
+
+def _default_worldmirror_runner(req: ReconstructRequest, out_dir: Path) -> dict[str, Any]:
+    """Run real HY-WorldMirror-2.0 forward inference in an isolated spawn child process for 0-MiB epoch_unload."""
+    result_file = out_dir / "_worker_result.json"
+    ctx = multiprocessing.get_context("spawn")
+    proc = ctx.Process(
+        target=_worldmirror_worker_proc,
+        args=(req.model_dump(), str(out_dir), str(result_file)),
+    )
+    proc.start()
+    proc.join(timeout=300)
+    if proc.is_alive():
+        proc.kill()
+        proc.join(timeout=10)
+        raise RuntimeError("worldmirror worker process timed out")
+    if proc.exitcode != 0 or not result_file.is_file():
+        raise RuntimeError(f"worldmirror worker process failed with exitcode={proc.exitcode}")
+    return json.loads(result_file.read_text(encoding="utf-8"))
 
 
 def create_app(
