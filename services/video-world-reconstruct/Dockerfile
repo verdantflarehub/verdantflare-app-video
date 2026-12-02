@@ -2,7 +2,7 @@ FROM registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app:video-minimax-h3-fast
 
 WORKDIR /app
 COPY pyproject.toml main.py spz_encoder.py /app/
-RUN pip install --no-cache-dir fastapi uvicorn pydantic plyfile timm trimesh omegaconf einops opencv-python-headless scipy huggingface-hub safetensors && \
+RUN pip install --no-cache-dir fastapi uvicorn pydantic plyfile timm trimesh omegaconf einops opencv-python-headless scipy huggingface-hub safetensors matplotlib imageio && \
     git clone --depth 1 https://github.com/Tencent-Hunyuan/HY-World-2.0.git /app/hyworld2_repo
 
 ENV WORLD_RECONSTRUCT_WORKSPACE=/workspace

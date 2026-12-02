@@ -143,7 +143,6 @@ def _default_worldmirror_runner(req: ReconstructRequest, out_dir: Path) -> dict[
         pipe = WorldMirrorPipeline.from_pretrained(
             "tencent/HY-World-2.0",
             subfolder=subfolder,
-            cache_dir=weights_root,
             enable_bf16=True,
         )
     res_dir = Path(pipe(
