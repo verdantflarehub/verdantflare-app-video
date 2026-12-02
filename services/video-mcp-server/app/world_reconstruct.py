@@ -241,6 +241,15 @@ class WorldReconstructExecutor:
                 return record
         return self.tasks.update(record, status="running")
 
+    def get_scoped(self, video_task_id: str, *, project_id: str) -> Any:
+        """Read task strictly scoped to owning project_id; cross-project access returns 403."""
+        record = self.tasks.get(video_task_id) if hasattr(self.tasks, "get") else self.tasks._records.get(video_task_id)
+        if record is None:
+            raise WorldReconstructError("TASK_NOT_FOUND", f"task not found: {video_task_id}", 404)
+        if record.project_id != project_id:
+            raise WorldReconstructError("PERMISSION_DENIED", "cross-project read denied", 403)
+        return record
+
     def cancel(self, record: Any, *, confirm_worker_settled: Any) -> Any:
         """Cancel running task: MUST confirm worker_settled before releasing GPU lease."""
         settled = bool(confirm_worker_settled(record.video_task_id))

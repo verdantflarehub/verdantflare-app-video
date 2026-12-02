@@ -179,6 +179,14 @@ class TestWorldReconstruct(unittest.TestCase):
         self.assertEqual(r3_ok.provider_state["published_revisions"], 1)
         self.assertIn(r3.video_task_id, ex.leases_released)
 
+        # Project-scoped read succeeds for owner and rejects cross-project identity with 403
+        owned = ctrl.get_scoped(r3_ok.video_task_id, project_id="proj-1")
+        self.assertEqual(owned.video_task_id, r3_ok.video_task_id)
+        with self.assertRaises(wr.WorldReconstructError) as ctx_perm:
+            ctrl.get_scoped(r3_ok.video_task_id, project_id="proj-unauthorized")
+        self.assertEqual(ctx_perm.exception.code, "PERMISSION_DENIED")
+        self.assertEqual(ctx_perm.exception.status, 403)
+
     def test_route_b_stub_interface(self) -> None:
         stub = wr.RouteBProjectionStub()
         with self.assertRaises(wr.WorldReconstructError) as ctx:

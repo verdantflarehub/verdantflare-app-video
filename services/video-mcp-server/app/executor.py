@@ -172,6 +172,8 @@ class VideoExecutor:
         )
         from .depth import DepthExecutor
         self.depth = DepthExecutor(self)
+        from .world_reconstruct import WorldReconstructExecutor
+        self.world_reconstruct = WorldReconstructExecutor(self)
         from .processing import ProcessingExecutor
         self.processing = {name: ProcessingExecutor(self, name) for name in ("sr", "interpolate", "regenerate_2k", "character_swap", "lipsync")}
         from .h3_latent import H3LatentExecutor

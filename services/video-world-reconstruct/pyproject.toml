@@ -1,0 +1,12 @@
+[project]
+name = "video-world-reconstruct"
+version = "0.1.0"
+description = "VerdantFlare 5090 WorldMirror 2.0 3DGS reconstruction internal runtime"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115.0",
+  "uvicorn>=0.32.0",
+  "pydantic>=2.9.0",
+  "plyfile>=1.1.0",
+  "numpy>=1.26.0",
+]
