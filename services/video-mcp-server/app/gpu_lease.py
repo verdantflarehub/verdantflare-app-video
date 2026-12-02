@@ -47,6 +47,7 @@ SCHEDULER_CONSUMER_SPECS: dict[str, dict[str, object]] = {
     "interpolate": {"consumer_kind": "rife", "stage_id": "postprocess_rife", "reclaim_mode": "warm_idle_settled"},
     "sr": {"consumer_kind": "sr", "stage_id": "sr", "reclaim_mode": "warm_idle_settled"},
     "depth": {"consumer_kind": "depth", "stage_id": "depth", "reclaim_mode": "warm_idle_settled"},
+    "world_reconstruct": {"consumer_kind": "world_reconstruct", "stage_id": "world_reconstruct", "reclaim_mode": "epoch_unload"},
 }
 
 
