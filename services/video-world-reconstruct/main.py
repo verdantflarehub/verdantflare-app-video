@@ -4,9 +4,10 @@ from __future__ import annotations
 import base64
 import gc
 import json
-import multiprocessing
 import os
 import re
+import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -184,21 +185,25 @@ def _worldmirror_worker_proc(req_dict: dict[str, Any], out_dir_str: str, result_
 
 
 def _default_worldmirror_runner(req: ReconstructRequest, out_dir: Path) -> dict[str, Any]:
-    """Run real HY-WorldMirror-2.0 forward inference in an isolated spawn child process for 0-MiB epoch_unload."""
+    """Run real HY-WorldMirror-2.0 forward inference in an isolated subprocess (no resource_tracker child) for 0-MiB epoch_unload."""
+    req_file = out_dir / "_worker_req.json"
     result_file = out_dir / "_worker_result.json"
-    ctx = multiprocessing.get_context("spawn")
-    proc = ctx.Process(
-        target=_worldmirror_worker_proc,
-        args=(req.model_dump(), str(out_dir), str(result_file)),
-    )
-    proc.start()
-    proc.join(timeout=300)
-    if proc.is_alive():
-        proc.kill()
-        proc.join(timeout=10)
-        raise RuntimeError("worldmirror worker process timed out")
-    if proc.exitcode != 0 or not result_file.is_file():
-        raise RuntimeError(f"worldmirror worker process failed with exitcode={proc.exitcode}")
+    req_file.write_text(json.dumps(req.model_dump()), encoding="utf-8")
+    cmd = [
+        sys.executable,
+        "-c",
+        (
+            "import json, sys; from pathlib import Path; "
+            "from main import _worldmirror_worker_proc; "
+            "_worldmirror_worker_proc(json.loads(Path(sys.argv[1]).read_text()), sys.argv[2], sys.argv[3])"
+        ),
+        str(req_file),
+        str(out_dir),
+        str(result_file),
+    ]
+    proc = subprocess.run(cmd, timeout=300, check=False)
+    if proc.returncode != 0 or not result_file.is_file():
+        raise RuntimeError(f"worldmirror worker subprocess failed with exitcode={proc.returncode}")
     return json.loads(result_file.read_text(encoding="utf-8"))
 
 
