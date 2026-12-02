@@ -97,11 +97,11 @@ const taskStatusLabel = (task) => {
 };
 const generationTimeHint = "按服务端确认 Higgsfield 完成的时间计算；官方 CLI 未提供精确完成时间。";
 // Display metadata is shared by the list and detail API; raw IDs stay in task records.
-const generationServices = new Set(["h3", "h3-sol", "h3-vdn", "h3-fasth3", "h3-singularity", "regenerate_2k", "character_swap", "lipsync", "fal", "grok", "google", "google-flow", "higgsfield"]);
-const localProcessingServices = new Set(["h3-latent-upscale", "sr", "interpolate", "depth"]);
+const generationServices = new Set(["h3", "h3-sol", "h3-vdn", "h3-fasth3", "h3-singularity", "regenerate_2k", "character_swap", "lipsync", "world_reconstruct", "fal", "grok", "google", "google-flow", "higgsfield"]);
+const localProcessingServices = new Set(["h3-latent-upscale", "sr", "interpolate", "depth", "world_reconstruct"]);
 const serviceDisplayNames = {
   "h3-latent-upscale": "H3 Latent Upscaler", sr: "Video Super Resolution",
-  interpolate: "Frame Interpolation", regenerate_2k: "H3 Regenerate 2K", character_swap: "H3-Character-Swap", lipsync: "LatentSync 1.6", depth: "Depth Anything",
+  interpolate: "Frame Interpolation", regenerate_2k: "H3 Regenerate 2K", character_swap: "H3-Character-Swap", lipsync: "LatentSync 1.6", depth: "Depth Anything", world_reconstruct: "WorldMirror 2.0",
 };
 const taskModel = (task) => generationServices.has(task.service) ? task.presentation?.model_label || "未记录模型" : "";
 const taskRoute = (task) =>
@@ -145,6 +145,7 @@ const taskOperation = (task) =>
     sr: "视频超分",
     interpolate: "视频补帧",
     depth: "深度视频",
+    world_reconstruct: "3D 场景重建（WorldMirror 2.0）",
   })[task.service] || "视频处理";
 const taskService = (task) => serviceDisplayNames[task.service] || "";
 const taskIdentity = (task) => {
@@ -155,9 +156,11 @@ const taskIdentity = (task) => {
   return `<div class="task-identity generation-identity" title="${escapeHTML(taskOperation(task))} × ${escapeHTML(route)}"><strong class="identity-model">${escapeHTML(taskOperation(task))}</strong><span class="identity-separator" aria-hidden="true">×</span><strong class="identity-channel">${channelLogo(task)}${escapeHTML(route)}</strong></div>`;
 };
 const taskPrompt = (task) =>
-  generationServices.has(task.service)
-    ? task.prompt || "未提供提示词"
-    : taskOperation(task);
+  task.service === "world_reconstruct"
+    ? task.prompt || taskOperation(task)
+    : generationServices.has(task.service)
+      ? task.prompt || "未提供提示词"
+      : taskOperation(task);
 const taskResolution = (task) => {
   if (task.resolution) return task.resolution;
   const h = Number(task.media?.height || 0), w = Number(task.media?.width || 0);
