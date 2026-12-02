@@ -329,6 +329,12 @@ test('regenerate_2k and 2K proportional grid dimensions render VSR2VA badge and 
   }
   assert.equal(app.run(`taskResolution({ service: 'regenerate_2k' })`), '2K');
   assert.equal(app.run(`taskResolution({ service: 'h3-singularity', media: { width: 1344, height: 768 } })`), '768p');
+  assert.equal(app.run(`taskResolution({ service: 'h3-fasth3', media: { width: 1536, height: 672 } })`), '768p');
+  assert.equal(app.run(`taskResolution({ service: 'h3-singularity', media: { width: 672, height: 1536 } })`), '768p');
+  assert.equal(app.run(`taskResolution({ service: 'h3-fasth3', media: { width: 1600, height: 640 } })`), '768p');
+  assert.equal(app.run(`taskResolution({ service: 'h3-fasth3', media: { width: 2560, height: 1120 } })`), '2K');
+  assert.equal(app.run(`taskResolution({ service: 'fal', media: { width: 1120, height: 480 } })`), '480p');
+  assert.equal(app.run(`taskResolution({ service: 'higgsfield', media: { width: 1680, height: 720 } })`), '720p');
 
   const identityHtml = app.run(`taskIdentity({
     service: 'regenerate_2k',
