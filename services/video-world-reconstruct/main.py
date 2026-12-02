@@ -83,6 +83,11 @@ def _default_worldmirror_runner(req: ReconstructRequest, out_dir: Path) -> dict[
     ))
     elapsed = round(time.perf_counter() - t0, 3)
     peak_vram_mib = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 2)
+    # Release model & CUDA allocator cache immediately (epoch_unload hygiene)
+    import gc
+    del pipe
+    gc.collect()
+    torch.cuda.empty_cache()
     ply_path = res_dir / "gaussians.ply"
     spz_path = out_dir / "scene.spz"
     spz_meta = encode_ply_to_spz_v2(ply_path, spz_path, max_points=req.max_points)
