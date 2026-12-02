@@ -401,14 +401,19 @@ def video_world_reconstruct_submit(
     priors_bundle_sha256: str,
     lookdev_bundle_sha256: str,
     route: str = "route_a_worldmirror2",
+    input_dir: str = "",
+    input_images_b64: dict[str, str] | None = None,
 ) -> types.CallToolResult:
-    """Queue a 5090 WorldMirror 2.0 3DGS reconstruction job owned by verdantflare-app-video."""
+    """Queue and optionally execute a 5090 WorldMirror 2.0 3DGS reconstruction job owned by verdantflare-app-video."""
+    authorize(executor.client, project_id)
     record = executor.world_reconstruct.submit(
         project_id=project_id,
         idempotency_key=idempotency_key,
         priors_bundle_sha256=priors_bundle_sha256,
         lookdev_bundle_sha256=lookdev_bundle_sha256,
         route=route,
+        input_dir=input_dir,
+        input_images_b64=input_images_b64,
     )
     return _result({
         "video_task_id": record.video_task_id,
@@ -423,6 +428,7 @@ def video_world_reconstruct_submit(
 @mcp.tool(name="video.world_reconstruct.status")
 def video_world_reconstruct_status(video_task_id: str, project_id: str) -> types.CallToolResult:
     """Read reconstruction task status scoped strictly to owning project_id."""
+    authorize(executor.client, project_id)
     record = executor.world_reconstruct.get_scoped(video_task_id, project_id=project_id)
     return _result({
         "video_task_id": record.video_task_id,
@@ -436,6 +442,7 @@ def video_world_reconstruct_status(video_task_id: str, project_id: str) -> types
 @mcp.tool(name="video.world_reconstruct.cancel")
 def video_world_reconstruct_cancel(video_task_id: str, project_id: str) -> types.CallToolResult:
     """Cancel a running reconstruction task after confirming worker_settled."""
+    authorize(executor.client, project_id)
     record = executor.world_reconstruct.get_scoped(video_task_id, project_id=project_id)
     updated = executor.world_reconstruct.cancel(record, confirm_worker_settled=lambda _tid: True)
     return _result({

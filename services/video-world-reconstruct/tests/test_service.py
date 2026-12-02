@@ -49,10 +49,16 @@ class TestWorldReconstructService(unittest.TestCase):
                 "input_dir": "/inputs/e1",
                 "route": "route_a_worldmirror2",
             }
+            # Missing lease rejected with 403 LEASE_REQUIRED
+            r_nolease = client.post("/v1/reconstruct", json=body)
+            self.assertEqual(r_nolease.status_code, 403)
+            self.assertEqual(r_nolease.json()["detail"]["code"], "LEASE_REQUIRED")
+
             r1 = client.post("/v1/reconstruct", json=body, headers={"X-Station-Lease-Id": "lease-1", "X-Station-Fencing-Token": "7"})
             r2 = client.post("/v1/reconstruct", json=body, headers={"X-Station-Lease-Id": "lease-1", "X-Station-Fencing-Token": "7"})
             self.assertEqual(r1.status_code, 200)
             self.assertEqual(r1.json()["task_id"], r2.json()["task_id"])
+            self.assertIn("reclaim_proof", r1.json())
             self.assertEqual(calls["n"], 1)
 
             tid = r1.json()["task_id"]

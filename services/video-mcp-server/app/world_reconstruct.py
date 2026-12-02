@@ -31,7 +31,7 @@ class ReconstructEngine(ABC):
     route: str = ""
 
     @abstractmethod
-    def run(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def run(self, payload: dict[str, Any], *, headers: dict[str, str] | None = None) -> dict[str, Any]:
         raise NotImplementedError
 
 
@@ -44,12 +44,19 @@ class RouteAWorldMirror2Engine(ReconstructEngine):
         self.runtime_url = runtime_url.rstrip("/")
         self.client = client
 
-    def run(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def run(self, payload: dict[str, Any], *, headers: dict[str, str] | None = None) -> dict[str, Any]:
         if self.client is None:
             raise WorldReconstructError("UPSTREAM_UNAVAILABLE", "world-reconstruct HTTP client is not configured", 503)
-        resp = self.client.post(f"{self.runtime_url}/v1/reconstruct", json=payload)
+        resp = self.client.post(f"{self.runtime_url}/v1/reconstruct", json=payload, headers=headers or {}, timeout=300)
         if resp.status_code >= 400:
-            raise WorldReconstructError("RECONSTRUCT_RUNTIME_ERROR", f"runtime returned HTTP {resp.status_code}", 502)
+            code = "RECONSTRUCT_RUNTIME_ERROR"
+            try:
+                detail = resp.json().get("detail")
+                if isinstance(detail, dict) and detail.get("code"):
+                    code = str(detail["code"])
+            except Exception:
+                pass
+            raise WorldReconstructError(code, f"runtime returned HTTP {resp.status_code}: {resp.text[:300]}", resp.status_code)
         return resp.json()
 
 
@@ -58,7 +65,7 @@ class RouteBProjectionStub(ReconstructEngine):
 
     route = "route_b_projection_stub"
 
-    def run(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def run(self, payload: dict[str, Any], *, headers: dict[str, str] | None = None) -> dict[str, Any]:
         raise WorldReconstructError(
             "ENGINE_ROUTE_NOT_ENABLED_IN_PHASE1",
             "Route B multi-view projection engine is reserved as an interface slot in Phase 1",
@@ -196,9 +203,15 @@ class WorldReconstructExecutor:
         lookdev_bundle_sha256: str,
         route: str = "route_a_worldmirror2",
         engine_version: str | None = None,
+        input_dir: str = "",
+        input_images_b64: dict[str, str] | None = None,
     ) -> Any:
         if not project_id or not idempotency_key.strip() or len(idempotency_key) > 128:
             raise WorldReconstructError("INVALID_ARGUMENT", "project_id and idempotency_key are required", 400)
+        if route == "route_b_projection_stub":
+            RouteBProjectionStub().run({"project_id": project_id, "route": route})
+        if route != "route_a_worldmirror2":
+            raise WorldReconstructError("UNSUPPORTED_ENGINE_ROUTE", f"unsupported route: {route!r}", 400)
         ver = engine_version or self.runtime_version
         request = {
             "project_id": project_id,
@@ -230,8 +243,9 @@ class WorldReconstructExecutor:
             runtime_task_id=record.video_task_id,
             provider_state={"owner": "verdantflare-app-video", "worker_settled": False, "published_revisions": 0},
         )
+        grant_headers: dict[str, str] = {}
         if getattr(self.executor, "scheduler", None) and self.executor.scheduler.enabled:
-            sched_ok, record, _grant_headers = self.executor.acquire_scheduler_grant(
+            sched_ok, record, grant_headers = self.executor.acquire_scheduler_grant(
                 record,
                 self.service,
                 runtime_url=self.url,
@@ -239,7 +253,59 @@ class WorldReconstructExecutor:
             )
             if not sched_ok:
                 return record
-        return self.tasks.update(record, status="running")
+            pstate = dict(record.provider_state or {})
+            if isinstance(pstate.get("_gpu_lease"), dict):
+                pstate["scheduler_acquire_receipt"] = dict(pstate["_gpu_lease"])
+                record = self.tasks.update(record, provider_state=pstate)
+
+        record = self.tasks.update(record, status="running")
+
+        if input_dir or input_images_b64:
+            runtime_payload: dict[str, Any] = {
+                "project_id": project_id,
+                "idempotency_key": idempotency_key,
+                "route": route,
+            }
+            if input_dir:
+                runtime_payload["input_dir"] = input_dir
+            if input_images_b64:
+                runtime_payload["input_images_b64"] = input_images_b64
+            runtime_resp = self.engine.run(runtime_payload, headers=grant_headers)
+            pstate = dict(record.provider_state or {})
+            pstate["gpu_dispatched"] = True
+            pstate["worker_settled"] = bool(runtime_resp.get("worker_settled", True))
+            pstate["runtime_task_id"] = str(runtime_resp.get("task_id") or "")
+            pstate["gpu_epoch"] = int(runtime_resp.get("gpu_epoch") or 0)
+            pstate["reclaim_proof"] = runtime_resp.get("reclaim_proof")
+            pstate["runtime_identity"] = runtime_resp.get("runtime_identity")
+            pstate["runtime_result"] = runtime_resp.get("result")
+            record = self.tasks.update(
+                record,
+                status="completed",
+                runtime_task_id=str(runtime_resp.get("task_id") or record.runtime_task_id),
+                provider_state=pstate,
+            )
+            lease_doc = pstate.get("_gpu_lease")
+            if (
+                getattr(self.executor, "scheduler", None)
+                and self.executor.scheduler.enabled
+                and isinstance(lease_doc, dict)
+                and lease_doc.get("lease_id")
+            ):
+                rel_receipt = self.executor.scheduler.release(
+                    str(lease_doc["lease_id"]),
+                    fencing_token=int(lease_doc.get("fencing_token") or 0),
+                    worker_settled=True,
+                    reclaim_mode="epoch_unload",
+                    reclaim_proof=pstate.get("reclaim_proof"),
+                    current_identity=pstate.get("runtime_identity") or pstate.get("_gpu_target_identity"),
+                    gpu_epoch=int(pstate.get("gpu_epoch") or 0),
+                    expected_version=int(lease_doc.get("version") or 0),
+                )
+                pstate["_gpu_lease_released"] = True
+                pstate["scheduler_release_receipt"] = dict(rel_receipt) if isinstance(rel_receipt, dict) else rel_receipt
+                record = self.tasks.update(record, provider_state=pstate)
+        return record
 
     def get_scoped(self, video_task_id: str, *, project_id: str) -> Any:
         """Read task strictly scoped to owning project_id; cross-project access returns 403."""
