@@ -18,7 +18,8 @@ def encode_ply_to_spz_v2(
     spz_path: Path,
     *,
     fractional_bits: int = 12,
-    max_points: int = 250_000,
+    max_points: int = 1_500_000,
+    opencv_to_gltf_yup: bool = True,
 ) -> dict:
     ply_size = ply_path.stat().st_size
     if ply_size > MAX_INTERMEDIATE_PLY_BYTES:
@@ -34,7 +35,11 @@ def encode_ply_to_spz_v2(
 
     xyz = np.stack([v["x"], v["y"], v["z"]], axis=-1).astype(np.float32)
     op = np.asarray(v["opacity"], dtype=np.float32)
-    alpha = 1.0 / (1.0 + np.exp(-np.clip(op, -20.0, 20.0)))
+    # HY-WorldMirror-2.0 exports linear alpha in [0, 1]; standard 3DGS exports logit opacity.
+    if float(np.min(op)) >= -1e-4 and float(np.max(op)) <= 1.0 + 1e-4:
+        alpha = np.clip(op, 0.0, 1.0)
+    else:
+        alpha = 1.0 / (1.0 + np.exp(-np.clip(op, -20.0, 20.0)))
     alphas_u8 = np.clip(np.round(alpha * 255.0), 0, 255).astype(np.uint8)
 
     fdc = np.stack([v["f_dc_0"], v["f_dc_1"], v["f_dc_2"]], axis=-1).astype(np.float32)
@@ -46,6 +51,19 @@ def encode_ply_to_spz_v2(
     q = np.stack([v["rot_0"], v["rot_1"], v["rot_2"], v["rot_3"]], axis=-1).astype(np.float32)
     q_norm = np.linalg.norm(q, axis=-1, keepdims=True)
     q = np.where(q_norm > 1e-8, q / np.maximum(q_norm, 1e-8), np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+
+    if opencv_to_gltf_yup:
+        # Rotate 180 deg around X axis: OpenCV (+X right, +Y down, +Z forward) -> glTF (+X right, +Y up, -Z forward).
+        # Left-multiply quaternion by q_rx180 = (0, 1, 0, 0):
+        # (0, 1, 0, 0) * (w, x, y, z) = (-x, w, -z, y)
+        xyz[:, 1] *= -1.0
+        xyz[:, 2] *= -1.0
+        w, x, y, z = q[:, 0].copy(), q[:, 1].copy(), q[:, 2].copy(), q[:, 3].copy()
+        q[:, 0] = -x
+        q[:, 1] = w
+        q[:, 2] = -z
+        q[:, 3] = y
+
     q[q[:, 0] < 0] *= -1.0
     rot_u8 = np.clip(np.round(q[:, 1:4] * 127.5 + 127.5), 0, 255).astype(np.uint8)
 
