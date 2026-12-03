@@ -288,6 +288,101 @@ class TestT32VideoPerfHardening(unittest.TestCase):
         older = fresh.model_copy(update={"created_at": (datetime.now(UTC) - timedelta(seconds=90)).isoformat()})
         self.assertEqual(HiggsfieldAdapter._poll_cooldown(older), 3.0)
 
+    def test_50mb_throttled_download_and_byte_counters(self) -> None:
+        """S2: >= 50MB throttled download does not block parallel probe (< 2s) and transfers 1x down + 1x up + 0x readback."""
+        total_bytes = 50 * 1024 * 1024  # 50 MiB
+        chunk_1m = b"V" * (1024 * 1024)
+        header = b"\x00\x00\x00\x18ftypmp42" + b"V" * (1024 * 1024 - 12)
+        h = hashlib.sha256()
+        h.update(header)
+        for _ in range(49):
+            h.update(chunk_1m)
+        sha = h.hexdigest()
+        media = {"mime": "video/mp4", "sha256": sha, "size": total_bytes}
+        rec = _make_record(self.tasks, runtime_stage="collecting")
+        active = [_make_record(self.tasks, runtime_stage="remote_pending") for _ in range(4)]
+
+        down_bytes = 0
+        up_bytes = 0
+        readback_bytes = 0
+        store_id, art_id, ver_id, upload_id = uuid7(), uuid7(), uuid7(), uuid7()
+
+        class _ThrottledStream(httpx.SyncByteStream):
+            def __iter__(self):
+                nonlocal down_bytes
+                for idx in range(50):
+                    blk = header if idx == 0 else chunk_1m
+                    down_bytes += len(blk)
+                    if idx % 10 == 0:
+                        time.sleep(0.04)  # throttled transfer
+                    yield blk
+
+        def upstream_handler(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=_ThrottledStream())
+
+        def artifact_handler(req: httpx.Request) -> httpx.Response:
+            nonlocal up_bytes, readback_bytes
+            p = req.url.path
+            if req.method == "POST" and p == "/v2/artifacts/uploads":
+                return httpx.Response(200, json={"upload_id": upload_id})
+            if req.method == "GET" and p == f"/v2/artifacts/uploads/{upload_id}":
+                return httpx.Response(200, json={"upload_id": upload_id, "state": "prepared"})
+            if req.method == "PUT" and p == f"/v2/artifacts/uploads/{upload_id}/content":
+                for c in req.stream:
+                    up_bytes += len(c)
+                return httpx.Response(200, json={"ok": True})
+            if req.method == "POST" and p == f"/v2/artifacts/uploads/{upload_id}/commit":
+                return httpx.Response(200, json={
+                    "store_id": store_id, "artifact_id": art_id, "version_id": ver_id,
+                    "sha256": sha, "size": total_bytes, "source": source(rec),
+                    "organization_id": ORG, "created_by": USER, "mime": "video/mp4",
+                })
+            if req.method == "GET" and p == f"/v2/artifacts/{ver_id}/content":
+                readback_bytes += total_bytes
+                return httpx.Response(200, content=b"")
+            return httpx.Response(404)
+
+        adapter = mock.MagicMock()
+        adapter.executor.tasks = self.tasks
+        adapter.url = "https://higgs.internal"
+        adapter.headers.return_value = {"Authorization": "Bearer test"}
+        adapter.client = httpx.Client(transport=httpx.MockTransport(upstream_handler))
+        art_transport = httpx.MockTransport(artifact_handler)
+        real_client = httpx.Client
+
+        executor = mock.MagicMock()
+        executor.tasks = self.tasks
+        executor.grok.configured.return_value = False
+        executor.google.configured.return_value = False
+        executor.fal.connected.return_value = False
+        executor.fal._channel_record.return_value = False
+        executor.runtime_url = "http://h3.invalid"
+        executor.sol_url = ""
+        executor.sol_token = ""
+        executor.client.get.side_effect = httpx.ConnectError("skip")
+        executor.status.side_effect = lambda tid, *, defer_collect=False: self.tasks.get(tid)
+
+        def run_real_50mb_collect(tid: str):
+            with mock.patch.dict(os.environ, self.env_base, clear=False), \
+                 mock.patch("app.artifact_output.httpx.Client", side_effect=lambda **kw: real_client(transport=art_transport)):
+                return higgsfield_collect(adapter, self.tasks.get(tid), media)
+
+        executor.collect_media.side_effect = run_real_50mb_collect
+        dash = Dashboard(executor)
+        try:
+            t0 = time.monotonic()
+            dash.sync()  # dispatches 50MB collect to media_executor AND probes 4 active tasks
+            probe_wall = time.monotonic() - t0
+            self.assertLess(probe_wall, 2.0)
+        finally:
+            dash._media_executor.shutdown(wait=True)
+            dash._probe_executor.shutdown(wait=True)
+
+        self.assertEqual(self.tasks.get(rec.video_task_id).status, "succeeded")
+        self.assertEqual(down_bytes, total_bytes)
+        self.assertEqual(up_bytes, total_bytes)
+        self.assertEqual(readback_bytes, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
