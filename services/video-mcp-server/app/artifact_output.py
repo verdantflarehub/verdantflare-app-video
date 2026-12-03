@@ -33,19 +33,48 @@ def validate_media(media):
         raise ValueError("invalid_media_metadata")
 
 
-def publish(tasks, record, path, media):
+class ArtifactContentMismatchError(ValueError):
+    """Raised when Station Artifact PUT /content rejects payload integrity (HTTP 400)."""
+
+
+def _verify_readback_enabled() -> bool:
+    return os.getenv("VIDEO_ARTIFACT_VERIFY_READBACK", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _merge_update(tasks, task_id: str, state_patch: dict | None = None, **fields):
+    """Merge provider_state against latest on-disk record under write lock (M-01)."""
+    with tasks.task_lock(task_id, purpose="write"):
+        latest = tasks.get(task_id)
+        if state_patch is not None:
+            merged_state = {**(latest.provider_state or {}), **state_patch}
+            fields["provider_state"] = merged_state
+        return tasks._update_current(latest, **fields)
+
+
+def publish(tasks, record, path, media, *, preverified: bool = False):
     """Register verified task output using the original durable upload identity."""
     validate_media(media)
     if path.is_symlink():
         raise ValueError("invalid_media_file")
-    state = dict(record.provider_state or {})
-    with path.open("rb") as stream:
-        if path.stat().st_size != media["size"] or hashlib.file_digest(stream, "sha256").hexdigest() != media["sha256"]:
+    if preverified:
+        if path.stat().st_size != media["size"]:
             raise ValueError("media_integrity_failed")
+    else:
+        with path.open("rb") as stream:
+            if path.stat().st_size != media["size"] or hashlib.file_digest(stream, "sha256").hexdigest() != media["sha256"]:
+                raise ValueError("media_integrity_failed")
     # Persist verifiable producer evidence and deterministic write_id before uploading to Artifact.
-    state["produced_media"] = media
-    state.setdefault("artifact_write_id", uuid7())
-    record = tasks.update(record, runtime_stage="collecting", media=media, provider_state=state)
+    latest = tasks.get(record.video_task_id)
+    state = dict(latest.provider_state or {})
+    write_id = state.get("artifact_write_id") or uuid7()
+    record = _merge_update(
+        tasks,
+        record.video_task_id,
+        {"produced_media": media, "artifact_write_id": write_id},
+        runtime_stage="collecting",
+        media=media,
+    )
+    state = dict(record.provider_state or {})
     endpoint = os.getenv("VIDEO_ARTIFACT_SERVICE_URL", "").rstrip("/")
     token = os.getenv("VIDEO_ARTIFACT_SERVICE_TOKEN", "")
     if not endpoint or len(token) < 32:
@@ -61,8 +90,9 @@ def publish(tasks, record, path, media):
                 json={"write_id": state["artifact_write_id"], "source": source(record),
                       "sha256": media["sha256"], "size": media["size"], "mime": "video/mp4"})
             response.raise_for_status()
-            state["artifact_upload_id"] = str(uuid.UUID(response.json()["upload_id"]))
-            record = tasks.update(record, provider_state=state)
+            upload_id = str(uuid.UUID(response.json()["upload_id"]))
+            record = _merge_update(tasks, record.video_task_id, {"artifact_upload_id": upload_id})
+            state = dict(record.provider_state or {})
         upload = endpoint + "/v2/artifacts/uploads/" + state["artifact_upload_id"]
         response = client.get(upload, headers=headers)
         response.raise_for_status()
@@ -73,7 +103,10 @@ def publish(tasks, record, path, media):
             with path.open("rb") as stream:
                 response = client.put(upload + "/content", headers={**headers, "Content-Type": "video/mp4",
                                       "Content-Length": str(media["size"])}, content=stream)
-                response.raise_for_status()
+            if response.status_code == 400:
+                path.unlink(missing_ok=True)
+                raise ArtifactContentMismatchError("artifact_content_mismatch")
+            response.raise_for_status()
         response = client.post(upload + "/commit", headers=headers)
         response.raise_for_status()
         version = response.json()
@@ -86,16 +119,23 @@ def publish(tasks, record, path, media):
             raise ValueError("artifact_receipt_mismatch")
         download = "/v2/artifacts/" + ref["version_id"] + "/content?" + urlencode({
             "store_id": ref["store_id"], "artifact_id": ref["artifact_id"]})
-        digest, size = hashlib.sha256(), 0
-        with client.stream("GET", endpoint + download, headers=headers) as response:
-            response.raise_for_status()
-            for chunk in response.iter_bytes(1024 * 1024):
-                size += len(chunk)
-                if size > media["size"]:
-                    raise ValueError("artifact_readback_mismatch")
-                digest.update(chunk)
-        if size != media["size"] or digest.hexdigest() != media["sha256"]:
-            raise ValueError("artifact_readback_mismatch")
-    state.update(content_ref=ref, download_path=download, next_poll_at=0)
-    return tasks.update(record, status="succeeded", runtime_stage="completed", media=media,
-                                         provider_state=state, error=None)
+        if _verify_readback_enabled():
+            digest, size = hashlib.sha256(), 0
+            with client.stream("GET", endpoint + download, headers=headers) as response:
+                response.raise_for_status()
+                for chunk in response.iter_bytes(1024 * 1024):
+                    size += len(chunk)
+                    if size > media["size"]:
+                        raise ValueError("artifact_readback_mismatch")
+                    digest.update(chunk)
+            if size != media["size"] or digest.hexdigest() != media["sha256"]:
+                raise ValueError("artifact_readback_mismatch")
+    return _merge_update(
+        tasks,
+        record.video_task_id,
+        {"content_ref": ref, "download_path": download, "next_poll_at": 0},
+        status="succeeded",
+        runtime_stage="completed",
+        media=media,
+        error=None,
+    )

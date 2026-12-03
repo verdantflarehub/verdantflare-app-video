@@ -376,6 +376,19 @@ class Dashboard:
         self.services = {"h3": "unknown", "h3-sol": "not_connected", "fal": "not_connected", "mcp": "ready"}
         self.sync_errors = 0
         self.synced_at = None
+        self._health_lock = threading.Lock()
+        self._health_until: float = 0.0
+        self._health_refreshing: bool = False
+        probe_workers = max(4, min(32, int(os.getenv("VIDEO_PROBE_WORKERS", "16"))))
+        media_workers = max(2, min(16, int(os.getenv("VIDEO_MEDIA_WORKERS", "8"))))
+        self._probe_executor = ThreadPoolExecutor(max_workers=probe_workers, thread_name_prefix="vid-probe")
+        self._media_executor = ThreadPoolExecutor(max_workers=media_workers, thread_name_prefix="vid-media")
+        self._in_flight_collect_lock = threading.Lock()
+        self._in_flight_collect: set[str] = set()
+        self._low_freq_reconcile_seconds = max(
+            5.0, min(60.0, float(os.getenv("VIDEO_LOW_FREQ_RECONCILE_SECONDS", "60")))
+        )
+        self._last_low_freq_reconcile_at: float = 0.0
 
     def _get_thumb_lock(self, digest: str) -> threading.Lock:
         with self._thumb_locks_guard:
@@ -571,27 +584,115 @@ class Dashboard:
                 self._records_cache.pop(p, None)
         return sorted(records, key=lambda x: (x.created_at, x.video_task_id), reverse=True)
 
+    def _refresh_runtime_health_bg(self) -> None:
+        try:
+            try:
+                response = self.executor.client.get(f"{self.executor.runtime_url}/health", timeout=5)
+                self.services["h3"] = "ready" if response.is_success else "unavailable"
+            except httpx.HTTPError:
+                self.services["h3"] = "unavailable"
+            if self.executor.sol_url and self.executor.sol_token:
+                try:
+                    response = self.executor.client.get(f"{self.executor.sol_url}/health", timeout=5)
+                    self.services["h3-sol"] = "ready" if response.is_success else "unavailable"
+                except httpx.HTTPError:
+                    self.services["h3-sol"] = "unavailable"
+        finally:
+            with self._health_lock:
+                self._health_until = time.monotonic() + 15.0
+                self._health_refreshing = False
+
+    def _maybe_refresh_runtime_health(self) -> None:
+        now = time.monotonic()
+        should_spawn = False
+        with self._health_lock:
+            if now >= self._health_until and not self._health_refreshing:
+                self._health_refreshing = True
+                should_spawn = True
+        if should_spawn:
+            threading.Thread(
+                target=self._refresh_runtime_health_bg,
+                name="vid-health-probe",
+                daemon=True,
+            ).start()
+
+    def _dispatch_collect(self, video_task_id: str) -> bool:
+        with self._in_flight_collect_lock:
+            if video_task_id in self._in_flight_collect:
+                return False
+            self._in_flight_collect.add(video_task_id)
+
+        def _worker() -> None:
+            try:
+                self.executor.collect_media(video_task_id)
+            except Exception:
+                logging.getLogger(__name__).warning("Background media collect failed for %s", video_task_id)
+            finally:
+                with self._in_flight_collect_lock:
+                    self._in_flight_collect.discard(video_task_id)
+
+        self._media_executor.submit(_worker)
+        return True
+
+    @staticmethod
+    def _is_low_freq_reconcile(record: TaskRecord, *, now_utc: datetime) -> bool:
+        if record.runtime_stage in _CLEANUP_UNKNOWN_STAGES:
+            return True
+        if isinstance(record.error, dict) and record.error.get("code"):
+            return True
+        return _is_cleanup_unknown_record(record, now=now_utc)
+
     def sync(self):
         self.services["grok"] = "configured" if self.executor.grok.configured() and self.executor.grok.enabled else "not_connected"
         self.services["google"] = "configured" if self.executor.google.configured() and self.executor.google.enabled else "not_connected"
         self.services["fal"] = "configured" if self.executor.fal.connected() else "not_connected"
-        try:
-            response = self.executor.client.get(f"{self.executor.runtime_url}/health", timeout=5)
-            self.services["h3"] = "ready" if response.is_success else "unavailable"
-        except httpx.HTTPError:
-            self.services["h3"] = "unavailable"
-        if self.executor.sol_url and self.executor.sol_token:
-            try:
-                response = self.executor.client.get(f"{self.executor.sol_url}/health", timeout=5)
-                self.services["h3-sol"] = "ready" if response.is_success else "unavailable"
-            except httpx.HTTPError:
-                self.services["h3-sol"] = "unavailable"
-        errors = 0
+        self._maybe_refresh_runtime_health()
+
+        now_mono = time.monotonic()
+        now_utc = datetime.now(UTC)
+        run_low_freq = (
+            self._last_low_freq_reconcile_at == 0.0
+            or (now_mono - self._last_low_freq_reconcile_at) >= self._low_freq_reconcile_seconds
+        )
+        if run_low_freq:
+            self._last_low_freq_reconcile_at = now_mono
+
+        probe_targets: list[str] = []
         for record in self.records():
+            if record.status not in {"queued", "running"}:
+                continue
             channel_pending = record.service == 'fal' and self.executor.fal._channel_record(record)
-            if record.status in {"queued", "running"} and (record.runtime_task_id or channel_pending or record.service in {"depth", "sr", "interpolate", "regenerate_2k", "world_reconstruct", "h3-fasth3", "h3-singularity", "grok", "google", "google-flow", "higgsfield", "comfyui"}):
+            if not (record.runtime_task_id or channel_pending or record.service in {"depth", "sr", "interpolate", "regenerate_2k", "world_reconstruct", "h3-fasth3", "h3-singularity", "grok", "google", "google-flow", "higgsfield", "comfyui"}):
+                continue
+            # M-02: Persisted `collecting` tasks bypass status polling and go straight to media_executor (also recovers after restart).
+            if record.runtime_stage == "collecting" and record.service in {"higgsfield", "google-flow", "google", "grok"}:
+                self._dispatch_collect(record.video_task_id)
+                continue
+            # Skip any task currently executing in media_executor.
+            with self._in_flight_collect_lock:
+                if record.video_task_id in self._in_flight_collect:
+                    continue
+            # M-07/M-08: Demote needs_attention / over-window zombies to <= 60s low-frequency reconcile.
+            if self._is_low_freq_reconcile(record, now_utc=now_utc) and not run_low_freq:
+                continue
+            probe_targets.append(record.video_task_id)
+
+        errors = 0
+        if probe_targets:
+            def _probe_one(tid: str) -> TaskRecord | None:
+                return self.executor.status(tid, defer_collect=True)
+
+            futures = [self._probe_executor.submit(_probe_one, tid) for tid in probe_targets]
+            for fut in futures:
                 try:
-                    self.executor.status(record.video_task_id)
+                    updated = fut.result()
+                    if (
+                        updated is not None
+                        and updated.status in {"queued", "running"}
+                        and updated.runtime_stage == "collecting"
+                        and updated.service in {"higgsfield", "google-flow", "google", "grok"}
+                    ):
+                        self._dispatch_collect(updated.video_task_id)
                 except (ExecutionError, OSError, ValueError):
                     errors += 1
         self.sync_errors = errors

@@ -341,7 +341,7 @@ class GoogleVideoAdapter:
     def output_path(self, rec):
         return self.executor.tasks.root / (rec.video_task_id + ".google.mp4")
 
-    def status(self, record):
+    def status(self, record, *, defer_collect: bool = False):
         with self.locked():
             rec = self.executor.tasks.get(record.video_task_id)
             if rec.status in {"succeeded", "failed", "cancelled"}:
@@ -381,7 +381,7 @@ class GoogleVideoAdapter:
                     return self.error(rec, self.call_error(data), terminal=True)
                 if cstate in {"acceptance_unknown", "queued", "in_queue", "in_progress"}:
                     state["poll_count"] = int(state.get("poll_count", 0)) + 1
-                    delay = min(10, 2 ** min(3, state["poll_count"]))
+                    delay = min(3, 2 ** min(2, state["poll_count"]))
                     state["next_poll_at"] = time.time() + delay
                     return self.save(rec, provider_state=state, status="running",
                                      error=self.call_error(data).public() if data.get("error") else None,
@@ -389,7 +389,10 @@ class GoogleVideoAdapter:
                 if cstate != "completed":
                     return self.error(rec, "provider_protocol_error")
                 state.update(next_poll_at=0, progress=100)
-                return self.collect(self.save(rec, runtime_stage="collecting", provider_state=state), state)
+                saved = self.save(rec, runtime_stage="collecting", provider_state=state)
+                if defer_collect:
+                    return saved
+                return self.collect(saved, state)
             except ChannelError as exc:
                 return self.error(rec, exc)
             except (httpx.HTTPError, ValueError, TypeError, KeyError, OSError):
@@ -463,6 +466,13 @@ class GoogleVideoAdapter:
             return self.error(rec, exc, stage="collect_retry")
         except (OSError, ValueError, KeyError, TypeError, StopIteration, ZeroDivisionError, httpx.HTTPError, subprocess.SubprocessError):
             return self.error(rec, "result_collection_failed", stage="collect_retry")
+
+    def collect_media(self, record):
+        with self.locked():
+            rec = self.executor.tasks.get(record.video_task_id)
+            if rec.status in {"succeeded", "failed", "cancelled"}:
+                return rec
+            return self.collect(rec, dict(rec.provider_state or {}))
 
     def result(self, record):
         rec = self.status(record)

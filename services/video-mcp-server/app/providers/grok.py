@@ -282,7 +282,7 @@ class GrokVideoAdapter:
         return self.save(rec, runtime_task_id=identity, runtime_stage="remote_pending",
             dispatched_at=datetime.now(UTC).isoformat(), error=None)
 
-    def status(self, record):
+    def status(self, record, *, defer_collect: bool = False):
         with self.locked():
             rec = self.executor.tasks.get(record.video_task_id)
             if rec.status in {"succeeded", "failed", "cancelled"}:
@@ -300,7 +300,7 @@ class GrokVideoAdapter:
                 except (OSError, ValueError):
                     return self.error(rec, "source_integrity_failed", terminal=True)
             if self.channel_mode:
-                return self._channel_status(rec, state)
+                return self._channel_status(rec, state, defer_collect=defer_collect)
             if not rec.runtime_task_id:
                 return self.error(rec, (rec.error or {}).get("code", "submission_unknown"), stage="submission_unknown", delay=300)
             output = self.output_path(rec)
@@ -326,9 +326,9 @@ class GrokVideoAdapter:
                 status = data["status"]
                 if status == "pending":
                     state["poll_count"] = int(state.get("poll_count", 0)) + 1
-                    delay = min(15, 2 ** min(4, state["poll_count"]))
+                    delay = min(3, 2 ** min(2, state["poll_count"]))
                     if rec.dispatched_at and (datetime.now(UTC)-datetime.fromisoformat(rec.dispatched_at)).total_seconds() > 600:
-                        delay = 60
+                        delay = 15
                     state["next_poll_at"] = time.time() + delay + random.random()
                     progress = data.get("progress")
                     state["progress"] = progress if type(progress) is int and 0 <= progress < 100 else None
@@ -343,11 +343,14 @@ class GrokVideoAdapter:
                 url, _ = self.result_request(url, rec.runtime_task_id)
                 state.update(result_url=url, next_poll_at=0, resolved_model=data.get("model"),
                              usage=data.get("usage"), progress=100)
-                return self.collect(self.save(rec, runtime_stage="collecting", provider_state=state))
+                saved = self.save(rec, runtime_stage="collecting", provider_state=state)
+                if defer_collect:
+                    return saved
+                return self.collect(saved)
             except (httpx.HTTPError, ValueError, TypeError, KeyError, OSError):
                 return self.error(rec, "provider_protocol_error")
 
-    def _channel_status(self, rec, state):
+    def _channel_status(self, rec, state, *, defer_collect: bool = False):
         output = self.output_path(rec)
         if output.exists() and state.get("result_sha256"):
             return self._channel_collect(rec, state)
@@ -368,13 +371,16 @@ class GrokVideoAdapter:
                 return self.error(rec, channel_error(data, source='grok', accepted=accepted), stage='submission_unknown')
             if cstate in {"acceptance_unknown", "queued", "in_queue", "in_progress"}:
                 state["poll_count"] = int(state.get("poll_count", 0)) + 1
-                delay = min(10, 2 ** min(3, state["poll_count"]))
+                delay = min(3, 2 ** min(2, state["poll_count"]))
                 state["next_poll_at"] = time.time() + delay
                 return self.save(rec, provider_state=state, status="running", error=None, runtime_stage="remote_pending")
             if cstate != "completed":
                 return self.error(rec, "provider_protocol_error")
             state.update(next_poll_at=0, progress=100)
-            return self._channel_collect(self.save(rec, runtime_stage="collecting", provider_state=state), state)
+            saved = self.save(rec, runtime_stage="collecting", provider_state=state)
+            if defer_collect:
+                return saved
+            return self._channel_collect(saved, state)
         except ChannelError as exc:
             return self.error(rec, exc)
         except (httpx.HTTPError, ValueError, TypeError, KeyError, OSError):
@@ -526,6 +532,15 @@ class GrokVideoAdapter:
                 "duration_ms": round(float(info["format"]["duration"]) * 1000),
                 "video_codec": video["codec_name"], "audio_codec": audio.get("codec_name"),
                 "audio_channels": audio.get("channels"), "audio_sample_rate": audio.get("sample_rate")}
+
+    def collect_media(self, record):
+        with self.locked():
+            rec = self.executor.tasks.get(record.video_task_id)
+            if rec.status in {"succeeded", "failed", "cancelled"}:
+                return rec
+            if self.channel_mode:
+                return self._channel_collect(rec, dict(rec.provider_state or {}))
+            return self.collect(rec)
 
     def result(self, record):
         rec = self.status(record)

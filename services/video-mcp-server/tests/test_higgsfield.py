@@ -324,7 +324,8 @@ class HiggsfieldTest(unittest.TestCase):
                                             (False, True, "artifact_receipt_mismatch")):
             with self.subTest(expected=expected):
                 record, media, observed, reply = self.artifact_case(corrupt=corrupt, foreign=foreign)
-                with self.artifact_clients(reply):
+                env_patch = {"VIDEO_ARTIFACT_VERIFY_READBACK": "1"} if corrupt else {}
+                with unittest.mock.patch.dict(os.environ, env_patch, clear=False), self.artifact_clients(reply):
                     with self.assertRaisesRegex(ValueError, expected):
                         collect(self.executor.higgsfield, record, media)
                 self.assertNotEqual(self.executor.tasks.get(record.video_task_id).status, "succeeded")

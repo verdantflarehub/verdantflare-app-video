@@ -254,7 +254,7 @@ class GoogleFlowAdapter(MembershipAccess):
                             input_digest=digest, request=request, runtime_task_id="", status="queued",
                             authority=actor, runtime_route=ROUTE, provider_state={"quoted_credits":quote})
 
-    def status(self, record):
+    def status(self, record, *, defer_collect: bool = False):
         tasks = self.executor.tasks
         with tasks.task_lock(record.video_task_id):
             record = tasks.get(record.video_task_id)
@@ -305,10 +305,13 @@ class GoogleFlowAdapter(MembershipAccess):
                     stage = "submission_unknown"
                 elif type(accepted) is not bool or stage not in {"pending","running","failed","succeeded"}:
                     raise ValueError("invalid_gateway_state")
-                record = tasks.update(record,runtime_task_id=identity,runtime_stage=stage,provider_state=state,
+                persisted_stage = "collecting" if (stage == "succeeded" and accepted is True) else stage
+                record = tasks.update(record,runtime_task_id=identity,runtime_stage=persisted_stage,provider_state=state,
                                       status="failed" if stage=="failed" else "running",
                                       error=channel_error(data,source=ROUTE,accepted=accepted).public() if stage=="failed" else None)
                 if stage == "succeeded" and accepted is True:
+                    if defer_collect:
+                        return record
                     from .google_flow_artifact import collect
                     return collect(self,record,headers)
                 return record
@@ -316,6 +319,22 @@ class GoogleFlowAdapter(MembershipAccess):
                 record = tasks.get(record.video_task_id)
                 err = exc if isinstance(exc,ChannelError) else ChannelError("channel_unavailable",source=ROUTE)
                 return tasks.update(record,error=err.public())
+
+    def collect_media(self, record):
+        tasks = self.executor.tasks
+        with tasks.task_lock(record.video_task_id):
+            record = tasks.get(record.video_task_id)
+            if record.status in {"succeeded", "failed", "cancelled"}:
+                return record
+            try:
+                actor = self.authorize(record.project_id, record.authority)
+                headers = self.headers(record.project_id, actor)
+                from .google_flow_artifact import collect
+                return collect(self, record, headers)
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, OSError, PermissionError) as exc:
+                record = tasks.get(record.video_task_id)
+                err = exc if isinstance(exc, ChannelError) else ChannelError("channel_unavailable", source=ROUTE)
+                return tasks.update(record, error=err.public())
 
     def result(self, record):
         from ..executor import ExecutionError

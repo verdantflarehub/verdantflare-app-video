@@ -2930,19 +2930,34 @@ class VideoExecutor:
         updated = self.maybe_release_scheduler_lease(updated)
         return updated
 
+    def collect_media(self, video_task_id: str) -> TaskRecord:
+        """Run heavy media download / Artifact upload outside lightweight status probe pool."""
+        record = self.tasks.get(video_task_id)
+        if record.status in {"succeeded", "failed", "cancelled"}:
+            return record
+        if record.service == "higgsfield":
+            return self.higgsfield.collect_media(record)
+        if record.service == "google-flow":
+            return self.google_flow.collect_media(record)
+        if record.service == "google":
+            return self.google.collect_media(record)
+        if record.service == "grok":
+            return self.grok.collect_media(record)
+        return self.status(video_task_id, defer_collect=False)
+
     @task_serialized
-    def status(self, video_task_id: str) -> TaskRecord:
+    def status(self, video_task_id: str, *, defer_collect: bool = False) -> TaskRecord:
         record = self.tasks.get(video_task_id)
         if record.service == "comfyui":
             return self.comfyui.status(record)
         if record.service == "google-flow":
-            return self.google_flow.status(record)
+            return self.google_flow.status(record, defer_collect=defer_collect)
         if record.service == "higgsfield":
-            return self.higgsfield.status(record)
+            return self.higgsfield.status(record, defer_collect=defer_collect)
         if record.service == "grok":
-            return self.grok.status(record)
+            return self.grok.status(record, defer_collect=defer_collect)
         if record.service == "google":
-            return self.google.status(record)
+            return self.google.status(record, defer_collect=defer_collect)
         if record.service == "fal":
             from .providers.fal import FalError
             try:
