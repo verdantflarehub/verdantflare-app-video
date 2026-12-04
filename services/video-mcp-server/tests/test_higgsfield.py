@@ -450,5 +450,61 @@ class HiggsfieldTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
 
+    def test_minimax_h3_modes_frames_and_mcp_schema(self):
+        from PIL import Image
+        import io
+        from app.server import VIDEO_TOOLS_SCHEMA
+        from jsonschema import Draft202012Validator
+
+        schema = next(t["inputSchema"] for t in VIDEO_TOOLS_SCHEMA if t["name"] == "video.create")
+        caps = next(c for c in self.executor.higgsfield.capabilities() if c["model"] == "minimax_h3")
+        mode_validator = Draft202012Validator(schema["properties"]["mode"])
+        res_validator = Draft202012Validator(schema["properties"]["resolution"])
+        for mode in caps["modes"]:
+            self.assertEqual(list(mode_validator.iter_errors(mode)), [])
+        for res in caps["resolutions"]:
+            self.assertEqual(list(res_validator.iter_errors(res)), [])
+
+        def make_png(color):
+            buf = io.BytesIO()
+            Image.new("RGB", (320, 180), color).save(buf, format="PNG")
+            return buf.getvalue()
+
+        start_asset = self.executor.artifacts.create_from_chunks(project_id=PROJECT, operation="import",
+            filename="start.png", media_type="image/png", chunks=[make_png("blue")])
+        end_asset = self.executor.artifacts.create_from_chunks(project_id=PROJECT, operation="import",
+            filename="end.png", media_type="image/png", chunks=[make_png("green")])
+
+        i2v_req, _ = self.executor.higgsfield.normalize(
+            project_id=PROJECT, model="minimax_h3", prompt="smile", duration_seconds=5, aspect_ratio="16:9",
+            references={"images": [{"artifact_id": start_asset.artifact_id, "purpose": "first_frame"}]})
+        self.assertEqual(i2v_req["mode"], "image_to_video")
+        self.assertEqual(i2v_req["resolution"], "2K")
+        self.assertIsNotNone(i2v_req["source"])
+        self.assertNotIn("end_source", i2v_req)
+
+        fl2v_req, _ = self.executor.higgsfield.normalize(
+            project_id=PROJECT, model="minimax_h3", prompt="open door", duration_seconds=10, aspect_ratio="16:9",
+            references={"images": [
+                {"artifact_id": start_asset.artifact_id, "purpose": "first_frame"},
+                {"artifact_id": end_asset.artifact_id, "purpose": "last_frame"},
+            ]})
+        self.assertEqual(fl2v_req["mode"], "first_last_frame_to_video")
+        self.assertEqual(fl2v_req["resolution"], "2K")
+        payload = self.executor.higgsfield.generation_payload(fl2v_req)
+        self.assertIn("source", payload)
+        self.assertIn("end_source", payload)
+
+        with self.assertRaisesRegex(ValueError, "first_frame_reference_required"):
+            self.executor.higgsfield.normalize(
+                project_id=PROJECT, model="minimax_h3", prompt="end only", duration_seconds=5, aspect_ratio="16:9",
+                references={"images": [{"artifact_id": end_asset.artifact_id, "purpose": "last_frame"}]})
+
+        with self.assertRaisesRegex(ValueError, "unsupported_resolution"):
+            self.executor.higgsfield.normalize(
+                project_id=PROJECT, model="minimax_h3", prompt="sky", duration_seconds=5, aspect_ratio="16:9",
+                resolution="720p", references={})
+
+
 if __name__ == "__main__":
     unittest.main()

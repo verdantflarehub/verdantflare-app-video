@@ -56,17 +56,28 @@ def reference_limits(route, model):
                      formats={'images': ['PNG', 'JPEG', 'WebP'] if max_refs > 0 else [], 'videos': ['MP4'] if max_vrefs > 0 else [], 'audios': []},
                      by_mode=by_mode)
     elif route == 'higgsfield':
-        mixed = model in {'wan3_0', 'seedance_2_5', 'seedance_2_5_draft'}
-        value.update(images=4 if mixed else 0, videos=1 if mixed else 0, audios=0, total=5 if mixed else 0,
-            minimum_total=1 if model == 'seedance_2_5_draft' else 0,
-            max_bytes={'images': 10 * mib if mixed else 0, 'videos': 128 * mib if mixed else 0, 'audios': 0},
-            formats={'images': ['PNG', 'JPEG', 'WebP'] if mixed else [],
-                     'videos': ['MP4'] if mixed else [], 'audios': []})
-        if mixed:
-            value['by_mode'] = {'reference_to_video': {'images': 4, 'videos': 1, 'audios': 0,
-                                                      'total': 5, 'minimum_total': 1}}
-            if model in {'wan3_0', 'seedance_2_5'}:
-                value['by_mode']['text_to_video'] = {'images': 0, 'videos': 0, 'audios': 0, 'total': 0}
+        if model == 'minimax_h3':
+            value.update(images=9, videos=3, audios=0, total=12, minimum_total=0,
+                max_bytes={'images': 10 * mib, 'videos': 128 * mib, 'audios': 0},
+                formats={'images': ['PNG', 'JPEG', 'WebP'], 'videos': ['MP4'], 'audios': []},
+                by_mode={
+                    'text_to_video': {'images': 0, 'videos': 0, 'audios': 0, 'total': 0},
+                    'image_to_video': {'images': 1, 'videos': 0, 'audios': 0, 'total': 1, 'minimum_total': 1},
+                    'first_last_frame_to_video': {'images': 2, 'videos': 0, 'audios': 0, 'total': 2, 'minimum_total': 2},
+                    'reference_to_video': {'images': 9, 'videos': 3, 'audios': 0, 'total': 12, 'minimum_total': 1},
+                })
+        else:
+            mixed = model in {'wan3_0', 'seedance_2_5', 'seedance_2_5_draft'}
+            value.update(images=4 if mixed else 0, videos=1 if mixed else 0, audios=0, total=5 if mixed else 0,
+                minimum_total=1 if model == 'seedance_2_5_draft' else 0,
+                max_bytes={'images': 10 * mib if mixed else 0, 'videos': 128 * mib if mixed else 0, 'audios': 0},
+                formats={'images': ['PNG', 'JPEG', 'WebP'] if mixed else [],
+                         'videos': ['MP4'] if mixed else [], 'audios': []})
+            if mixed:
+                value['by_mode'] = {'reference_to_video': {'images': 4, 'videos': 1, 'audios': 0,
+                                                          'total': 5, 'minimum_total': 1}}
+                if model in {'wan3_0', 'seedance_2_5'}:
+                    value['by_mode']['text_to_video'] = {'images': 0, 'videos': 0, 'audios': 0, 'total': 0}
     return value
 
 
@@ -111,7 +122,7 @@ def effective_route(template, declaration, entry):
         kind: {'type': 'array', 'maxItems': limits[kind]} for kind in ('images', 'videos', 'audios')}}
     value['channel_parameter_schema'] = channel_schema
     value['parameter_schema'] = {'type': 'object', 'properties': effective}
-    value['defaults'] = {'resolution': '480p' if model == 'seedance_2_5_draft' else '720p'}
+    value['defaults'] = {'resolution': '480p' if model == 'seedance_2_5_draft' else '2K' if model == 'minimax_h3' else '720p'}
     if route == 'google-flow':
         from .providers.google_flow import MODEL_SPECS
         value['defaults'] = {'aspect_ratio': '16:9'}

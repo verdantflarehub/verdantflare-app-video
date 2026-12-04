@@ -18,7 +18,7 @@ from ..tasks import TaskConflict
 from ..channel_errors import ChannelError, check_response, channel_error
 
 MODELS = {"grok_video_v15_lite": (2, 15), "seedance_2_5": (4, 15), "wan3_0": (2, 15),
-          "seedance_2_5_draft": (4, 15)}
+          "seedance_2_5_draft": (4, 15), "minimax_h3": (4, 15)}
 RATIOS = {"16:9", "9:16", "4:3", "3:4", "1:1"}
 
 
@@ -49,12 +49,14 @@ class HiggsfieldAdapter(MembershipAccess):
         return [{"route": "higgsfield", "provider": "higgsfield", "model": model,
                  "enabled": self.enabled, "configured": self.configured(), "readiness": "not_checked",
                  "limit_scope": "adapter", "duration_seconds": {"minimum": bounds[0], "maximum": bounds[1]},
-                 "resolutions": (["480p"] if model == "seedance_2_5_draft" else ["480p", "720p"]),
-                 "aspect_ratios": sorted(RATIOS | ({"21:9"} if model in {"seedance_2_5", "seedance_2_5_draft"} else set())),
+                 "resolutions": (["480p"] if model == "seedance_2_5_draft" else ["2K"] if model == "minimax_h3" else ["480p", "720p"]),
+                 "aspect_ratios": sorted(RATIOS | ({"21:9"} if model in {"seedance_2_5", "seedance_2_5_draft", "minimax_h3"} else set())),
                  "modes": (["reference_to_video"] if model == "seedance_2_5_draft" else
+                           ["text_to_video", "image_to_video", "first_last_frame_to_video", "reference_to_video"] if model == "minimax_h3" else
                            ["text_to_video", "reference_to_video"] if model in {"wan3_0", "seedance_2_5"} else
                            ["text_to_video"]),
-                 "reference_limits": {"images": 4, "videos": 1, "audios": 0} if model in {"wan3_0", "seedance_2_5", "seedance_2_5_draft"} else None,
+                 "reference_limits": ({"images": 9, "videos": 3, "audios": 0} if model == "minimax_h3" else
+                                      {"images": 4, "videos": 1, "audios": 0} if model in {"wan3_0", "seedance_2_5", "seedance_2_5_draft"} else None),
                  "poll": True, "cancel": False, "callback": False, "verification_status": "not_recorded"}
                 for model, bounds in MODELS.items()]
 
@@ -80,28 +82,52 @@ class HiggsfieldAdapter(MembershipAccess):
         refs = {k: references.get(k, []) for k in ("images", "videos", "audios")}
         if any(not isinstance(v, list) for v in refs.values()) or refs["audios"]:
             raise ValueError("unsupported_references")
-        mixed = model in {"wan3_0", "seedance_2_5", "seedance_2_5_draft"}
-        if len(refs["images"]) > (4 if mixed else 1) or len(refs["videos"]) > (1 if mixed else 0):
+        mixed = model in {"wan3_0", "seedance_2_5", "seedance_2_5_draft", "minimax_h3"}
+        frame_capable = model == "minimax_h3"
+        max_images = 9 if model == "minimax_h3" else (4 if mixed else 1)
+        max_videos = 3 if model == "minimax_h3" else (1 if mixed else 0)
+        if len(refs["images"]) > max_images or len(refs["videos"]) > max_videos:
             raise ValueError("unsupported_references")
         has_refs = bool(refs["images"] or refs["videos"])
         if model == "seedance_2_5_draft" and not has_refs:
             raise ValueError("reference_to_video_required")
-        resolved_mode = "reference_to_video" if mixed and has_refs else "image_to_video" if has_refs else "text_to_video"
+        frame_purposes = [ref.get("purpose") for ref in refs["images"] if isinstance(ref, dict) and ref.get("purpose") in {"first_frame", "last_frame"}]
+        source = None
+        end_source = None
+        sources = []
+        if frame_purposes:
+            if not frame_capable:
+                raise ValueError("invalid_reference")
+            if refs["videos"] or len(frame_purposes) != len(refs["images"]) or len(refs["images"]) > 2:
+                raise ValueError("mode_reference_mismatch")
+            by_purpose = {}
+            for ref in refs["images"]:
+                if not isinstance(ref, dict) or set(ref) != {"artifact_id", "purpose"} or ref["purpose"] in by_purpose:
+                    raise ValueError("invalid_reference")
+                by_purpose[ref["purpose"]] = ref
+            if "first_frame" not in by_purpose:
+                raise ValueError("first_frame_reference_required")
+            _, source = self.executor.grok.source(project_id, by_purpose["first_frame"]["artifact_id"])
+            if "last_frame" in by_purpose:
+                _, end_source = self.executor.grok.source(project_id, by_purpose["last_frame"]["artifact_id"])
+                resolved_mode = "first_last_frame_to_video"
+            else:
+                resolved_mode = "image_to_video"
+        else:
+            resolved_mode = "reference_to_video" if mixed and has_refs else "image_to_video" if has_refs else "text_to_video"
+            if mixed:
+                for group, kind in (("images", "image"), ("videos", "video")):
+                    for ref in refs[group]:
+                        if (not isinstance(ref, dict) or set(ref) != {"artifact_id", "purpose"} or
+                                not isinstance(ref["purpose"], str) or not 0 < len(ref["purpose"]) <= 256 or
+                                ref["purpose"] in {"first_frame", "last_frame"}):
+                            raise ValueError("invalid_reference")
+                        _, info = self.reference_source(project_id, ref["artifact_id"], kind)
+                        sources.append(info)
+            elif refs["images"]:
+                raise ValueError("unsupported_references")
         if mode is not None and mode != resolved_mode:
             raise ValueError("mode_reference_mismatch")
-        source = None
-        sources = []
-        if mixed:
-            for group, kind in (("images", "image"), ("videos", "video")):
-                for ref in refs[group]:
-                    if (not isinstance(ref, dict) or set(ref) != {"artifact_id", "purpose"} or
-                            not isinstance(ref["purpose"], str) or not 0 < len(ref["purpose"]) <= 256 or
-                            ref["purpose"] in {"first_frame", "last_frame"}):
-                        raise ValueError("invalid_reference")
-                    _, info = self.reference_source(project_id, ref["artifact_id"], kind)
-                    sources.append(info)
-        elif refs["images"]:
-            raise ValueError("unsupported_references")
         if source and aspect_ratio is None:
             aspect_ratio = next((ratio for ratio in sorted(RATIOS) if
                 abs(source["width"] * int(ratio.split(":")[1]) - source["height"] * int(ratio.split(":")[0])) <=
@@ -109,18 +135,22 @@ class HiggsfieldAdapter(MembershipAccess):
             if aspect_ratio is None:
                 raise ValueError("unsupported_source_aspect_ratio")
         aspect_ratio = aspect_ratio or "16:9"
-        if aspect_ratio not in RATIOS | ({"21:9"} if model in {"seedance_2_5", "seedance_2_5_draft"} else set()):
+        if aspect_ratio not in RATIOS | ({"21:9"} if model in {"seedance_2_5", "seedance_2_5_draft", "minimax_h3"} else set()):
             raise ValueError("unsupported_aspect_ratio")
-        if source:
-            a, b = map(int, aspect_ratio.split(":"))
-            if abs(source["width"] * b - source["height"] * a) > max(a, b):
-                raise ValueError("aspect_ratio_conflict")
-        resolution = resolution or ("480p" if model == "seedance_2_5_draft" else "720p")
-        if resolution not in ({"480p"} if model == "seedance_2_5_draft" else {"480p", "720p"}):
+        for frame_info in (source, end_source):
+            if frame_info:
+                a, b = map(int, aspect_ratio.split(":"))
+                if abs(frame_info["width"] * b - frame_info["height"] * a) > max(a, b):
+                    raise ValueError("aspect_ratio_conflict")
+        resolution = resolution or ("480p" if model == "seedance_2_5_draft" else "2K" if model == "minimax_h3" else "720p")
+        allowed_resolutions = {"480p"} if model == "seedance_2_5_draft" else {"2K"} if model == "minimax_h3" else {"480p", "720p"}
+        if resolution not in allowed_resolutions:
             raise ValueError("unsupported_resolution")
         value = dict(project_id=project_id, model=model, prompt=prompt, duration_seconds=duration_seconds,
                      aspect_ratio=aspect_ratio, references=refs, mode=resolved_mode, resolution=resolution,
                      source=source, route="higgsfield", binding_id=self.binding, gateway_profile=self.profile)
+        if end_source is not None:
+            value["end_source"] = end_source
         if mixed:
             value["sources"] = sources
         digest = "sha256:" + hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -152,11 +182,22 @@ class HiggsfieldAdapter(MembershipAccess):
     def generation_payload(self, p):
         generation = {k: p[k] for k in ("model", "prompt", "duration_seconds", "aspect_ratio", "resolution", "mode")}
         if p["source"]:
-            data, source = self.executor.grok.source(p["project_id"], p["references"]["images"][0]["artifact_id"])
+            first_ref = next((ref for ref in p["references"]["images"] if ref.get("purpose") == "first_frame"),
+                             p["references"]["images"][0])
+            data, source = self.executor.grok.source(p["project_id"], first_ref["artifact_id"])
             if source != p["source"]:
                 raise ValueError("source_integrity_failed")
             generation["source"] = {"content_base64": base64.b64encode(data).decode(), "sha256": source["sha256"],
                                     "format": source["mime"].split("/")[1]}
+        if p.get("end_source"):
+            last_ref = next((ref for ref in p["references"]["images"] if ref.get("purpose") == "last_frame"), None)
+            if last_ref is None:
+                raise ValueError("source_integrity_failed")
+            data, end_source = self.executor.grok.source(p["project_id"], last_ref["artifact_id"])
+            if end_source != p["end_source"]:
+                raise ValueError("source_integrity_failed")
+            generation["end_source"] = {"content_base64": base64.b64encode(data).decode(), "sha256": end_source["sha256"],
+                                        "format": end_source["mime"].split("/")[1]}
         if p.get("sources"):
             references = []
             for group, kind in (("images", "image"), ("videos", "video")):
