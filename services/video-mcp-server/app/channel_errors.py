@@ -88,6 +88,7 @@ MESSAGES.update({
     "rejected": "The provider rejected the request before charging.",
     "unusual_activity": "The provider rejected the request due to unusual activity protection.",
     "credit_limit": "The channel credit limit has been reached.",
+    "provider_not_accepted": "The provider confirmed that it did not accept the original submission.",
     "provider_generation_failed": "The provider reported generation failure.",
     "source_size_exceeded": "The reference file exceeds the permitted size.",
     "unsupported_parameter": "The channel does not support this parameter.",

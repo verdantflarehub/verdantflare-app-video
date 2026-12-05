@@ -1,6 +1,6 @@
 [project]
 name = "verdantflare-video-mcp-server"
-version = "0.17.118"
+version = "0.17.119"
 description = "VerdantFlare video-mcp-server service"
 requires-python = ">=3.11"
 dependencies = [

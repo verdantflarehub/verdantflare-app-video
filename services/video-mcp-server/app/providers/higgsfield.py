@@ -311,8 +311,11 @@ class HiggsfieldAdapter(MembershipAccess):
                 dispatched_at=data.get("created_at") if identity else None,
                 error={"code": "submission_unknown", "message": "submission_unknown"} if data["stage"] == "submission_unknown" else None)
             if data["status"] == "failed":
+                accepted = True if identity else None
+                if not identity and data["stage"] == "not_accepted":
+                    accepted = False
                 return self.executor.tasks.update(record, status="failed",
-                    error=channel_error(data, source='higgsfield', accepted=True if identity else None).public())
+                    error=channel_error(data, source='higgsfield', accepted=accepted).public())
             if data["status"] == "completed":
                 if defer_collect:
                     return record

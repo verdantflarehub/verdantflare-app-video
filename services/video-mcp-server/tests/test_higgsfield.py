@@ -117,7 +117,8 @@ class HiggsfieldTest(unittest.TestCase):
             if self.fail_submit:
                 raise httpx.ReadTimeout("synthetic", request=req)
         return httpx.Response(200, json={"request_id": self.task_id, "binding_id": "team",
-            "remote_id": REMOTE if self.gateway_stage != "submission_unknown" else None,
+            "remote_id": None if self.gateway_stage in {"submission_unknown", "not_accepted"} else REMOTE,
+            "error": "provider_not_accepted" if self.gateway_stage == "not_accepted" else None,
             "stage": self.gateway_stage, "status": self.gateway_status, "quoted_credits": 2,
             "media": {"sha256": "0" * 64, "size": 10},
             "created_at": "2026-10-14T00:00:00+00:00"})
@@ -183,6 +184,20 @@ class HiggsfieldTest(unittest.TestCase):
         self.poll(record)
         gateway_calls = [r for r in self.calls if r.url.host == "gateway.internal"]
         self.assertEqual([r.method for r in gateway_calls], ["POST", "GET"])
+
+    def test_original_id_reports_confirmed_nonacceptance_without_resubmission(self):
+        self.gateway_stage = "submission_unknown"
+        original = self.poll(self.create())
+        self.gateway_stage = "not_accepted"
+        self.gateway_status = "failed"
+        terminal = self.poll(original)
+        self.assertEqual(terminal.status, "failed")
+        self.assertEqual(terminal.error["code"], "provider_not_accepted")
+        self.assertIs(terminal.error["accepted"], False)
+        self.assertEqual(self.create().video_task_id, original.video_task_id)
+        calls = [r for r in self.calls if r.url.host == "gateway.internal"]
+        self.assertEqual([r.method for r in calls], ["POST", "GET"])
+        self.assertEqual(calls[-1].url.path, "/v1/jobs/" + original.video_task_id)
 
     def test_status_error_cannot_revoke_known_provider_acceptance(self):
         record = self.poll(self.create())
