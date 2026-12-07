@@ -49,7 +49,7 @@ class HiggsfieldAdapter(MembershipAccess):
         return [{"route": "higgsfield", "provider": "higgsfield", "model": model,
                  "enabled": self.enabled, "configured": self.configured(), "readiness": "not_checked",
                  "limit_scope": "adapter", "duration_seconds": {"minimum": bounds[0], "maximum": bounds[1]},
-                 "resolutions": (["480p"] if model == "seedance_2_5_draft" else ["2K"] if model == "minimax_h3" else ["480p", "720p"]),
+                 "resolutions": (["480p"] if model == "seedance_2_5_draft" else ["2K"] if model == "minimax_h3" else ["480p", "720p", "1080p"] if model == "seedance_2_5" else ["480p", "720p"]),
                  "aspect_ratios": sorted(RATIOS | ({"21:9"} if model in {"seedance_2_5", "seedance_2_5_draft", "minimax_h3"} else set())),
                  "modes": (["reference_to_video"] if model == "seedance_2_5_draft" else
                            ["text_to_video", "image_to_video", "first_last_frame_to_video", "reference_to_video"] if model == "minimax_h3" else
@@ -143,7 +143,7 @@ class HiggsfieldAdapter(MembershipAccess):
                 if abs(frame_info["width"] * b - frame_info["height"] * a) > max(a, b):
                     raise ValueError("aspect_ratio_conflict")
         resolution = resolution or ("480p" if model == "seedance_2_5_draft" else "2K" if model == "minimax_h3" else "720p")
-        allowed_resolutions = {"480p"} if model == "seedance_2_5_draft" else {"2K"} if model == "minimax_h3" else {"480p", "720p"}
+        allowed_resolutions = {"480p"} if model == "seedance_2_5_draft" else {"2K"} if model == "minimax_h3" else {"480p", "720p", "1080p"} if model == "seedance_2_5" else {"480p", "720p"}
         if resolution not in allowed_resolutions:
             raise ValueError("unsupported_resolution")
         value = dict(project_id=project_id, model=model, prompt=prompt, duration_seconds=duration_seconds,

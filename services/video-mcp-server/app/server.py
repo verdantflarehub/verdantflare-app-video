@@ -109,7 +109,7 @@ VIDEO_TOOLS_SCHEMA = [
                 },
                 "audio_guidance": {"type": "string", "enum": ["reference", "timeline"], "description": "H3 Singularity only; timeline is experimental full-duration PCM audio conditioning, not guaranteed lip sync"},
                 "mode": {"type": "string", "enum": ["text_to_video", "image_to_video", "first_last_frame_to_video", "reference_to_video"]},
-                "resolution": {"type": "string", "enum": ["480p", "720p", "2K"]},
+                "resolution": {"type": "string", "enum": ["480p", "720p", "1080p", "2K"]},
                 "references": {"type": "object", "description": "Reference assets mapping"},
                 "project_id": {"type": "string", "description": "Project ID"},
                 "idempotency_key": {"type": "string", "description": "Unique idempotency key"},

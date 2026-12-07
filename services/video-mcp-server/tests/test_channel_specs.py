@@ -41,7 +41,7 @@ class ChannelSpecificationTests(unittest.TestCase):
     def test_higgsfield_keeps_each_models_own_modes_resolutions_and_defaults(self):
         routes = self.routes()
         for model, resolutions, modes in [
-            ('seedance_2_5', ['480p', '720p'], ['text_to_video', 'reference_to_video']),
+            ('seedance_2_5', ['480p', '720p', '1080p'], ['text_to_video', 'reference_to_video']),
             ('seedance_2_5_draft', ['480p'], ['reference_to_video']),
             ('wan3_0', ['480p', '720p'], ['text_to_video', 'reference_to_video']),
             ('grok_video_v15_lite', ['480p', '720p'], ['text_to_video'])]:

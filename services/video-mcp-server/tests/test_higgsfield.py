@@ -520,6 +520,29 @@ class HiggsfieldTest(unittest.TestCase):
                 project_id=PROJECT, model="minimax_h3", prompt="sky", duration_seconds=5, aspect_ratio="16:9",
                 resolution="720p", references={})
 
+    def test_seedance_2_5_supports_1080p_without_widening_other_models(self):
+        from app.server import VIDEO_TOOLS_SCHEMA
+        from jsonschema import Draft202012Validator
+
+        schema = next(t["inputSchema"] for t in VIDEO_TOOLS_SCHEMA if t["name"] == "video.create")
+        caps = next(c for c in self.executor.higgsfield.capabilities() if c["model"] == "seedance_2_5")
+        self.assertEqual(caps["resolutions"], ["480p", "720p", "1080p"])
+        res_validator = Draft202012Validator(schema["properties"]["resolution"])
+        for res in caps["resolutions"]:
+            self.assertEqual(list(res_validator.iter_errors(res)), [])
+
+        req_t2v, _ = self.executor.higgsfield.normalize(
+            project_id=PROJECT, model="seedance_2_5", prompt="rainy neon street", duration_seconds=5,
+            aspect_ratio="16:9", resolution="1080p", references={})
+        self.assertEqual(req_t2v["resolution"], "1080p")
+        self.assertEqual(req_t2v["mode"], "text_to_video")
+
+        for restricted in ("wan3_0", "grok_video_v15_lite", "minimax_h3"):
+            with self.subTest(model=restricted), self.assertRaisesRegex(ValueError, "unsupported_resolution"):
+                self.executor.higgsfield.normalize(
+                    project_id=PROJECT, model=restricted, prompt="sky", duration_seconds=5,
+                    aspect_ratio="16:9", resolution="1080p", references={})
+
 
 if __name__ == "__main__":
     unittest.main()
