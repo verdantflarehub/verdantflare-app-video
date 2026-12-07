@@ -68,9 +68,10 @@ SAFE_H3_RUNTIME_ERROR_CODES = {
 }
 SAFE_RUNTIME_REJECT_CODES = SAFE_H3_RUNTIME_ERROR_CODES | {
     "stale_or_revoked_fencing_token",
-    "gpu_grant_required",
-    "gpu_grant_identity_mismatch",
-    "gpu_grant_expired",
+    "lease_fence_conflict",
+    "consumed_fencing_token",
+    "invalid_fencing_token",
+    "unknown_task_fence",
     "invalid_request_fields",
     "unsupported_model_or_task",
     "unsupported_aspect_ratio",
