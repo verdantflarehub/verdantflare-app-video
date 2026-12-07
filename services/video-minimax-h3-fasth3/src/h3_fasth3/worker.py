@@ -185,7 +185,7 @@ def _run_fasth3_nvfp4(
     import latent_preview
     import nodes
 
-    from .audio_guidance import anchor_encoded_audio, validate_timeline_pcm
+    from .audio_guidance import anchor_encoded_audio, pad_timeline_pcm, validate_timeline_pcm
     from .image_guidance import anchor_first_image, validate_first_image
     from .image_guides import anchor_images, validate_images
     from .media import align_video_reference, load_audio, load_image, load_video, mux_mp4, sha256
@@ -271,6 +271,8 @@ def _run_fasth3_nvfp4(
         if len(audios) != 1 or videos:
             raise RuntimeErrorCode("timeline_requires_one_audio_and_no_video")
         timeline_audio = validate_timeline_pcm(audios[0], timing["frames"])
+        audios[0] = pad_timeline_pcm(audios[0], timing["frames"])
+        timeline_audio["padded_sample_count"] = int(audios[0]["waveform"].shape[-1])
     if not images and not videos and not audios:
         raise RuntimeErrorCode("reference_required")
 

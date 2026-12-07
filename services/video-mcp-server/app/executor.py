@@ -52,6 +52,33 @@ MODERN_H3_SERVICES = {"h3-fasth3", "h3-singularity"}
 LOCAL_H3_SERVICES = {"h3", "h3-vdn", "h3-sol", *MODERN_H3_SERVICES}
 LOCAL_GPU_SERVICES = LOCAL_H3_SERVICES | {"regenerate_2k", "character_swap", "lipsync", "interpolate", "sr", "depth", "h3-latent-upscale", "world_reconstruct"}
 TERMINAL_TASK_STATUS = {"succeeded", "failed", "cancelled", "canceled"}
+SAFE_H3_RUNTIME_ERROR_CODES = {
+    "gpu_memory_occupancy_changed",
+    "interrupted",
+    "runtime_not_ready",
+    "timeline_audio_latent_length_mismatch",
+    "timeline_audio_duration_mismatch",
+    "invalid_timeline_audio",
+    "timeline_requires_one_audio_and_no_video",
+    "timeline_requires_one_standalone_audio",
+    "conflicting_timeline_audio",
+    "invalid_timeline_conditioning",
+    "first_frame_image_required",
+    "first_frame_size_mismatch",
+}
+SAFE_RUNTIME_REJECT_CODES = SAFE_H3_RUNTIME_ERROR_CODES | {
+    "stale_or_revoked_fencing_token",
+    "gpu_grant_required",
+    "gpu_grant_identity_mismatch",
+    "gpu_grant_expired",
+    "invalid_request_fields",
+    "unsupported_model_or_task",
+    "unsupported_aspect_ratio",
+    "unsupported_audio_guidance",
+    "unsupported_image_guidance",
+    "quality_profile_not_available",
+    "seconds_must_be_integer_4_to_15",
+}
 
 
 def _cancel_backoff_ready(provider_state: dict | None, now_epoch: float) -> bool:
@@ -416,6 +443,27 @@ class VideoExecutor:
             return dict(proof), epoch_int
         except Exception:
             return None, None
+
+    @staticmethod
+    def _extract_safe_runtime_reject_code(response: httpx.Response | None) -> str | None:
+        if response is None:
+            return None
+        try:
+            body = response.json()
+        except Exception:
+            return None
+        if not isinstance(body, dict):
+            return None
+        candidates = [
+            body.get("code"),
+            body.get("detail"),
+            (body.get("error") or {}).get("code") if isinstance(body.get("error"), dict) else None,
+            (body.get("detail") or {}).get("code") if isinstance(body.get("detail"), dict) else None,
+        ]
+        for candidate in candidates:
+            if isinstance(candidate, str) and candidate in SAFE_RUNTIME_REJECT_CODES:
+                return candidate
+        return None
 
     def _expired_scheduler_admission(self, record: TaskRecord, lease: dict) -> TaskRecord:
         """Stop admission without assuming an expired lease proves worker exit."""
@@ -2156,10 +2204,18 @@ class VideoExecutor:
         image_guidance = record.request.get("image_guidance")
         audio_guidance = record.request.get("audio_guidance")
 
-        def _fail_pre_submit(code: str, message: str, *, retryable: bool = False) -> TaskRecord:
+        def _fail_pre_submit(
+            code: str,
+            message: str,
+            *,
+            retryable: bool = False,
+            extra: dict[str, object] | None = None,
+        ) -> TaskRecord:
             err: dict[str, object] = {"code": code, "message": message}
             if retryable:
                 err["retryable"] = True
+            if extra:
+                err.update(extra)
             cleaned_pstate = {
                 k: v
                 for k, v in (record.provider_state or {}).items()
@@ -2330,9 +2386,16 @@ class VideoExecutor:
                 )
             except httpx.HTTPStatusError as error:
                 if 400 <= error.response.status_code < 500:
+                    rt_code = self._extract_safe_runtime_reject_code(error.response)
+                    detail_msg = (
+                        f"Runtime rejected submission (HTTP {error.response.status_code}: {rt_code})"
+                        if rt_code else
+                        f"Runtime rejected submission (HTTP {error.response.status_code})"
+                    )
                     return _fail_pre_submit(
                         "runtime_rejected",
-                        f"Runtime rejected submission (HTTP {error.response.status_code})",
+                        detail_msg,
+                        extra={"runtime_error_code": rt_code} if rt_code else None,
                     )
                 return self.tasks.update(
                     record,
@@ -3202,7 +3265,7 @@ class VideoExecutor:
         error = None
         if mapped == "failed":
             rt_code = (runtime_data.get("error") or {}).get("code") if isinstance(runtime_data.get("error"), dict) else None
-            if rt_code in {"gpu_memory_occupancy_changed", "interrupted", "runtime_not_ready"}:
+            if rt_code in SAFE_H3_RUNTIME_ERROR_CODES:
                 error = {"code": rt_code, "message": MESSAGES.get(rt_code, "H3 generation failed")}
             else:
                 error = {"code": "runtime_failed", "message": "H3 generation failed"}

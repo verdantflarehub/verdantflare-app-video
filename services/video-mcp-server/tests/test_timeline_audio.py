@@ -153,3 +153,44 @@ class TimelineRouteTest(unittest.TestCase):
         schemas = {t['name']: t['inputSchema'] for t in server.VIDEO_TOOLS_SCHEMA}
         for name in ['video.create', 'video.preflight']:
             self.assertIn('audio_guidance', schemas[name]['properties'])
+
+    def test_safe_runtime_error_codes_propagate_and_unknown_stay_masked(self):
+        row = self.e.generate(**self.args)
+        for rt_code, expected_code in (
+            ("timeline_audio_latent_length_mismatch", "timeline_audio_latent_length_mismatch"),
+            ("internal_stack_trace_secret", "runtime_failed"),
+        ):
+            with self.subTest(rt_code=rt_code):
+                active = self.e.tasks.update(row, status="running", error=None)
+                def respond(request, code=rt_code):
+                    return httpx.Response(200, json={
+                        "status": "failed", "stage": "engine_failed",
+                        "error": {"code": code, "message": "raw internal details"},
+                    })
+                with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+                    self.e.client = client
+                    updated = self.e.status(active.video_task_id)
+                self.assertEqual(updated.status, "failed")
+                self.assertEqual(updated.error["code"], expected_code)
+                self.assertNotIn("raw internal details", updated.error["message"])
+
+    def test_runtime_409_rejection_preserves_safe_code_only(self):
+        for index, (body, expected_rt_code) in enumerate((
+            ({"detail": {"code": "stale_or_revoked_fencing_token"}}, "stale_or_revoked_fencing_token"),
+            ({"detail": "raw_internal_error_with_path_/etc/secret"}, None),
+        )):
+            with self.subTest(body=body):
+                def respond(request, payload=body):
+                    if request.url.path == "/health":
+                        return httpx.Response(200, json={"ready": True, "capabilities": {
+                            "audio_guidance_modes": ["reference", "timeline"]}})
+                    if request.method == "POST":
+                        return httpx.Response(409, json=payload)
+                    return httpx.Response(404)
+                with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+                    self.e.client = client
+                    failed = self.e.generate(**{**self.args, "idempotency_key": f"reject-409-{index}"})
+                self.assertEqual(failed.status, "failed")
+                self.assertEqual(failed.error["code"], "runtime_rejected")
+                self.assertEqual(failed.error.get("runtime_error_code"), expected_rt_code)
+                self.assertNotIn("/etc/secret", failed.error["message"])

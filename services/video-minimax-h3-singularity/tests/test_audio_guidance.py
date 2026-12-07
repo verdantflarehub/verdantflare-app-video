@@ -2,7 +2,13 @@ import copy
 import unittest
 from types import SimpleNamespace
 
-from h3_singularity.audio_guidance import anchor_encoded_audio, validate_timeline_pcm
+from h3_singularity.audio_guidance import (
+    anchor_encoded_audio,
+    expected_audio_ticks,
+    min_timeline_samples,
+    pad_timeline_pcm,
+    validate_timeline_pcm,
+)
 from h3_singularity.contract import validate_request
 from h3_singularity.errors import RuntimeErrorCode
 
@@ -90,6 +96,36 @@ class TimelineAudioTests(unittest.TestCase):
         payload['conditions'][0]['type'] = 'image'
         with self.assertRaises(RuntimeErrorCode):
             validate_request(payload, 'http://video')
+
+    def test_175_frame_pads_trailing_silence_and_107_frame_stays_unchanged(self):
+        import sys
+        from types import ModuleType
+        from unittest.mock import patch
+
+        class FakeWave:
+            def __init__(self, vals):
+                self.vals = list(vals)
+                self.shape = (1, 1, len(self.vals))
+                self.ndim = 3
+
+        fake_torch = ModuleType("torch")
+        fake_torch.nn = SimpleNamespace(
+            functional=SimpleNamespace(pad=lambda w, s: FakeWave([0.0] * s[0] + w.vals + [0.0] * s[1]))
+        )
+        audio_175 = {"waveform": FakeWave([0.5] * 350000), "sample_rate": 48000}
+        meta_175 = validate_timeline_pcm(audio_175, 175)
+        self.assertEqual(meta_175["expected_audio_ticks"], 292)
+        self.assertEqual(meta_175["trailing_silence_pad_samples"], 400)
+        with patch.dict(sys.modules, {"torch": fake_torch}):
+            padded = pad_timeline_pcm(audio_175, 175)
+        self.assertEqual(padded["waveform"].shape, (1, 1, 350400))
+        self.assertEqual(padded["waveform"].vals[:350000], audio_175["waveform"].vals)
+        self.assertEqual(padded["waveform"].vals[350000:], [0.0] * 400)
+
+        audio_107 = {"waveform": FakeWave([0.25] * 214000), "sample_rate": 48000}
+        self.assertEqual(min_timeline_samples(107, 48000), 213600)
+        self.assertEqual(expected_audio_ticks(107), 178)
+        self.assertIs(pad_timeline_pcm(audio_107, 107), audio_107)
 
 
 if __name__ == '__main__':

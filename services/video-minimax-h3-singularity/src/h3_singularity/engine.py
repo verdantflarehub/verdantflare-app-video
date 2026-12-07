@@ -15,7 +15,7 @@ from .errors import RuntimeErrorCode
 from . import __version__
 from .contract import ASPECT_RATIOS, resolve_geometry, resolve_timing
 from .image_guidance import validate_first_image, anchor_first_image
-from .audio_guidance import validate_timeline_pcm, anchor_encoded_audio
+from .audio_guidance import validate_timeline_pcm, pad_timeline_pcm, anchor_encoded_audio
 from .hr_refine import (
     audio_range,
     h3_resize_video,
@@ -672,6 +672,8 @@ class Engine:
             if len(audios) != 1 or videos:
                 raise RuntimeErrorCode("timeline_requires_one_audio_and_no_video")
             timeline_audio = validate_timeline_pcm(audios[0], timing["frames"])
+            audios[0] = pad_timeline_pcm(audios[0], timing["frames"])
+            timeline_audio["padded_sample_count"] = int(audios[0]["waveform"].shape[-1])
         source_size = (int(images[0].shape[2]), int(images[0].shape[1])) if images else first_video_size
         geometry = resolve_geometry(target.get("aspect_ratio", "9:16"),
                                     source_size)
