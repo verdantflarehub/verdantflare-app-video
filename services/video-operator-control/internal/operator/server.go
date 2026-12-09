@@ -6,21 +6,17 @@ package operator
 
 import (
 	"context"
-	"embed"
 	"encoding/json"
 	"errors"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/url"
 	"strings"
 
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/dashboard"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/engine"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/runtimeengine"
 )
-
-//go:embed static/*
-var staticFS embed.FS
 
 // ToolSpec declares one MCP tool owned by the operator.
 type ToolSpec struct {
@@ -33,7 +29,12 @@ type ToolSpec struct {
 
 // Profile is the per-operator manifest.
 type Profile struct {
-	AppID       string            `json:"appId"`
+	AppID string `json:"appId"`
+	// AppVersion is the Market appVersion the embedded Studio declaration is
+	// exported for (overridable at runtime with VF_APP_VERSION).
+	AppVersion string `json:"appVersion"`
+	// ServiceName is the Chart control-plane Service (Studio backend + MCP).
+	ServiceName string            `json:"serviceName"`
 	DisplayName string            `json:"displayName"`
 	TaskPrefix  string            `json:"-"`
 	MediaKind   string            `json:"mediaKind"`
@@ -42,6 +43,35 @@ type Profile struct {
 	Workloads   []engine.Workload `json:"workloads"`
 	// ArtifactBase is the browser path prefix for project artifact content.
 	ArtifactBase string `json:"artifactBase"`
+}
+
+// Service returns the control-plane Service name (default <appId>-control).
+func (p Profile) Service() string {
+	if p.ServiceName != "" {
+		return p.ServiceName
+	}
+	return p.AppID + "-control"
+}
+
+// ToolNames lists the MCP tools served by tools/list (operator tools + status).
+func (p Profile) ToolNames() []string {
+	out := make([]string, 0, len(p.Tools)+1)
+	for _, t := range p.Tools {
+		out = append(out, t.Name)
+	}
+	return append(out, p.StatusTool)
+}
+
+// StatusToolDescription and StatusToolSchema describe the read-only status tool.
+const StatusToolDescription = "Read one task of this operator."
+
+func StatusToolSchema() map[string]any {
+	return map[string]any{"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"}}
+}
+
+// Release returns the Studio publication identity of this profile.
+func (p Profile) Release() dashboard.Release {
+	return dashboard.Release{AppID: p.AppID, AppVersion: p.AppVersion, ServiceName: p.Service(), Tools: p.ToolNames()}
 }
 
 func (p Profile) tool(name string) (ToolSpec, bool) {
@@ -76,13 +106,16 @@ type WorkloadController interface {
 // Server is the HTTP handler of one operator control plane.
 type Server struct {
 	Profile    Profile
-	Ledger     *Ledger
+	Ledger     TaskLedger
 	Runtime    runtimeengine.Client
 	Exec       Executor
 	Controller WorkloadController
 	IsStopped  func(ctx context.Context) bool
 	// Async runs Execute in a goroutine (production); tests may run inline.
 	Async bool
+	// Studio serves /studio/* (declaration, asset index, assets). Its Token is
+	// also accepted as the Bearer credential of Studio app.request calls.
+	Studio *dashboard.Handler
 }
 
 type principal struct {
@@ -90,14 +123,31 @@ type principal struct {
 	CanManage                bool
 }
 
-func principalOf(r *http.Request) (principal, bool) {
+// principalOf trusts the in-cluster identity headers. A request carrying a
+// Bearer credential must present the Studio dashboard token; Studio already
+// filtered the declared rules by app:manage, so such calls may manage.
+func (s *Server) principalOf(r *http.Request) (principal, bool) {
+	bearer := false
+	if present, ok := dashboard.BearerMatches(r, s.studioToken()); present {
+		if !ok {
+			return principal{}, false
+		}
+		bearer = true
+	}
 	p := principal{
 		UserID:    strings.TrimSpace(r.Header.Get("X-User-Id")),
 		OrgID:     strings.TrimSpace(r.Header.Get("X-Organization-Id")),
 		ProjectID: strings.TrimSpace(r.Header.Get("X-Project-Id")),
-		CanManage: strings.EqualFold(strings.TrimSpace(r.Header.Get("X-App-Manage")), "true"),
+		CanManage: bearer || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-App-Manage")), "true"),
 	}
 	return p, p.UserID != "" && p.OrgID != ""
+}
+
+func (s *Server) studioToken() string {
+	if s.Studio == nil {
+		return ""
+	}
+	return s.Studio.Token
 }
 
 func (s *Server) stopped(ctx context.Context) bool { return s.IsStopped != nil && s.IsStopped(ctx) }
@@ -105,6 +155,12 @@ func (s *Server) stopped(ctx context.Context) bool { return s.IsStopped != nil &
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	switch {
+	case strings.HasPrefix(path, "/studio/"):
+		if s.Studio == nil {
+			writeErr(w, http.StatusNotFound, "NOT_FOUND", "studio dashboard not configured")
+			return
+		}
+		s.Studio.ServeHTTP(w, r)
 	case r.Method == http.MethodGet && path == "/healthz":
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "appId": s.Profile.AppID})
 	case path == "/mcp" && r.Method == http.MethodPost:
@@ -122,22 +178,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// serveStatic serves the same embedded files Studio loads through /studio/assets/.
 func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
-	sub, _ := fs.Sub(staticFS, "static")
-	name := strings.TrimPrefix(r.URL.Path, "/static/")
-	if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+	name := strings.TrimPrefix(r.URL.Path, "/")
+	if r.URL.Path == "/" {
 		name = "index.html"
 	}
-	raw, err := fs.ReadFile(sub, name)
-	if err != nil {
+	raw, ok := dashboard.File(name)
+	ct := dashboard.ContentType(name)
+	if !ok || ct == "" {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "asset not found")
 		return
-	}
-	ct := "text/html; charset=utf-8"
-	if strings.HasSuffix(name, ".js") {
-		ct = "text/javascript; charset=utf-8"
-	} else if strings.HasSuffix(name, ".css") {
-		ct = "text/css; charset=utf-8"
 	}
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -145,7 +196,7 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
-	p, ok := principalOf(r)
+	p, ok := s.principalOf(r)
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "UNAUTHENTICATED", "missing identity headers")
 		return
@@ -155,7 +206,7 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 		tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "inputSchema": t.InputSchema})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"appId": s.Profile.AppID, "displayName": s.Profile.DisplayName, "mediaKind": s.Profile.MediaKind,
+		"appId": s.Profile.AppID, "appVersion": s.Profile.AppVersion, "displayName": s.Profile.DisplayName, "mediaKind": s.Profile.MediaKind,
 		"tools": tools, "workloads": s.Profile.Workloads, "artifactBase": firstCode(s.Profile.ArtifactBase, "/video/artifacts/"), "canManage": p.CanManage, "stopped": s.stopped(r.Context()),
 	})
 }
@@ -163,7 +214,7 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 // ---- engine monitor (Runtime operator-engine proxy, scoped to own workloads) ----
 
 func (s *Server) handleEngine(w http.ResponseWriter, r *http.Request) {
-	p, ok := principalOf(r)
+	p, ok := s.principalOf(r)
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "UNAUTHENTICATED", "missing identity headers")
 		return
@@ -185,6 +236,16 @@ func (s *Server) handleEngine(w http.ResponseWriter, r *http.Request) {
 			rows = append(rows, row)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": rows})
+		return
+	}
+	if strings.HasPrefix(sub, "workloads/") && r.Method == http.MethodGet {
+		// Studio form (no query strings): workloads/<workload>/<status|events|logs>.
+		parts := strings.Split(strings.TrimPrefix(sub, "workloads/"), "/")
+		if len(parts) != 2 {
+			writeErr(w, http.StatusNotFound, "NOT_FOUND", "route not found")
+			return
+		}
+		s.forwardEngineRead(w, r, parts[1], parts[0], "")
 		return
 	}
 	if strings.HasPrefix(sub, "workloads/") && r.Method == http.MethodPost {
@@ -231,20 +292,24 @@ func (s *Server) handleEngine(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "read-only endpoint")
 		return
 	}
+	s.forwardEngineRead(w, r, sub, r.URL.Query().Get("workload"), r.URL.Query().Get("container"))
+}
+
+// forwardEngineRead proxies status/events/logs of one owned workload.
+func (s *Server) forwardEngineRead(w http.ResponseWriter, r *http.Request, sub, wl, container string) {
 	switch sub {
 	case "status", "events", "logs":
 	default:
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "route not found")
 		return
 	}
-	wl := r.URL.Query().Get("workload")
 	if _, ok := s.Profile.workload(wl); !ok {
 		writeErr(w, http.StatusForbidden, "OUT_OF_SCOPE", "workload is not owned by this app")
 		return
 	}
 	q := url.Values{"workload": {wl}}
-	if c := r.URL.Query().Get("container"); c != "" && sub == "logs" {
-		q.Set("container", c)
+	if container != "" && sub == "logs" {
+		q.Set("container", container)
 	}
 	status, body, err := s.Runtime.Forward(r.Context(), http.MethodGet, sub+"?"+q.Encode(), nil)
 	if err != nil {
@@ -259,7 +324,7 @@ func (s *Server) handleEngine(w http.ResponseWriter, r *http.Request) {
 // ---- task API (UI trial runs) ----
 
 func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
-	p, ok := principalOf(r)
+	p, ok := s.principalOf(r)
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "UNAUTHENTICATED", "missing identity headers")
 		return
@@ -399,11 +464,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		for _, t := range s.Profile.Tools {
 			tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "inputSchema": t.InputSchema})
 		}
-		tools = append(tools, map[string]any{"name": s.Profile.StatusTool, "description": "Read one task of this operator.",
-			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"}}})
+		tools = append(tools, map[string]any{"name": s.Profile.StatusTool, "description": StatusToolDescription, "inputSchema": StatusToolSchema()})
 		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"tools": tools}})
 	case "tools/call":
-		p, ok := principalOf(r)
+		p, ok := s.principalOf(r)
 		if !ok {
 			writeJSON(w, http.StatusForbidden, rpcErr(rpc.ID, -32001, "PERMISSION_DENIED"))
 			return
@@ -502,12 +566,31 @@ func firstCode(v ...string) string {
 	return ""
 }
 
+// writeErr carries both the dashboard's errorCode and the Studio app.request
+// error contract field "code" (^[A-Z][A-Z0-9_]{0,63}$).
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
-	writeJSON(w, status, map[string]any{"errorCode": code, "message": msg})
+	writeJSON(w, status, map[string]any{"code": studioCode(code), "errorCode": code, "message": msg})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func studioCode(code string) string {
+	out := make([]byte, 0, len(code))
+	for i := 0; i < len(code) && len(out) < 64; i++ {
+		c := code[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= '0' && c <= '9' && len(out) > 0, c == '_' && len(out) > 0:
+			out = append(out, c)
+		case c >= 'a' && c <= 'z':
+			out = append(out, c-'a'+'A')
+		}
+	}
+	if len(out) == 0 {
+		return "ERROR"
+	}
+	return string(out)
 }

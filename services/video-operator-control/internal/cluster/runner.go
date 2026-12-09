@@ -41,7 +41,7 @@ type Planner func(t operator.Task) ([]Stage, error)
 // Runner implements operator.Executor and operator.WorkloadController.
 type Runner struct {
 	AppID     string
-	Ledger    *operator.Ledger
+	Ledger    operator.TaskLedger
 	Leases    lease.Client
 	Runtime   runtimeengine.Client
 	Engines   engine.Client

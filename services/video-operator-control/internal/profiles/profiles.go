@@ -19,6 +19,12 @@ const (
 	LipSyncAppID       = "video-lipsync"
 	CharSwapAppID      = "video-minimax-h3-character-swap"
 
+	// Market appVersions the embedded Studio declarations are exported for
+	// (cmd/studio-export); must equal Chart.yaml appVersion of each chart.
+	EngineClusterAppVersion = "0.1.1"
+	LipSyncAppVersion       = "0.1.6"
+	CharSwapAppVersion      = "0.1.2"
+
 	WorkloadFastH3      = "video-minimax-h3-fasth3"
 	WorkloadRegen2K     = "video-minimax-h3-regenerate-2k"
 	WorkloadSingularity = "video-minimax-h3-singularity"
@@ -196,7 +202,7 @@ func postprocess(args map[string]any) (map[string]any, error) {
 // EngineClusterProfile returns the manifest of the video-engine-cluster operator.
 func EngineClusterProfile() operator.Profile {
 	return operator.Profile{
-		AppID: EngineClusterAppID, DisplayName: "视频引擎簇", TaskPrefix: "vec", MediaKind: "video",
+		AppID: EngineClusterAppID, AppVersion: EngineClusterAppVersion, DisplayName: "视频引擎簇", TaskPrefix: "vec", MediaKind: "video",
 		StatusTool: "videoh3.status", Workloads: EngineClusterWorkloads(),
 		Tools: []operator.ToolSpec{
 			{
@@ -384,7 +390,7 @@ func LipSyncWorkloads() []engine.Workload {
 // LipSyncProfile is the manifest of the video-lipsync operator.
 func LipSyncProfile() operator.Profile {
 	return operator.Profile{
-		AppID: LipSyncAppID, DisplayName: "LatentSync 口型同步", TaskPrefix: "vls", MediaKind: "video",
+		AppID: LipSyncAppID, AppVersion: LipSyncAppVersion, DisplayName: "LatentSync 口型同步", TaskPrefix: "vls", MediaKind: "video",
 		StatusTool: "videolipsync.status", Workloads: LipSyncWorkloads(),
 		Tools: []operator.ToolSpec{{
 			Name:        "videolipsync.sync",
@@ -440,7 +446,7 @@ func CharSwapWorkloads() []engine.Workload {
 // CharSwapProfile is the manifest of the H3 character swap operator.
 func CharSwapProfile() operator.Profile {
 	return operator.Profile{
-		AppID: CharSwapAppID, DisplayName: "H3 换人", TaskPrefix: "hcs", MediaKind: "video",
+		AppID: CharSwapAppID, AppVersion: CharSwapAppVersion, DisplayName: "H3 换人", TaskPrefix: "hcs", MediaKind: "video",
 		StatusTool: "h3charswap.status", Workloads: CharSwapWorkloads(),
 		Tools: []operator.ToolSpec{{
 			Name:        "h3charswap.swap",
@@ -505,4 +511,19 @@ func SingleStagePlanner(w engine.Workload) cluster.Planner {
 	return func(t operator.Task) ([]cluster.Stage, error) {
 		return []cluster.Stage{{Workload: w, Payload: project(t, t.Params)}}, nil
 	}
+}
+
+// All returns every operator profile served by this source tree.
+func All() []operator.Profile {
+	return []operator.Profile{EngineClusterProfile(), LipSyncProfile(), CharSwapProfile()}
+}
+
+// ByAppID returns one profile.
+func ByAppID(appID string) (operator.Profile, bool) {
+	for _, p := range All() {
+		if p.AppID == appID {
+			return p, true
+		}
+	}
+	return operator.Profile{}, false
 }

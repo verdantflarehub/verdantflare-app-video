@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/cluster"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/dashboard"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/operator"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/profiles"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/testfakes"
@@ -163,5 +164,66 @@ func TestDashboardHasNoDesignNotes(t *testing.T) {
 				t.Fatalf("%s contains internal note %q", path, banned)
 			}
 		}
+	}
+}
+
+func TestStudioDashboardRoutesAndBearerPrincipal(t *testing.T) {
+	stopped := false
+	p := profiles.EngineClusterProfile()
+	srv, j := newServer(p, profiles.EngineClusterPlanner(p.Workloads), &stopped)
+	token := strings.Repeat("t", 48)
+	srv.Studio = dashboard.NewHandler(p.Release(), token)
+	studio := map[string]string{"Authorization": "Bearer " + token, "X-User-Id": "u1", "X-Organization-Id": "org-1", "X-Station-Id": "st"}
+
+	w := do(srv, "GET", dashboard.DeclarationPath, "", studio)
+	if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), dashboard.Declaration(p.Release())) {
+		t.Fatalf("declaration via server: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(srv, "GET", dashboard.IndexPath, "", user); w.Code != http.StatusUnauthorized {
+		t.Fatalf("index without bearer: %d", w.Code)
+	}
+	if w := do(srv, "GET", dashboard.AssetPath+"static/app.js", "", studio); w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/javascript") {
+		t.Fatalf("asset: %d %s", w.Code, w.Header().Get("Content-Type"))
+	}
+
+	// Studio app.request: query-free engine reads via path parameters.
+	if w := do(srv, "GET", "/api/v1/engine/workloads/video-depth-anything/events", "", studio); w.Code != 200 {
+		t.Fatalf("path-param events: %d %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(strings.Join(j.Snapshot(), "\n"), "runtime.forward:GET:events?workload=video-depth-anything") {
+		t.Fatalf("events not forwarded: %v", j.Snapshot())
+	}
+	if w := do(srv, "GET", "/api/v1/engine/workloads/video-lipsync/logs", "", studio); w.Code != http.StatusForbidden {
+		t.Fatalf("foreign workload via path param: %d", w.Code)
+	}
+	// Studio filtered rules by app:manage, so a valid bearer may manage.
+	if w := do(srv, "POST", "/api/v1/engine/workloads/video-depth-anything/start", "", studio); w.Code != 200 {
+		t.Fatalf("bearer start: %d %s", w.Code, w.Body.String())
+	}
+	// A wrong bearer never falls back to header trust.
+	bad := map[string]string{"Authorization": "Bearer " + strings.Repeat("x", 48), "X-User-Id": "u1", "X-Organization-Id": "org-1", "X-App-Manage": "true"}
+	w = do(srv, "POST", "/api/v1/engine/workloads/video-depth-anything/stop", "", bad)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("bad bearer: %d", w.Code)
+	}
+	var body map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &body)
+	if body["code"] != "UNAUTHENTICATED" {
+		t.Fatalf("Studio error contract needs code: %s", w.Body.String())
+	}
+	// Standalone page and Studio assets are the same embedded bytes.
+	page := do(srv, "GET", "/static/app.js", "", nil)
+	asset := do(srv, "GET", dashboard.AssetPath+"static/app.js", "", studio)
+	if !bytes.Equal(page.Body.Bytes(), asset.Body.Bytes()) {
+		t.Fatal("standalone and Studio assets differ")
+	}
+}
+
+func TestStudioRoutesDisabledWithoutHandler(t *testing.T) {
+	stopped := false
+	p := profiles.LipSyncProfile()
+	srv, _ := newServer(p, profiles.SingleStagePlanner(p.Workloads[0]), &stopped)
+	if w := do(srv, "GET", dashboard.DeclarationPath, "", nil); w.Code != http.StatusNotFound {
+		t.Fatalf("no studio handler: %d", w.Code)
 	}
 }

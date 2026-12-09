@@ -59,14 +59,33 @@ func Digest(tool string, params map[string]any) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Ledger is the in-process task ledger; the PostgreSQL schema store
-// (app_<app_id>) issued by Core implements the same methods.
+// TaskLedger is the unified task ledger shared by UI trial runs, MCP calls and
+// the cluster runner. Ledger is the in-process implementation used by unit
+// tests and installations without a database; internal/pgledger persists the
+// same contract in the operator's Core-issued PostgreSQL schema (app_<app_id>).
+type TaskLedger interface {
+	CreateOrReplay(t Task) (Task, bool, error)
+	Update(id string, fn func(*Task)) (Task, error)
+	Get(orgID, id string) (Task, error)
+	List(orgID, projectID string) []Task
+	InFlight() int
+}
+
+// Ledger is the in-process task ledger.
 type Ledger struct {
 	mu     sync.Mutex
 	prefix string
 	seq    int
 	tasks  map[string]*Task
 	order  []string
+}
+
+var _ TaskLedger = (*Ledger)(nil)
+
+// NewTaskID formats the stable, prefix-scoped task identifier shared by all
+// ledger implementations.
+func NewTaskID(prefix string, now time.Time, seq int64) string {
+	return fmt.Sprintf("%s-%s-%04d", prefix, now.UTC().Format("20060102150405"), seq)
 }
 
 func NewLedger(prefix string) *Ledger {
@@ -91,7 +110,7 @@ func (l *Ledger) CreateOrReplay(t Task) (Task, bool, error) {
 	}
 	l.seq++
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	t.TaskID = fmt.Sprintf("%s-%s-%04d", l.prefix, time.Now().UTC().Format("20060102150405"), l.seq)
+	t.TaskID = NewTaskID(l.prefix, time.Now(), int64(l.seq))
 	t.Status = "queued"
 	t.CreatedAt, t.UpdatedAt = now, now
 	c := t

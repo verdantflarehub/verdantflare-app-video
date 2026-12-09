@@ -5,7 +5,19 @@
   const WL_STATUS = { running: '运行中', sleeping: '休眠', pending: '启动中', failed: '异常' };
   const state = { profile: null, tasks: [], status: '', events: [], evPage: 0, detail: null };
 
+  // Inside Studio (wujie) every call goes through the host SDK app.request,
+  // which only proxies the routes declared in studio/registration.json.
+  const host = (window.$wujie && window.$wujie.props) || null;
+  const sdk = host && host.appSDK && host.appSDK.app && typeof host.appSDK.app.request === 'function' ? host.appSDK : null;
   async function api(path, opts = {}) {
+    if (sdk) {
+      const input = { method: opts.method || 'GET', path: '/' + path };
+      if (opts.body) input.body = JSON.parse(opts.body);
+      const res = await sdk.app.request(input);
+      const data = (res && res.data) || {};
+      if (!res || res.status < 200 || res.status >= 300) throw Object.assign(new Error(data.message || data.code || String(res && res.status)), { code: data.code });
+      return data;
+    }
     const res = await fetch(path, { credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, ...opts });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw Object.assign(new Error(body.message || body.errorCode || res.statusText), { code: body.errorCode });
@@ -159,7 +171,7 @@
   async function loadEvents() {
     const all = [];
     for (const w of state.profile.workloads) {
-      try { all.push(...((await api('api/v1/engine/events?workload=' + encodeURIComponent(w.name))).items || [])); } catch (_) { /* keep others */ }
+      try { all.push(...((await api(`api/v1/engine/workloads/${encodeURIComponent(w.name)}/events`)).items || [])); } catch (_) { /* keep others */ }
     }
     state.events = all.sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp))).slice(0, 50);
     state.evPage = 0; renderEvents();
@@ -175,7 +187,7 @@
   async function loadLogs() {
     const c = $('log-container').value;
     if (!c) return;
-    try { const r = await api('api/v1/engine/logs?workload=' + encodeURIComponent(c)); $('logs').textContent = r.text || r.logs || ''; }
+    try { const r = await api(`api/v1/engine/workloads/${encodeURIComponent(c)}/logs`); $('logs').textContent = r.text || r.logs || ''; }
     catch (e) { $('logs').textContent = e.message; }
   }
   $('log-container').addEventListener('change', loadLogs);
@@ -191,5 +203,6 @@
     for (const t of state.profile.tools) { $('new-tool').append(el('option', { value: t.name }, t.name)); $('f-tool').append(el('option', { value: t.name }, t.name)); }
     renderFields();
     loadTasks();
+    if (host && host.dashboardHost && typeof host.dashboardHost.ready === 'function') host.dashboardHost.ready();
   })();
 })();

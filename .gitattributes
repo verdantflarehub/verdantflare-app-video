@@ -1,3 +1,6 @@
 
 # Sealed unified patches retain context-line spaces; their bytes are SHA-256 checked.
 services/video-minimax-h3-sol/patches/*.patch -whitespace
+# Studio dashboard assets are served byte-for-byte; their SHA-256 is pinned in
+# the Market Chart studio/asset-index.json, so line endings must never change.
+services/video-operator-control/internal/dashboard/web/** text eol=lf
