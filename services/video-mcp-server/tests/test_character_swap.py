@@ -39,22 +39,17 @@ class CapabilityTests(unittest.TestCase):
         self.delivery.executor = SimpleNamespace(gpu=self.gpu, processing={
             "character_swap": self.adapter, "regenerate_2k": self.adapter})
 
-    def test_cold_and_control_plane_failure_never_probe_or_scale(self):
-        self.gpu.engine_replicas.return_value = 0
-        result = self.delivery.character_swap_capability()
-        self.assertEqual((result["reason"], result["wake_on_task"], result["backend_ready"]),
-                         ("scaled_to_zero", True, False))
-        for status, expected in ((403, "rbac_denied"), (503, "k8s_unreachable")):
-            response = httpx.Response(status, request=httpx.Request("GET", "http://cluster/scale"))
-            self.gpu.engine_replicas.side_effect = httpx.HTTPStatusError("scale", request=response.request, response=response)
-            result = self.delivery.character_swap_capability()
-            self.assertEqual((result["reason"], result["orchestration_alive"], result["wake_on_task"]),
-                             (expected, False, False))
+    def test_operator_managed_engine_is_never_probed_or_scaled(self):
+        with patch.dict("os.environ", H3_CHARSWAP_OPERATOR_MCP_URL="http://h3-charswap-control:8080/mcp",
+                        VIDEO_ENGINE_CLUSTER_MCP_URL="http://video-engine-cluster-control:8080/mcp"):
+            for result, owner in ((self.delivery.character_swap_capability(), "video-minimax-h3-character-swap"),
+                                  (self.delivery.regenerate_capability(), "video-engine-cluster")):
+                self.assertEqual((result["readiness"], result["wake_on_task"], result["operator_app_id"]),
+                                 ("operator_managed", True, owner))
         self.adapter.client.get.assert_not_called()
-        self.gpu.scale_engine.assert_not_called()
+        self.assertFalse(hasattr(self.gpu, "scale_engine") and self.gpu.scale_engine.called)
 
     def test_hot_profile_matches_requested_weights(self):
-        self.gpu.engine_replicas.return_value = 1
         self.adapter.client.get.return_value = httpx.Response(200, json={"ready": True, "capabilities": {
             "character_swap_profiles": ["h3_character_swap_lora"], "character_lora_versions": ["v1"],
             "turbo_variants": ["fl2v_turbo_8step"]}})
@@ -104,9 +99,7 @@ class PendingAcquireTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "coordination.sqlite3"
             journal = EngineJournal(path)
-            gpu = Mock()
-            gpu.engine_replicas.return_value = 0
-            journal.wake(gpu, "character_swap", 10)
+            journal.recover_ready_generation("character_swap", "pod-a", 10)
             journal.observed("character_swap", "woken_pod_uid", "pod-a")
             journal = EngineJournal(path)
             for phase, uid in (("bound_pod_uid", "pod-b"), ("dispatched_pod_uid", "pod-a")):

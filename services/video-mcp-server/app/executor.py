@@ -26,7 +26,7 @@ from .channel_errors import MESSAGES
 from .gpu_lease import (
     SCHEDULER_CONSUMER_SPECS,
     EngineConcurrencyGate,
-    GpuCoordinator,
+    GpuQueueSettings,
     LeaseBusy,
     LocalGpuStageSlot,
     SchedulerError,
@@ -189,7 +189,7 @@ class VideoExecutor:
             holder_app_id="video-mcp",
             pending_releases_path=(Path(journal_dir) / "gpu_pending_releases.json") if journal_dir is not None else None,
         )
-        self.gpu = GpuCoordinator.from_environment(scheduler_enabled=self.scheduler.enabled)
+        self.gpu = GpuQueueSettings.from_environment()
         self.stage_slot = LocalGpuStageSlot.from_environment(
             self.tasks,
             scheduler_enabled=self.scheduler.enabled,
@@ -917,32 +917,13 @@ class VideoExecutor:
         )
 
     def _int8_scaling_enabled(self) -> bool:
-        return bool(self.scheduler.enabled and (self.gpu.enabled or getattr(self.gpu, "scale_enabled", False)))
+        # Engine warm/scale-to-zero moved to the owning operator control planes
+        # (Runtime operator-engine interface); Video MCP never scales Deployments.
+        return False
 
     def wake_int8(self, service, url, headers):
-        if not self._int8_scaling_enabled():
-            return None
-        self.engine_journal.wake(self.gpu, service, time.time())
-        deadline = time.monotonic() + int(os.getenv("VIDEO_ENGINE_READY_TIMEOUT_SECONDS", "180"))
-        while time.monotonic() < deadline:
-            try:
-                response = self.client.get(f"{url}/health", headers=headers, timeout=5)
-                data = response.json() if response.status_code == 200 else {}
-                identity = data.get("runtime_identity")
-                caps = data.get("capabilities") if isinstance(data.get("capabilities"), dict) else {}
-                profiles = caps.get(service + "_profiles", [])
-                backend = self.processing[service].backend
-                if (data.get("ready") is True and (backend in profiles or caps.get("backend") == backend)
-                        and self._has_concrete_runtime_identity(identity)):
-                    state = self.engine_journal.generation(service)
-                    if state is None or (state.get("woken_pod_uid") and state["woken_pod_uid"] != identity["pod_uid"]):
-                        self.recover_ready_engine(service, identity["pod_uid"])
-                    self.engine_journal.observed(service, "woken_pod_uid", identity["pod_uid"])
-                    return identity
-            except (httpx.HTTPError, TypeError, ValueError):
-                pass
-            time.sleep(1)
-        raise ExecutionError("runtime_not_ready")
+        """Retired: engines are warmed by their operator apps, not by Video MCP."""
+        return None
 
     def reconcile_pending_grant(self, record, attempt_id, service, target_identity, leases, *, resume):
         matches = sorted((item for item in leases
@@ -1411,13 +1392,6 @@ class VideoExecutor:
                         raise LeaseBusy(holder_name)
                     return False
 
-        if self.gpu.enabled:
-            if not self.gpu.try_acquire():
-                if self.stage_slot.enabled:
-                    self.stage_slot.release(task_id, force=True)
-                if queue_seconds <= 0 or elapsed >= queue_seconds:
-                    raise LeaseBusy(self.gpu.lease_name)
-                return False
         return True
 
     def defer_local_gpu_queue(self, record: TaskRecord, *, waiting_reason: str | None = None) -> TaskRecord:
@@ -1482,11 +1456,6 @@ class VideoExecutor:
                 self.release_local_slots(task_id)
         except Exception:
             pass
-        if self.gpu.enabled and not self.scheduler.enabled:
-            try:
-                self.reconcile_gpu()
-            except Exception:
-                logging.getLogger(__name__).warning("GPU lease reconciliation deferred after dispatch")
 
     def _load_routes(self) -> dict[str, dict[str, object]]:
         raw = os.environ.get("H3_RUNTIME_ROUTES", "")
@@ -2460,167 +2429,7 @@ class VideoExecutor:
             except Exception:
                 logging.getLogger(__name__).warning("Expired admission reconciliation deferred: %s", path.stem)
 
-    def recover_ready_engine(self, service, uid):
-        if not self.tasks.root.is_dir():
-            raise ExecutionError("engine_generation_requires_reconciliation")
-        leases = self.scheduler.list_leases()
-        for pending in self.engine_journal.pending(service):
-            try:
-                ptask = self.tasks.get(pending["task_id"])
-            except Exception as exc:
-                raise ExecutionError("engine_generation_requires_reconciliation") from exc
-            if ptask.status not in TERMINAL_TASK_STATUS:
-                raise ExecutionError("engine_generation_requires_reconciliation")
-            self.reconcile_pending_grant(ptask, pending["attempt_id"], service, None, leases, resume=False)
-            self.engine_journal.confirm_acquire(ptask.video_task_id, pending["attempt_id"], service)
-        if self.engine_journal.pending(service):
-            raise ExecutionError("engine_generation_requires_reconciliation")
-        active_lease_ids = {
-            str(l.get("lease_id") or "")
-            for l in leases
-            if l.get("state") not in {"expired", "released"} and l.get("lease_id")
-        }
-        pending_releases = getattr(self.scheduler, "_pending_releases", None) or {}
-        for path in self.tasks.root.iterdir():
-            if not path.match("video_task_*.json"):
-                continue
-            task = TaskRecord.model_validate_json(path.read_bytes())
-            ps = task.provider_state or {}
-            if service in {task.service, ps.get("_gpu_active_service"), (task.delivery or {}).get("stage")}:
-                if ps.get("gpu_dispatched") and task.status not in TERMINAL_TASK_STATUS:
-                    raise ExecutionError("engine_generation_requires_reconciliation")
-                if ps.get("_gpu_lease_owned") and not ps.get("_gpu_lease_released"):
-                    lease_doc = ps.get("_gpu_lease") if isinstance(ps.get("_gpu_lease"), dict) else {}
-                    lease_id = str(lease_doc.get("lease_id") or "")
-                    if (
-                        task.status in TERMINAL_TASK_STATUS
-                        and ps.get("worker_settled") is not False
-                        and lease_id not in active_lease_ids
-                        and lease_id not in pending_releases
-                    ):
-                        ps = {**ps, "_gpu_lease_released": True}
-                        self.tasks.update(task, provider_state=ps)
-                    else:
-                        raise ExecutionError("engine_generation_requires_reconciliation")
-        if any(l.get("stage_id") == service and l.get("state") not in {"expired", "released"}
-               for l in leases):
-            raise ExecutionError("engine_generation_requires_reconciliation")
-        self.engine_journal.recover_ready_generation(service, uid, time.time())
-
-    def retire_idle_engine(self, service, *, rollback=False):
-        if not self._int8_scaling_enabled():
-            return
-        journal = self.engine_journal
-        state = journal.generation(service)
-        if self.gpu.engine_replicas(service) != 1:
-            return
-        with self._lock:
-            if not state:
-                url, headers = self._resolve_service_runtime_target(service)
-                response = self.client.get(f"{url}/health", headers=headers, timeout=5)
-                health = response.json() if response.status_code == 200 else {}
-                identity = health.get("runtime_identity")
-                if health.get("ready") is True and self._has_concrete_runtime_identity(identity):
-                    self.recover_ready_engine(service, identity["pod_uid"])
-                return
-            previous = self._engine_idle_observations.pop(service, None)
-            self.scheduler.flush_pending_releases()
-            with self.scheduler._journal_lock:
-                if self.scheduler._pending_releases:
-                    return
-            owners = set()
-            latest = state["last_active"]
-            if not self.tasks.root.is_dir():
-                return
-            for pending in journal.pending(service):
-                task = self.tasks.get(pending["task_id"])
-                if task.status not in TERMINAL_TASK_STATUS:
-                    return
-                self.reconcile_pending_grant(task, pending["attempt_id"], service, None,
-                                             self.scheduler.list_leases(), resume=False)
-                journal.confirm_acquire(task.video_task_id, pending["attempt_id"], service)
-            for path in self.tasks.root.iterdir():
-                if not path.match("video_task_*.json"):
-                    continue
-                rec = TaskRecord.model_validate_json(path.read_bytes())
-                ps = rec.provider_state or {}
-                pipeline = rec.delivery or {}
-                if rec.service != service and ps.get("_gpu_active_service") != service and pipeline.get("stage") != service:
-                    continue
-                owners.add(rec.video_task_id)
-                if self.collector.eligible(rec) or (rec.collection or {}).get("state") in {"downloading", "retry_wait"}:
-                    return
-                if rec.status not in TERMINAL_TASK_STATUS or pipeline.get("status") in {"queued", "running"}:
-                    return
-                if ps.get("worker_settled") is False:
-                    return
-                lease = ps.get("_gpu_lease") or {}
-                reconciliation = ps.get("admission_reconciliation") or {}
-                sealed_without_grant = (
-                    lease.get("state") == "expired" and lease.get("never_granted") is True
-                    and ps.get("gpu_dispatched") is False and ps.get("worker_settled") is True
-                    and reconciliation.get("outcome") == "unstarted_fence_sealed"
-                    and reconciliation.get("runtime_task_found") is False
-                )
-                if ps.get("_gpu_lease_owned") and not ps.get("_gpu_lease_released") and not sealed_without_grant:
-                    return
-                if rec.completed_at:
-                    latest = max(latest, datetime.fromisoformat(rec.completed_at).timestamp())
-            with self._state_guard:
-                if owners.intersection(self._submitting_tasks):
-                    return
-            with self.collector.lock:
-                if owners.intersection(self.collector.active):
-                    return
-            for lease in self.scheduler.list_leases():
-                if lease.get("state") not in {"expired", "released"} and (
-                    lease.get("stage_id") == service or lease.get("holder_task_id") in owners
-                    or lease.get("consumer_kind") == "video." + service):
-                    return
-            # Wall time survives restarts. The process-local observation also requires
-            # a full idle interval even if the wall clock jumps forwards.
-            if not rollback:
-                idle_key = (state["generation"], latest)
-                if previous is None or previous[0] != idle_key:
-                    previous = (idle_key, time.monotonic())
-                self._engine_idle_observations[service] = previous
-                if (time.monotonic() - previous[1] < self.gpu.idle_seconds
-                        or time.time() - latest < self.gpu.idle_seconds):
-                    return
-            from contextlib import closing
-            with closing(journal.connect()) as db, db:
-                db.execute("BEGIN IMMEDIATE")
-                current = db.execute("SELECT * FROM engine_scale_state WHERE service=?", (service,)).fetchone()
-                if not current or dict(current) != state:
-                    return
-                if db.execute("SELECT 1 FROM pending_lease_acquires WHERE service=? LIMIT 1", (service,)).fetchone():
-                    return
-                url, headers = self._resolve_service_runtime_target(service)
-                try:
-                    resp = self.client.get(f"{url}/health", headers=headers, timeout=5)
-                    body = resp.json() if resp.status_code == 200 else None
-                except (ValueError, httpx.HTTPError):
-                    body = None
-                if body is None:
-                    if db.execute("SELECT 1 FROM recovered_engine_generations WHERE service=? AND generation=?",
-                                  (service, state["generation"])).fetchone():
-                        return
-                    if state["bound_pod_uid"] or state["dispatched_pod_uid"]:
-                        return
-                elif (not isinstance(body, dict) or body.get("gpu_worker_active") is not False
-                      or body.get("active_task_ids") != [] or body.get("reap_stalled") is True
-                      or not state["woken_pod_uid"]
-                      or (body.get("runtime_identity") or {}).get("pod_uid") != state["woken_pod_uid"]):
-                    return
-                self.gpu.scale_engine(service, 0)
-
     def reconcile_gpu(self) -> None:
-        if self._int8_scaling_enabled():
-            for engine in ("regenerate_2k", "character_swap", "lipsync"):
-                try:
-                    self.retire_idle_engine(engine)
-                except Exception:
-                    logging.getLogger(__name__).exception("Engine idle reconciliation deferred for %s", engine)
         if self.scheduler.enabled:
             self.reconcile_expired_admissions()
             try:
@@ -2681,31 +2490,6 @@ class VideoExecutor:
                 except OSError:
                     pass
             self.dispatch_queued_local_tasks()
-            return
-        if not self.gpu.enabled:
-            return
-        with self._state_guard:
-            in_flight = self._reserving_count > 0 or bool(self._submitting_tasks)
-        if in_flight:
-            self.gpu.renew_existing()
-            return
-        if not self._lock.acquire(blocking=False):
-            self.gpu.renew_existing()
-            return
-        try:
-            try:
-                active = self._local_h3_active()
-            except Exception:
-                self.gpu.renew_existing()
-                raise
-            if active:
-                if not self.gpu.try_acquire():
-                    logging.getLogger(__name__).warning("GPU lease recovery waiting for existing holder")
-            else:
-                self.gpu.release()
-        finally:
-            self._lock.release()
-        self.dispatch_queued_local_tasks()
 
     def _local_h3_active(self) -> bool:
         root = getattr(self.tasks, "root", None)

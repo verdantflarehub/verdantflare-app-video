@@ -26,6 +26,7 @@ from . import __version__, titles
 from .content_rating import ContentRatingError, ContentRatingStore, include_nsfw_from_headers
 from .executor import ExecutionError, VideoExecutor
 from .channel_errors import MESSAGES, tool_errors
+from . import operator_forward
 from .dashboard import Dashboard, _etag_matches, public_admission_reconciliation, public_gpu_queue, public_task
 from .registry import EtcdRegistry
 from .collection import public_collection
@@ -358,6 +359,10 @@ def video_h3_latent_preview(video_task_id: str) -> types.CallToolResult:
 def video_depth_generate(project_id: str, idempotency_key: str, source_artifact_id: str,
                          model: str = "video-depth-anything", output_format: str = "mp4") -> types.CallToolResult:
     """Queue temporal RGB-to-depth conversion of a registered project video."""
+    forwarded = _operator_alias("video.depth", "depth", project_id, idempotency_key, {
+        "source_artifact_id": source_artifact_id, "output_format": output_format})
+    if forwarded is not None:
+        return _result(forwarded)
     record = executor.depth.generate(project_id=project_id, idempotency_key=idempotency_key,
                                     source_artifact_id=source_artifact_id, model=model, output_format=output_format)
     return _result({**executor.depth.public_status(record), **titles.project(executor.tasks, record)})
@@ -365,6 +370,8 @@ def video_depth_generate(project_id: str, idempotency_key: str, source_artifact_
 
 @mcp.tool(name="video.depth.status")
 def video_depth_status(video_task_id: str) -> types.CallToolResult:
+    if (forwarded := _operator_task(video_task_id)) is not None:
+        return forwarded
     if _is_task_nsfw(_active_tasks().get(video_task_id)):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
     record = executor.depth.status(video_task_id)
@@ -375,6 +382,8 @@ def video_depth_status(video_task_id: str) -> types.CallToolResult:
 
 @mcp.tool(name="video.depth.result")
 def video_depth_result(video_task_id: str) -> types.CallToolResult:
+    if (forwarded := _operator_task(video_task_id)) is not None:
+        return forwarded
     if _is_task_nsfw(_active_tasks().get(video_task_id)):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
     record = executor.depth.result(video_task_id)
@@ -386,6 +395,8 @@ def video_depth_result(video_task_id: str) -> types.CallToolResult:
 @mcp.tool(name="video.depth.preview")
 def video_depth_preview(video_task_id: str) -> types.CallToolResult:
     """Get an immutable side-by-side source RGB / grayscale depth MP4."""
+    if (forwarded := _operator_task(video_task_id)) is not None:
+        return forwarded
     if _is_task_nsfw(_active_tasks().get(video_task_id)):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
     record = executor.depth.result(video_task_id)
@@ -415,6 +426,10 @@ def video_interpolate_generate(project_id: str, idempotency_key: str, source_art
                                backend: str = "rife") -> types.CallToolResult:
     """Double a project video's CFR frame rate with RIFE, preserving duration and dimensions."""
     authorize(executor.client, project_id)
+    forwarded = _operator_alias("video.interpolate", "interpolate", project_id, idempotency_key, {
+        "source_artifact_id": source_artifact_id, "target_fps_num": target_fps_num, "target_fps_den": target_fps_den})
+    if forwarded is not None:
+        return _result(forwarded)
     adapter = executor.processing["interpolate"]
     record = adapter.generate(project_id=project_id, idempotency_key=idempotency_key,
         source_artifact_id=source_artifact_id, target_fps_num=target_fps_num,
@@ -457,6 +472,8 @@ def video_sr_preview(video_task_id: str) -> types.CallToolResult:
 
 @mcp.tool(name="video.interpolate.status")
 def video_interpolate_status(video_task_id: str) -> types.CallToolResult:
+    if (forwarded := _operator_task(video_task_id)) is not None:
+        return forwarded
     existing = _active_tasks().get(video_task_id)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
@@ -470,6 +487,8 @@ def video_interpolate_status(video_task_id: str) -> types.CallToolResult:
 
 @mcp.tool(name="video.interpolate.result")
 def video_interpolate_result(video_task_id: str) -> types.CallToolResult:
+    if (forwarded := _operator_task(video_task_id)) is not None:
+        return forwarded
     existing = _active_tasks().get(video_task_id)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
@@ -483,6 +502,8 @@ def video_interpolate_result(video_task_id: str) -> types.CallToolResult:
 
 @mcp.tool(name="video.interpolate.preview")
 def video_interpolate_preview(video_task_id: str) -> types.CallToolResult:
+    if (forwarded := _operator_task(video_task_id)) is not None:
+        return forwarded
     existing = _active_tasks().get(video_task_id)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
@@ -507,6 +528,13 @@ def _submit_regenerate_2k(
     postprocess: dict | None = None,
 ) -> dict[str, object]:
     authorize(executor.client, project_id)
+    from .delivery import normalize_regenerate_postprocess
+    forwarded = _operator_alias("video.regenerate_2k", "regenerate_2k", project_id, idempotency_key, {
+        "source_artifact_id": source_artifact_id, "grid_mode": grid_mode, "prompt": prompt, "seed": seed,
+        "postprocess": normalize_regenerate_postprocess(postprocess)}) if operator_forward.operator_url(
+        operator_forward.ENGINE_CLUSTER) else None
+    if forwarded is not None:
+        return forwarded
     adapter = executor.processing["regenerate_2k"]
     warning = None
     cleaned_title = None
@@ -547,6 +575,12 @@ def video_character_swap(project_id: str, idempotency_key: str, source_artifact_
                          seed_mode: str = "fixed") -> types.CallToolResult:
     """Replace one person in a project video using its target character image."""
     authorize(executor.client, project_id)
+    forwarded = _operator_alias("video.character_swap", "character_swap", project_id, idempotency_key, {
+        "source_artifact_id": source_artifact_id, "character_image_artifact_id": character_image_artifact_id,
+        "prompt": prompt, "seed": seed, "character_lora_version": character_lora_version, "lora_strength": lora_strength,
+        "turbo_variant": turbo_variant, "resolution_preset": resolution_preset, "seed_mode": seed_mode})
+    if forwarded is not None:
+        return _result(forwarded)
     adapter = executor.processing["character_swap"]
     record = adapter.generate(project_id=project_id, idempotency_key=idempotency_key,
         source_artifact_id=source_artifact_id, character_image_artifact_id=character_image_artifact_id,
@@ -588,6 +622,8 @@ def video_regenerate_2k_generate(
 @mcp.tool(name="video.regenerate_2k.status")
 @tool_errors
 def video_regenerate_2k_status(video_task_id: str) -> types.CallToolResult:
+    if (forwarded := _operator_task(video_task_id)) is not None:
+        return forwarded
     existing = _active_tasks().get(video_task_id)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
@@ -602,6 +638,8 @@ def video_regenerate_2k_status(video_task_id: str) -> types.CallToolResult:
 @mcp.tool(name="video.regenerate_2k.result")
 @tool_errors
 def video_regenerate_2k_result(video_task_id: str) -> types.CallToolResult:
+    if (forwarded := _operator_task(video_task_id)) is not None:
+        return forwarded
     existing = _active_tasks().get(video_task_id)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
@@ -616,6 +654,8 @@ def video_regenerate_2k_result(video_task_id: str) -> types.CallToolResult:
 @mcp.tool(name="video.regenerate_2k.preview")
 @tool_errors
 def video_regenerate_2k_preview(video_task_id: str) -> types.CallToolResult:
+    if (forwarded := _operator_task(video_task_id)) is not None:
+        return forwarded
     existing = _active_tasks().get(video_task_id)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
@@ -630,6 +670,8 @@ def video_regenerate_2k_preview(video_task_id: str) -> types.CallToolResult:
 @mcp.tool(name="video.character_swap.status")
 @tool_errors
 def video_character_swap_status(video_task_id: str) -> types.CallToolResult:
+    if (forwarded := _operator_task(video_task_id)) is not None:
+        return forwarded
     existing = _active_tasks().get(video_task_id)
     if existing.service != "character_swap" or _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
@@ -644,6 +686,8 @@ def video_character_swap_status(video_task_id: str) -> types.CallToolResult:
 @mcp.tool(name="video.character_swap.result")
 @tool_errors
 def video_character_swap_result(video_task_id: str) -> types.CallToolResult:
+    if (forwarded := _operator_task(video_task_id)) is not None:
+        return forwarded
     existing = _active_tasks().get(video_task_id)
     if existing.service != "character_swap" or _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
@@ -658,6 +702,8 @@ def video_character_swap_result(video_task_id: str) -> types.CallToolResult:
 @mcp.tool(name="video.character_swap.preview")
 @tool_errors
 def video_character_swap_preview(video_task_id: str) -> types.CallToolResult:
+    if (forwarded := _operator_task(video_task_id)) is not None:
+        return forwarded
     existing = _active_tasks().get(video_task_id)
     if existing.service != "character_swap" or _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
@@ -700,6 +746,11 @@ def video_lipsync(
             ):
                 if t_store.is_record_nsfw(src_rec, r_store):
                     raise TaskNotFound(f"NOT_FOUND: {source_video_artifact_id}")
+    forwarded = _operator_alias("video.lipsync", "lipsync", project_id, idempotency_key, {
+        "source_video_artifact_id": source_video_artifact_id, "audio_artifact_id": audio_artifact_id,
+        "inference_steps": inference_steps, "guidance_scale": guidance_scale, "seed": seed, "audio_mix_mode": audio_mix_mode})
+    if forwarded is not None:
+        return _result(forwarded)
     tok = titles.PROVIDED_TITLE.set(titles.validate_title(title) if title is not None else None)
     try:
         adapter = executor.processing["lipsync"]
@@ -722,6 +773,8 @@ def video_lipsync(
 @mcp.tool(name="video.lipsync.status")
 @tool_errors
 def video_lipsync_status(video_task_id: str) -> types.CallToolResult:
+    if (forwarded := _operator_task(video_task_id)) is not None:
+        return forwarded
     existing = _active_tasks().get(video_task_id)
     if existing.service != "lipsync" or _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
@@ -736,6 +789,8 @@ def video_lipsync_status(video_task_id: str) -> types.CallToolResult:
 @mcp.tool(name="video.lipsync.result")
 @tool_errors
 def video_lipsync_result(video_task_id: str) -> types.CallToolResult:
+    if (forwarded := _operator_task(video_task_id)) is not None:
+        return forwarded
     existing = _active_tasks().get(video_task_id)
     if existing.service != "lipsync" or _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
@@ -750,6 +805,8 @@ def video_lipsync_result(video_task_id: str) -> types.CallToolResult:
 @mcp.tool(name="video.lipsync.preview")
 @tool_errors
 def video_lipsync_preview(video_task_id: str) -> types.CallToolResult:
+    if (forwarded := _operator_task(video_task_id)) is not None:
+        return forwarded
     existing = _active_tasks().get(video_task_id)
     if existing.service != "lipsync" or _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
@@ -765,10 +822,45 @@ def _result(value: dict[str, object]) -> types.CallToolResult:
     return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(value, ensure_ascii=False))], structuredContent=value)
 
 
+def _operator_alias(alias: str, service: str, project_id: str, idempotency_key: str | None, arguments: dict) -> dict | None:
+    """Forward a migrated tool to its operator app when that operator is configured."""
+    owner = operator_forward.OPERATOR_FOR_SERVICE.get(service)
+    if not owner or not operator_forward.operator_url(owner):
+        return None
+    return operator_forward.forward(alias, arguments, project_id=project_id, idempotency_key=idempotency_key)
+
+
+def _forward_h3_generation(alias: str, *, route: str | None, project_id: str, idempotency_key: str, prompt: str,
+                           duration_seconds: int, aspect_ratio: str | None, references: dict | None,
+                           quality_profile: str | None, postprocess: dict | None) -> types.CallToolResult | None:
+    """FastH3 / Singularity routes (and their P2 2K / P3 RIFE chain) run in video-engine-cluster."""
+    service = executor._service_for_route(route or executor.runtime_route)
+    if service not in {"h3-fasth3", "h3-singularity"}:
+        return None
+    if not operator_forward.operator_url(operator_forward.ENGINE_CLUSTER):
+        return None
+    from .delivery import normalize as normalize_postprocess
+    authorize(executor.client, project_id)
+    chain = normalize_postprocess(postprocess, service)
+    forwarded = operator_forward.forward(alias, {
+        "prompt": prompt, "route": service, "duration_seconds": duration_seconds, "aspect_ratio": aspect_ratio,
+        "references": references or None, "quality_profile": quality_profile, "postprocess": chain,
+    }, project_id=project_id, idempotency_key=idempotency_key)
+    return _result(forwarded)
+
+
+def _operator_task(task_id: str) -> types.CallToolResult | None:
+    """Status/result of a task that lives in an operator ledger (vec-/vls-/hcs- ids)."""
+    if not operator_forward.operator_for_task(task_id or ""):
+        return None
+    return _result(operator_forward.status(task_id))
+
+
 @mcp.tool(name="video.capabilities")
 def video_capabilities() -> types.CallToolResult:
     """Read adapter limits and live Singularity readiness; readiness is not GPU acceptance."""
-    return _result(executor.capabilities())
+    caps = executor.capabilities()
+    return _result({**caps, "operator_apps": operator_forward.capabilities()})
 
 
 @mcp.tool(name="video.import")
@@ -878,10 +970,8 @@ def video_preflight(project_id: str, prompt: str = "",
             "seed": 1247 if seed is None else seed,
             "audio_mix_mode": audio_mix_mode,
         })
-        try:
-            readiness = "ready" if executor.gpu.engine_replicas("lipsync") else "scaled_to_zero"
-        except Exception:
-            readiness = "scaled_to_zero"
+        # Engine scale state belongs to the video-lipsync operator; Video MCP reads no Deployments.
+        readiness = "operator_managed" if operator_forward.operator_url(operator_forward.LIPSYNC) else "wake_on_task"
         return _result({
             **request,
             "business_type": "video_lipsync",
@@ -1090,6 +1180,11 @@ def video_create(prompt: str,
                   workflow_params: dict[str, object] | None = None,
                   upscale: str | None = None) -> types.CallToolResult:
     """Create an asynchronous video generation task."""
+    forwarded = _forward_h3_generation("video.create", route=route, project_id=project_id, idempotency_key=idempotency_key,
+                                       prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
+                                       references=references, quality_profile=quality_profile, postprocess=postprocess)
+    if forwarded is not None:
+        return forwarded
     record, naming = titles.create(executor, title=title, project_id=project_id, idempotency_key=idempotency_key, model=model,
                                prompt=prompt, duration_seconds=duration_seconds,
                                aspect_ratio=aspect_ratio, references=references or {}, route=route,
@@ -1124,6 +1219,11 @@ def video_generate(project_id: str, idempotency_key: str, model: str, prompt: st
     References must be registered project artifacts.
     Routes never fall back; retain the returned task id.
     """
+    forwarded = _forward_h3_generation("video.generate", route=route, project_id=project_id, idempotency_key=idempotency_key,
+                                       prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
+                                       references=references, quality_profile=quality_profile, postprocess=postprocess)
+    if forwarded is not None:
+        return forwarded
     record, naming = titles.create(executor, title=title, project_id=project_id, idempotency_key=idempotency_key, model=model,
                                prompt=prompt, duration_seconds=duration_seconds,
                                aspect_ratio=aspect_ratio, references=references, route=route,
@@ -1179,6 +1279,8 @@ def video_status(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
     tid = video_task_id or task_id
     if not tid:
         return _result({"error": "task_id is required"})
+    if (forwarded := _operator_task(tid)) is not None:
+        return forwarded
     t_store = _active_tasks()
     existing = t_store.get(tid)
     if _is_task_nsfw(existing):
@@ -1216,6 +1318,8 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
     tid = video_task_id or task_id
     if not tid:
         return _result({"error": "task_id is required"})
+    if (forwarded := _operator_task(tid)) is not None:
+        return forwarded
     t_store = _active_tasks()
     a_store = _active_artifacts()
     existing = t_store.get(tid)
@@ -1337,6 +1441,10 @@ def video_depth(source_artifact_id: str, project_id: str, idempotency_key: str =
                 model: str = "video-depth-anything", output_format: str = "mp4") -> types.CallToolResult:
     import uuid
     actual_idem = idempotency_key or f"idem_{uuid.uuid4().hex[:12]}"
+    forwarded = _operator_alias("video.depth", "depth", project_id, actual_idem, {
+        "source_artifact_id": source_artifact_id, "output_format": output_format})
+    if forwarded is not None:
+        return _result(forwarded)
     record = executor.depth.generate(project_id=project_id, idempotency_key=actual_idem,
                                      source_artifact_id=source_artifact_id, model=model, output_format=output_format)
     res = executor.depth.public_status(record)
@@ -1364,6 +1472,10 @@ def video_interpolate(source_artifact_id: str, project_id: str, idempotency_key:
                       target_fps_num: int = 48, target_fps_den: int = 1,
                       backend: str = "rife") -> types.CallToolResult:
     authorize(executor.client, project_id)
+    forwarded = _operator_alias("video.interpolate", "interpolate", project_id, idempotency_key, {
+        "source_artifact_id": source_artifact_id, "target_fps_num": target_fps_num, "target_fps_den": target_fps_den})
+    if forwarded is not None:
+        return _result(forwarded)
     adapter = executor.processing["interpolate"]
     record = adapter.generate(project_id=project_id, idempotency_key=idempotency_key,
         source_artifact_id=source_artifact_id, target_fps_num=target_fps_num,

@@ -265,22 +265,15 @@ class Delivery:
                           turbo_variants=['fl2v_turbo_8step', 'pika_h3_flex_turbo_8step_hd_ref2va'])
             for key in ('grid_modes', 'default_grid_mode', 'generation_routes'):
                 result.pop(key)
+        from .operator_forward import OPERATOR_FOR_SERVICE, operator_url
+        owner = OPERATOR_FOR_SERVICE.get(service)
+        if owner and operator_url(owner):
+            # Scale state is owned by the operator app; Video MCP no longer reads Deployments.
+            result.update(readiness='operator_managed', reason='operator_managed', configured=True, wake_on_task=True,
+                          orchestration_alive=True, operator_app_id=owner)
+            return result
         if not configured:
             return result
-        gpu = self.executor.gpu
-        if gpu.enabled and gpu.api is not None:
-            try:
-                if gpu.engine_replicas(service) == 0:
-                    result.update(readiness='scaled_to_zero', reason='scaled_to_zero',
-                                  wake_on_task=True, orchestration_alive=True)
-                    return result
-            except httpx.HTTPStatusError as exc:
-                reason = 'rbac_denied' if exc.response.status_code in {401, 403} else 'k8s_unreachable'
-                result.update(readiness=reason, reason=reason)
-                return result
-            except (OSError, RuntimeError, ValueError, httpx.HTTPError):
-                result.update(readiness='k8s_unreachable', reason='k8s_unreachable')
-                return result
         result['orchestration_alive'] = True
         try:
             response = adapter.client.get(f'{runtime_url}/health', headers=runtime_headers, timeout=5)
@@ -524,8 +517,6 @@ class Delivery:
             lease_doc = owner_pstate.get('_gpu_lease')
 
         next_url, next_headers, _ = next_adapter._runtime_target()
-        if next_stage_id == 'regenerate_2k':
-            self.executor.wake_int8('regenerate_2k', next_url, next_headers)
         next_ident = self.executor.probe_runtime_identity(next_url, next_headers)
         lease_gpu = str(lease_doc.get('gpu_uuid') or '')
         if not lease_gpu and isinstance(lease_doc.get('gpu_uuids'), list) and lease_doc['gpu_uuids']:

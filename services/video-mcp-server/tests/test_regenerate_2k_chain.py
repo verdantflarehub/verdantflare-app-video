@@ -689,7 +689,7 @@ class Regenerate2kChainAndTimeoutTest(unittest.TestCase):
         self.assertEqual(len(list(self.tasks.root.glob("video_task_*.json"))), 0)
         self.singularity_ready = True
 
-        # I6: cold standby unreachable /health with zero active h3-singularity tasks must NOT hold gpu-task-h3.
+        # I6: cold standby unreachable /health with zero active h3-singularity tasks must NOT keep the H3 generation slot active.
         self.singularity_reachable = False
         self.assertFalse(self.executor._local_h3_active())
 

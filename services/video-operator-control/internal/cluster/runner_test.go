@@ -1,0 +1,309 @@
+package cluster_test
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/cluster"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/engine"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/operator"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/profiles"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/testfakes"
+)
+
+type rig struct {
+	j      *testfakes.Journal
+	leases *testfakes.Leases
+	rt     *testfakes.Runtime
+	eng    *testfakes.Engines
+	runner *cluster.Runner
+	ledger *operator.Ledger
+	now    time.Time
+}
+
+func newRig(appID string, ws []engine.Workload, plan cluster.Planner, gpus map[string]string) *rig {
+	j := &testfakes.Journal{}
+	scope := map[string]bool{}
+	for _, w := range ws {
+		scope[w.Name] = true
+	}
+	r := &rig{j: j, now: time.Unix(1_800_000_000, 0)}
+	r.leases = &testfakes.Leases{J: j, Holder: appID, Budget: 30000}
+	r.rt = &testfakes.Runtime{J: j, Scope: scope, Replicas: map[string]int{}}
+	r.eng = &testfakes.Engines{J: j, GPUs: gpus}
+	r.ledger = operator.NewLedger("t")
+	r.runner = &cluster.Runner{AppID: appID, Ledger: r.ledger, Leases: r.leases, Runtime: r.rt, Engines: r.eng, Workloads: ws, Plan: plan,
+		Now: func() time.Time { return r.now }, Sleep: func(time.Duration) {}}
+	return r
+}
+
+func clusterRig(gpus map[string]string) *rig {
+	ws := profiles.EngineClusterWorkloads()
+	r := newRig(profiles.EngineClusterAppID, ws, profiles.EngineClusterPlanner(ws), gpus)
+	r.rt.Replicas[profiles.WorkloadRIFE] = 1 // RIFE is resident with one replica
+	return r
+}
+
+func (r *rig) run(t *testing.T, tool string, args map[string]any) operator.Task {
+	t.Helper()
+	p := profiles.EngineClusterProfile()
+	if r.runner.AppID == profiles.CharSwapAppID {
+		p = profiles.CharSwapProfile()
+	}
+	var spec operator.ToolSpec
+	for _, s := range p.Tools {
+		if s.Name == tool {
+			spec = s
+		}
+	}
+	params, in, err := spec.Normalize(args)
+	if err != nil {
+		t.Fatalf("normalize %s: %v", tool, err)
+	}
+	route, _ := params["route"].(string)
+	task, _, err := r.ledger.CreateOrReplay(operator.Task{Tool: tool, OrganizationID: "org", ProjectID: "prj", Params: params, InputArtifact: in, Route: route, ParamsDigest: operator.Digest(tool, params)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.runner.Execute(context.Background(), task.TaskID)
+	out, _ := r.ledger.Get("", task.TaskID)
+	return out
+}
+
+func indexOf(calls []string, prefix string) int {
+	for i, c := range calls {
+		if strings.HasPrefix(c, prefix) {
+			return i
+		}
+	}
+	return -1
+}
+
+func count(calls []string, prefix string) int {
+	n := 0
+	for _, c := range calls {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestEngineClusterOwnsExactlyFiveWorkloads(t *testing.T) {
+	ws := profiles.EngineClusterWorkloads()
+	want := []string{profiles.WorkloadFastH3, profiles.WorkloadRegen2K, profiles.WorkloadSingularity, profiles.WorkloadRIFE, profiles.WorkloadDepth}
+	if len(ws) != 5 {
+		t.Fatalf("expected 5 workloads, got %d", len(ws))
+	}
+	for i, w := range ws {
+		if w.Name != want[i] {
+			t.Fatalf("workload %d = %s, want %s", i, w.Name, want[i])
+		}
+		if w.Name == profiles.WorkloadCharSwap || w.Name == profiles.WorkloadLipSync {
+			t.Fatalf("standalone operator workload leaked into cluster: %s", w.Name)
+		}
+	}
+	m := map[string]engine.Workload{}
+	for _, w := range ws {
+		m[w.Name] = w
+	}
+	if !m[profiles.WorkloadRIFE].Resident || m[profiles.WorkloadRIFE].IdleScaleToZero {
+		t.Fatal("RIFE must stay resident with one replica")
+	}
+	if !m[profiles.WorkloadSingularity].ColdStandby || m[profiles.WorkloadSingularity].ExclusiveGroup != m[profiles.WorkloadFastH3].ExclusiveGroup {
+		t.Fatal("Singularity must be the cold standby in the FastH3 exclusive group")
+	}
+	names := map[string]bool{}
+	for _, tl := range profiles.EngineClusterProfile().Tools {
+		names[tl.Name] = true
+	}
+	for _, n := range []string{"videoh3.generate", "videoh3.regenerate2k", "videoh3.interpolate", "videoh3.depth"} {
+		if !names[n] {
+			t.Fatalf("missing tool %s", n)
+		}
+	}
+}
+
+func TestSameCardP1P2P3HandoffThenDowngrade(t *testing.T) {
+	r := clusterRig(nil) // every engine on GPU-0
+	task := r.run(t, "videoh3.generate", map[string]any{"project_id": "prj", "prompt": "rain", "postprocess": map[string]any{"regenerate_2k": true, "rife": true}})
+	if task.Status != "succeeded" {
+		t.Fatalf("task failed: %+v", task)
+	}
+	calls := r.j.Snapshot()
+	if count(calls, "lease.acquire:") != 1 || count(calls, "lease.release:") != 1 {
+		t.Fatalf("same-card chain must hold exactly one lease: %v", calls)
+	}
+	if !strings.HasPrefix(calls[0], "lease.acquire:video-engine-cluster:generation:") {
+		t.Fatalf("lease must be held by video-engine-cluster: %v", calls[0])
+	}
+	order := []string{
+		"lease.acquire:video-engine-cluster:generation", "runtime.warm:" + profiles.WorkloadFastH3, "engine.submit:" + profiles.WorkloadFastH3,
+		"runtime.warm:" + profiles.WorkloadRegen2K, "lease.handoff:L1:regenerate_2k", "engine.submit:" + profiles.WorkloadRegen2K + ":src=art-generation",
+		"lease.downgrade:L1:postprocess_rife:4096", "engine.submit:" + profiles.WorkloadRIFE + ":src=art-regenerate_2k", "lease.release:L1",
+	}
+	last := -1
+	for _, o := range order {
+		i := indexOf(calls[last+1:], o)
+		if i < 0 {
+			t.Fatalf("missing or out of order %q in %v", o, calls)
+		}
+		last += i + 1
+	}
+	if indexOf(calls, "runtime.warm:"+profiles.WorkloadRIFE) >= 0 {
+		t.Fatal("resident RIFE must not be re-warmed")
+	}
+	if task.OutputArtifact != "art-postprocess_rife" {
+		t.Fatalf("final artifact %s", task.OutputArtifact)
+	}
+}
+
+func TestCrossCardReleasesBeforeReacquire(t *testing.T) {
+	r := clusterRig(map[string]string{profiles.WorkloadRIFE: "GPU-1"})
+	r.leases.GPUFor = func(stage string, cand []string) string {
+		if len(cand) > 0 {
+			return cand[0]
+		}
+		return "GPU-0"
+	}
+	task := r.run(t, "videoh3.regenerate2k", map[string]any{"project_id": "prj", "source_artifact_id": "art_src", "postprocess": map[string]any{"rife": true}})
+	if task.Status != "succeeded" {
+		t.Fatalf("task failed: %+v", task)
+	}
+	calls := r.j.Snapshot()
+	rel := indexOf(calls, "lease.release:L1")
+	acq := indexOf(calls, "lease.acquire:video-engine-cluster:postprocess_rife:L2:GPU-1")
+	if rel < 0 || acq < 0 || rel > acq {
+		t.Fatalf("cross card must release L1 before acquiring L2: %v", calls)
+	}
+	if indexOf(calls, "lease.downgrade") >= 0 || indexOf(calls, "lease.handoff") >= 0 {
+		t.Fatalf("cross card must not downgrade/handoff: %v", calls)
+	}
+	if indexOf(calls, "lease.release:L2") < 0 {
+		t.Fatalf("second lease not released: %v", calls)
+	}
+}
+
+func TestDowngradeFallsBackToHandoffBeforeCutover(t *testing.T) {
+	r := clusterRig(nil)
+	r.leases.SkipDown = true
+	task := r.run(t, "videoh3.regenerate2k", map[string]any{"project_id": "prj", "source_artifact_id": "art_src", "postprocess": map[string]any{"rife": true}})
+	if task.Status != "succeeded" || indexOf(task.Trace, "handoff-fallback:postprocess_rife") < 0 {
+		t.Fatalf("expected handoff fallback: %+v", task)
+	}
+}
+
+func TestSingularityColdStandbyRouteSwitch(t *testing.T) {
+	r := clusterRig(nil)
+	r.rt.Replicas[profiles.WorkloadFastH3] = 1
+	task := r.run(t, "videoh3.generate", map[string]any{"project_id": "prj", "prompt": "x", "route": "h3-singularity"})
+	if task.Status != "succeeded" {
+		t.Fatalf("task failed: %+v", task)
+	}
+	calls := r.j.Snapshot()
+	rc := indexOf(calls, "runtime.reclaim:"+profiles.WorkloadFastH3)
+	wm := indexOf(calls, "runtime.warm:"+profiles.WorkloadSingularity)
+	if rc < 0 || wm < 0 || rc > wm {
+		t.Fatalf("FastH3 must be reclaimed before warming Singularity: %v", calls)
+	}
+	if indexOf(calls, "engine.submit:"+profiles.WorkloadFastH3) >= 0 {
+		t.Fatal("explicit Singularity route must never run on FastH3")
+	}
+	// Default route stays on FastH3 and never silently falls back.
+	r2 := clusterRig(nil)
+	t2 := r2.run(t, "videoh3.generate", map[string]any{"project_id": "prj", "prompt": "x"})
+	if t2.Route != "h3-fasth3" || indexOf(r2.j.Snapshot(), "engine.submit:"+profiles.WorkloadFastH3) < 0 {
+		t.Fatalf("default route must be FastH3: %+v", t2)
+	}
+	if _, _, err := profiles.EngineClusterProfile().Tools[0].Normalize(map[string]any{"prompt": "x", "route": "h3-sol"}); err == nil {
+		t.Fatal("routes outside the cluster must be rejected")
+	}
+}
+
+func TestFailedStageReleasesLease(t *testing.T) {
+	r := clusterRig(nil)
+	r.eng.Fail = map[string]bool{profiles.WorkloadDepth: true}
+	task := r.run(t, "videoh3.depth", map[string]any{"project_id": "prj", "source_artifact_id": "art_src"})
+	if task.Status != "failed" || task.ErrorCode != "runtime_rejected" {
+		t.Fatalf("expected failed: %+v", task)
+	}
+	if count(r.j.Snapshot(), "lease.release:") != 1 {
+		t.Fatalf("lease leaked: %v", r.j.Snapshot())
+	}
+}
+
+func TestAppStoppedBlocksLease(t *testing.T) {
+	r := clusterRig(nil)
+	r.runner.IsStopped = func(context.Context) bool { return true }
+	task := r.run(t, "videoh3.interpolate", map[string]any{"project_id": "prj", "source_artifact_id": "art_src"})
+	if task.ErrorCode != "APP_STOPPED" || count(r.j.Snapshot(), "lease.acquire") != 0 {
+		t.Fatalf("stopped app must not acquire: %+v %v", task, r.j.Snapshot())
+	}
+}
+
+func TestCharSwapOwnIdleScaleToZero(t *testing.T) {
+	ws := profiles.CharSwapWorkloads()
+	r := newRig(profiles.CharSwapAppID, ws, profiles.SingleStagePlanner(ws[0]), nil)
+	task := r.run(t, "h3charswap.swap", map[string]any{"project_id": "prj", "source_artifact_id": "art_v", "character_image_artifact_id": "art_i", "prompt": "swap"})
+	if task.Status != "succeeded" {
+		t.Fatalf("swap failed: %+v", task)
+	}
+	calls := r.j.Snapshot()
+	if indexOf(calls, "lease.acquire:video-minimax-h3-character-swap:character_swap") < 0 || indexOf(calls, "lease.downgrade") >= 0 || indexOf(calls, "lease.handoff") >= 0 {
+		t.Fatalf("character swap must use its own single-stage lease: %v", calls)
+	}
+	if r.rt.Replicas[profiles.WorkloadCharSwap] != 1 {
+		t.Fatal("engine should still be warm after the task")
+	}
+	r.now = r.now.Add(5 * time.Minute)
+	if got := r.runner.ReapIdle(context.Background()); len(got) != 0 {
+		t.Fatalf("reaped before idle window: %v", got)
+	}
+	r.now = r.now.Add(6 * time.Minute)
+	got := r.runner.ReapIdle(context.Background())
+	if len(got) != 1 || got[0] != profiles.WorkloadCharSwap || r.rt.Replicas[profiles.WorkloadCharSwap] != 0 {
+		t.Fatalf("idle reclaim not applied: %v %v", got, r.j.Snapshot())
+	}
+}
+
+func TestClusterReaperNeverTouchesResidentRIFE(t *testing.T) {
+	r := clusterRig(nil)
+	for _, w := range []string{profiles.WorkloadRIFE, profiles.WorkloadRegen2K, profiles.WorkloadDepth, profiles.WorkloadFastH3} {
+		r.rt.Replicas[w] = 1
+	}
+	_ = r.runner.ReapIdle(context.Background()) // boot tick: nothing is idle yet
+	r.now = r.now.Add(time.Hour)
+	got := strings.Join(r.runner.ReapIdle(context.Background()), ",")
+	if strings.Contains(got, profiles.WorkloadRIFE) || strings.Contains(got, profiles.WorkloadFastH3) {
+		t.Fatalf("resident workloads reaped: %s", got)
+	}
+	if !strings.Contains(got, profiles.WorkloadRegen2K) || !strings.Contains(got, profiles.WorkloadDepth) {
+		t.Fatalf("idle on-demand workloads not reaped: %s", got)
+	}
+}
+
+func TestManualStartStopUsesLeaseAndReclaim(t *testing.T) {
+	r := clusterRig(nil)
+	ctx := context.Background()
+	if err := r.runner.Start(ctx, profiles.WorkloadDepth); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.runner.Stop(ctx, profiles.WorkloadDepth); err != nil {
+		t.Fatal(err)
+	}
+	calls := r.j.Snapshot()
+	order := []string{"lease.acquire:video-engine-cluster:depth", "runtime.warm:" + profiles.WorkloadDepth, "runtime.reclaim:" + profiles.WorkloadDepth, "lease.release:"}
+	last := -1
+	for _, o := range order {
+		i := indexOf(calls[last+1:], o)
+		if i < 0 {
+			t.Fatalf("missing %q in %v", o, calls)
+		}
+		last += i + 1
+	}
+	if err := r.runner.Start(ctx, profiles.WorkloadLipSync); err == nil {
+		t.Fatal("workload outside scope must be refused")
+	}
+}

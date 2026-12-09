@@ -15,6 +15,7 @@
 | `services/video-super-resolution`         | SeedVR2 视频超分辨率推理子服务                         |
 | `services/video-h3-latent-upscaler`       | H3 潜空间放大后处理子服务                              |
 | `services/video-depth-anything`           | Video Depth Anything 深度提取子服务                    |
+| `services/video-operator-control`         | 视频引擎簇、LipSync、H3 换人三个算子应用的轻控制面     |
 
 H3-Sol 的既有双卡实验出片与人工质量限制，以中央设计记录为准。实验镜像可追溯发布不等于热启动服务、生产接入或质量验收完成。H3、H3-Sol 的后续模型服务不使用 Kubernetes Job，分别复用各自模型进程；MCP 不加载模型。
 
@@ -27,6 +28,7 @@ services/
   video-frame-interpolation/
   video-h3-latent-upscaler/
   video-mcp-server/
+  video-operator-control/
   video-minimax-h3/
   video-minimax-h3-fasth3/
   video-minimax-h3-regenerate-2k/
@@ -54,6 +56,21 @@ PYTHONPATH=services/video-mcp-server python3 -m unittest discover -s services/vi
 ```
 
 日常提交至 `dev`，测试通过后只以 `--ff-only` 合并至 `release` 并推送，触发服务自己的镜像流水线，然后切回 `dev`。镜像使用不可覆盖的语义化版本；本地构建和临时挂载不能作为发布证据。H3-Sol 的 CI 执行 CPU 契约、分配校验、官方来源及补丁校验，构建中再检查引擎导入，只有 `release` 推送才发布镜像。
+
+## 算子应用
+
+`services/video-operator-control` 是一个 Go 模块，按入口构建三个零 GPU、零 Kubernetes 权限的轻控制面镜像：
+
+- `video-engine-cluster-control`：视频引擎簇，纳管 FastH3、Regenerate 2K、Singularity 冷备、RIFE 常驻与 Depth 五个工作负载，提供 `videoh3.generate`、`videoh3.regenerate2k`、`videoh3.interpolate`、`videoh3.depth`。
+- `video-lipsync-control`：LatentSync 口型同步，提供 `videolipsync.sync`。
+- `h3-charswap-control`：H3 换人，提供 `h3charswap.swap`，保留自有空闲缩零。
+
+扩缩、状态、事件与日志只走 Station Runtime 算子引擎接口，显存租约只走 `:5056`。Video MCP 中同名旧工具在配置算子地址后改为转发别名，不再排队、持租约或扩缩引擎。
+
+```bash
+cd services/video-operator-control && go vet ./... && go test ./...
+docker build --build-arg CMD=video-engine-cluster-control -t <镜像> services/video-operator-control
+```
 
 ## MCP 与工作台
 

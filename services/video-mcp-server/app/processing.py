@@ -657,17 +657,9 @@ class ProcessingExecutor:
                 and (not self.executor.scheduler.enabled)
                 and (self.executor.gpu.enabled or self.executor.stage_slot.enabled)
             )
+            # Engine warm-up belongs to the owning operator app (Runtime
+            # operator-engine interface); Video MCP never scales Deployments.
             identity = None
-            if self.service in {'regenerate_2k', 'character_swap', 'lipsync'}:
-                try:
-                    identity = self.executor.wake_int8(self.service, url, headers)
-                except ExecutionError:
-                    failed = self._fail_record(record, {"code": "runtime_not_ready",
-                        "message": "Engine readiness deadline exceeded", "retryable": True})
-                    with self.executor._state_guard:
-                        self.executor._submitting_tasks.discard(record.video_task_id)
-                    self.executor.retire_idle_engine(self.service, rollback=True)
-                    return failed
 
             if self.service in {'sr', 'interpolate', 'regenerate_2k', 'character_swap', 'lipsync'} and self.executor.engine_gate.enabled:
                 slot_ident = identity or self.executor.probe_runtime_identity(url, headers)

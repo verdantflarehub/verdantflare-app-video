@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>算子应用</title>
+<link rel="stylesheet" href="static/app.css">
+</head>
+<body>
+<header class="bar">
+  <h1 id="app-title">算子应用</h1>
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="tasks" role="tab">任务</button>
+    <button class="tab" data-tab="engine" role="tab">引擎监控</button>
+  </nav>
+</header>
+<div id="stopped-banner" class="banner" hidden>应用已停止，暂不能提交新任务。</div>
+
+<section id="tab-tasks" class="panel">
+  <div class="toolbar">
+    <input id="q" type="search" placeholder="搜索任务">
+    <select id="f-source"><option value="">全部来源</option><option value="ui">UI 试跑</option><option value="mcp">MCP 调用</option></select>
+    <select id="f-tool"><option value="">全部能力</option></select>
+    <div class="chips" id="f-status">
+      <button data-s="" class="chip active">全部</button><button data-s="queued" class="chip">排队中</button>
+      <button data-s="warming" class="chip">冷启中</button><button data-s="running" class="chip">运行中</button>
+      <button data-s="succeeded" class="chip">已完成</button><button data-s="failed" class="chip">失败</button>
+    </div>
+    <button id="btn-refresh">刷新</button>
+    <button id="btn-new" class="primary">+ 新建任务</button>
+  </div>
+  <div id="cards" class="cards"></div>
+
+  <dialog id="dlg-new">
+    <form id="form-new" method="dialog">
+      <h2>新建任务</h2>
+      <label>能力 <select id="new-tool"></select></label>
+      <div id="new-fields"></div>
+      <menu><button value="cancel" formnovalidate>取消</button><button id="new-submit" value="ok" class="primary">提交</button></menu>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-detail">
+    <h2 id="detail-title">任务详情</h2>
+    <div id="detail-meta" class="meta"></div>
+    <div id="compare" class="compare" hidden>
+      <figure><figcaption>原视频</figcaption><video id="v-left" muted playsinline preload="metadata"></video></figure>
+      <figure><figcaption>结果</figcaption><video id="v-right" playsinline preload="metadata"></video></figure>
+      <div class="compare-ctl">
+        <button id="cmp-play">播放</button>
+        <input id="cmp-seek" type="range" min="0" max="1000" value="0">
+        <span id="cmp-time">0:00 / 0:00</span>
+      </div>
+    </div>
+    <ol id="detail-trace" class="trace"></ol>
+    <menu><button id="detail-cancel">取消任务</button><button id="detail-close" class="primary">关闭</button></menu>
+  </dialog>
+</section>
+
+<section id="tab-engine" class="panel" hidden>
+  <div class="status-band">
+    <div class="card"><h3>推理工作负载</h3><p id="sb-workloads">—</p></div>
+    <div class="card"><h3>GPU 租约</h3><p id="sb-lease">—</p></div>
+    <div class="card"><h3>空闲自动缩零</h3><p id="sb-idle">—</p></div>
+  </div>
+  <div class="table-head"><h3>工作负载</h3><button id="btn-engine-refresh" class="icon" title="刷新">↻</button></div>
+  <table class="workloads">
+    <thead><tr><th>名称</th><th>状态</th><th>资源</th><th>运行时长</th><th>操作</th></tr></thead>
+    <tbody id="wl-body"></tbody>
+  </table>
+  <div class="row-full">
+    <h3>最近事件</h3>
+    <ul id="events" class="events"></ul>
+    <div class="pager"><button id="ev-prev">上一页</button><span id="ev-page">第 1 / 1 页 · 每页 10 条</span><button id="ev-next">下一页</button></div>
+  </div>
+  <div class="row-full">
+    <div class="table-head"><h3>日志</h3><select id="log-container"></select></div>
+    <pre id="logs" class="logs"></pre>
+  </div>
+</section>
+<script src="static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,160 @@
+package operator
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+)
+
+// Task is one card in the unified ledger shared by UI trial runs and MCP calls.
+type Task struct {
+	TaskID         string         `json:"taskId"`
+	AppID          string         `json:"appId"`
+	Tool           string         `json:"tool"`
+	Source         string         `json:"source"` // ui | mcp
+	UserID         string         `json:"userId"`
+	OrganizationID string         `json:"organizationId"`
+	ProjectID      string         `json:"projectId"`
+	IdempotencyKey string         `json:"idempotencyKey,omitempty"`
+	ParamsDigest   string         `json:"paramsDigest"`
+	Params         map[string]any `json:"params"`
+	Status         string         `json:"status"` // queued | warming | running | succeeded | failed | cancelled
+	Stage          string         `json:"stage,omitempty"`
+	Route          string         `json:"route,omitempty"`
+	InputArtifact  string         `json:"inputArtifactId,omitempty"`
+	OutputArtifact string         `json:"outputArtifactId,omitempty"`
+	StageOutputs   map[string]any `json:"stageOutputs,omitempty"`
+	LeaseID        string         `json:"leaseId,omitempty"`
+	Trace          []string       `json:"trace,omitempty"`
+	ErrorCode      string         `json:"errorCode,omitempty"`
+	ErrorMessage   string         `json:"errorMessage,omitempty"`
+	CreatedAt      string         `json:"createdAt"`
+	UpdatedAt      string         `json:"updatedAt"`
+}
+
+// Terminal reports whether the task finished.
+func (t Task) Terminal() bool {
+	switch t.Status {
+	case "succeeded", "failed", "cancelled":
+		return true
+	}
+	return false
+}
+
+var (
+	ErrIdempotencyConflict = errors.New("IDEMPOTENCY_CONFLICT")
+	ErrNotFound            = errors.New("NOT_FOUND")
+	ErrNotCancellable      = errors.New("NOT_CANCELLABLE")
+)
+
+// Digest canonicalizes params (encoding/json sorts map keys).
+func Digest(tool string, params map[string]any) string {
+	raw, _ := json.Marshal(map[string]any{"tool": tool, "params": params})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// Ledger is the in-process task ledger; the PostgreSQL schema store
+// (app_<app_id>) issued by Core implements the same methods.
+type Ledger struct {
+	mu     sync.Mutex
+	prefix string
+	seq    int
+	tasks  map[string]*Task
+	order  []string
+}
+
+func NewLedger(prefix string) *Ledger {
+	return &Ledger{prefix: prefix, tasks: map[string]*Task{}}
+}
+
+// CreateOrReplay applies idempotency: same key + same params returns the same
+// task, same key + different params is a conflict.
+func (l *Ledger) CreateOrReplay(t Task) (Task, bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if t.IdempotencyKey != "" {
+		for _, id := range l.order {
+			cur := l.tasks[id]
+			if cur.OrganizationID == t.OrganizationID && cur.ProjectID == t.ProjectID && cur.IdempotencyKey == t.IdempotencyKey {
+				if cur.ParamsDigest != t.ParamsDigest {
+					return Task{}, false, ErrIdempotencyConflict
+				}
+				return clone(cur), true, nil
+			}
+		}
+	}
+	l.seq++
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	t.TaskID = fmt.Sprintf("%s-%s-%04d", l.prefix, time.Now().UTC().Format("20060102150405"), l.seq)
+	t.Status = "queued"
+	t.CreatedAt, t.UpdatedAt = now, now
+	c := t
+	l.tasks[t.TaskID] = &c
+	l.order = append(l.order, t.TaskID)
+	return clone(&c), false, nil
+}
+
+// Update mutates a task under the ledger lock.
+func (l *Ledger) Update(id string, fn func(*Task)) (Task, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	t, ok := l.tasks[id]
+	if !ok {
+		return Task{}, ErrNotFound
+	}
+	fn(t)
+	t.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	return clone(t), nil
+}
+
+// Get returns a task visible to the organization.
+func (l *Ledger) Get(orgID, id string) (Task, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	t, ok := l.tasks[id]
+	if !ok || (orgID != "" && t.OrganizationID != orgID) {
+		return Task{}, ErrNotFound
+	}
+	return clone(t), nil
+}
+
+// List returns the organization's tasks, newest first.
+func (l *Ledger) List(orgID, projectID string) []Task {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]Task, 0)
+	for _, id := range l.order {
+		t := l.tasks[id]
+		if t.OrganizationID != orgID || (projectID != "" && t.ProjectID != projectID) {
+			continue
+		}
+		out = append(out, clone(t))
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	return out
+}
+
+// InFlight counts unfinished tasks.
+func (l *Ledger) InFlight() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, t := range l.tasks {
+		if !t.Terminal() {
+			n++
+		}
+	}
+	return n
+}
+
+func clone(t *Task) Task {
+	c := *t
+	c.Trace = append([]string(nil), t.Trace...)
+	return c
+}

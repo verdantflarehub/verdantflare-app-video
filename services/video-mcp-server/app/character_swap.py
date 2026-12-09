@@ -140,20 +140,6 @@ class EngineJournal:
             row = db.execute("SELECT * FROM engine_scale_state WHERE service=?", (service,)).fetchone()
             return dict(row) if row else None
 
-    def wake(self, gpu, service, now):
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            replicas = gpu.engine_replicas(service)
-            if replicas == 0:
-                db.execute("""INSERT INTO engine_scale_state VALUES(?,1,?,NULL,NULL,NULL)
-                    ON CONFLICT(service) DO UPDATE SET generation=generation+1,last_active=excluded.last_active,
-                    woken_pod_uid=NULL,bound_pod_uid=NULL,dispatched_pod_uid=NULL""", (service, now))
-                gpu.scale_engine(service, 1)
-            elif replicas == 1:
-                db.execute("UPDATE engine_scale_state SET last_active=? WHERE service=?", (now,service))
-            else:
-                raise ValueError("unexpected_engine_replica_count")
-
     def observed(self, service, phase, uid):
         if phase not in {"woken_pod_uid", "bound_pod_uid", "dispatched_pod_uid"} or not uid:
             raise ValueError("invalid_engine_identity")

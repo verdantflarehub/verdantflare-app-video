@@ -1,0 +1,513 @@
+// Package operator is the lightweight control-plane shell shared by the Video
+// operator apps (0 GPU, 0 Kubernetes Role): unified task ledger for UI and MCP,
+// MCP self-registered tools, desired_state stop gate, engine monitor proxy
+// scoped to the app's own workloads, and the embedded two-tab dashboard.
+package operator
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/engine"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/runtimeengine"
+)
+
+//go:embed static/*
+var staticFS embed.FS
+
+// ToolSpec declares one MCP tool owned by the operator.
+type ToolSpec struct {
+	Name        string
+	Description string
+	InputSchema map[string]any
+	// Normalize validates arguments and returns the canonical params and input artifact id.
+	Normalize func(args map[string]any) (params map[string]any, inputArtifact string, err error)
+}
+
+// Profile is the per-operator manifest.
+type Profile struct {
+	AppID       string            `json:"appId"`
+	DisplayName string            `json:"displayName"`
+	TaskPrefix  string            `json:"-"`
+	MediaKind   string            `json:"mediaKind"`
+	StatusTool  string            `json:"statusTool"`
+	Tools       []ToolSpec        `json:"-"`
+	Workloads   []engine.Workload `json:"workloads"`
+	// ArtifactBase is the browser path prefix for project artifact content.
+	ArtifactBase string `json:"artifactBase"`
+}
+
+func (p Profile) tool(name string) (ToolSpec, bool) {
+	for _, t := range p.Tools {
+		if t.Name == name {
+			return t, true
+		}
+	}
+	return ToolSpec{}, false
+}
+
+func (p Profile) workload(name string) (engine.Workload, bool) {
+	for _, w := range p.Workloads {
+		if w.Name == name {
+			return w, true
+		}
+	}
+	return engine.Workload{}, false
+}
+
+// Executor runs a queued task to completion (lease, warm, engine calls).
+type Executor interface {
+	Execute(ctx context.Context, taskID string)
+}
+
+// WorkloadController implements the ▶ start / ■ scale-to-zero operations.
+type WorkloadController interface {
+	Start(ctx context.Context, workload string) error
+	Stop(ctx context.Context, workload string) error
+}
+
+// Server is the HTTP handler of one operator control plane.
+type Server struct {
+	Profile    Profile
+	Ledger     *Ledger
+	Runtime    runtimeengine.Client
+	Exec       Executor
+	Controller WorkloadController
+	IsStopped  func(ctx context.Context) bool
+	// Async runs Execute in a goroutine (production); tests may run inline.
+	Async bool
+}
+
+type principal struct {
+	UserID, OrgID, ProjectID string
+	CanManage                bool
+}
+
+func principalOf(r *http.Request) (principal, bool) {
+	p := principal{
+		UserID:    strings.TrimSpace(r.Header.Get("X-User-Id")),
+		OrgID:     strings.TrimSpace(r.Header.Get("X-Organization-Id")),
+		ProjectID: strings.TrimSpace(r.Header.Get("X-Project-Id")),
+		CanManage: strings.EqualFold(strings.TrimSpace(r.Header.Get("X-App-Manage")), "true"),
+	}
+	return p, p.UserID != "" && p.OrgID != ""
+}
+
+func (s *Server) stopped(ctx context.Context) bool { return s.IsStopped != nil && s.IsStopped(ctx) }
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	switch {
+	case r.Method == http.MethodGet && path == "/healthz":
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "appId": s.Profile.AppID})
+	case path == "/mcp" && r.Method == http.MethodPost:
+		s.handleMCP(w, r)
+	case path == "/api/v1/profile" && r.Method == http.MethodGet:
+		s.handleProfile(w, r)
+	case strings.HasPrefix(path, "/api/v1/engine/"):
+		s.handleEngine(w, r)
+	case path == "/api/v1/tasks" || strings.HasPrefix(path, "/api/v1/tasks/"):
+		s.handleTasks(w, r)
+	case r.Method == http.MethodGet && (path == "/" || strings.HasPrefix(path, "/static/") || path == "/index.html"):
+		s.serveStatic(w, r)
+	default:
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", "route not found")
+	}
+}
+
+func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
+	sub, _ := fs.Sub(staticFS, "static")
+	name := strings.TrimPrefix(r.URL.Path, "/static/")
+	if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+		name = "index.html"
+	}
+	raw, err := fs.ReadFile(sub, name)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", "asset not found")
+		return
+	}
+	ct := "text/html; charset=utf-8"
+	if strings.HasSuffix(name, ".js") {
+		ct = "text/javascript; charset=utf-8"
+	} else if strings.HasSuffix(name, ".css") {
+		ct = "text/css; charset=utf-8"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
+	p, ok := principalOf(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "UNAUTHENTICATED", "missing identity headers")
+		return
+	}
+	tools := make([]map[string]any, 0, len(s.Profile.Tools))
+	for _, t := range s.Profile.Tools {
+		tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "inputSchema": t.InputSchema})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"appId": s.Profile.AppID, "displayName": s.Profile.DisplayName, "mediaKind": s.Profile.MediaKind,
+		"tools": tools, "workloads": s.Profile.Workloads, "artifactBase": firstCode(s.Profile.ArtifactBase, "/video/artifacts/"), "canManage": p.CanManage, "stopped": s.stopped(r.Context()),
+	})
+}
+
+// ---- engine monitor (Runtime operator-engine proxy, scoped to own workloads) ----
+
+func (s *Server) handleEngine(w http.ResponseWriter, r *http.Request) {
+	p, ok := principalOf(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "UNAUTHENTICATED", "missing identity headers")
+		return
+	}
+	if s.Runtime == nil {
+		writeErr(w, http.StatusServiceUnavailable, "RUNTIME_UNAVAILABLE", "runtime proxy not configured")
+		return
+	}
+	sub := strings.TrimPrefix(r.URL.Path, "/api/v1/engine/")
+	if sub == "workloads" && r.Method == http.MethodGet {
+		rows := make([]map[string]any, 0, len(s.Profile.Workloads))
+		for _, wl := range s.Profile.Workloads {
+			row := map[string]any{"workload": wl}
+			if st, err := s.Runtime.Status(r.Context(), wl.Name); err == nil {
+				row["status"] = st
+			} else {
+				row["error"] = firstCode(runtimeengine.CodeOf(err), "RUNTIME_UNAVAILABLE")
+			}
+			rows = append(rows, row)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": rows})
+		return
+	}
+	if strings.HasPrefix(sub, "workloads/") && r.Method == http.MethodPost {
+		parts := strings.Split(strings.TrimPrefix(sub, "workloads/"), "/")
+		if len(parts) != 2 {
+			writeErr(w, http.StatusNotFound, "NOT_FOUND", "route not found")
+			return
+		}
+		if !p.CanManage {
+			writeErr(w, http.StatusForbidden, "PERMISSION_DENIED", "app:manage required")
+			return
+		}
+		if _, ok := s.Profile.workload(parts[0]); !ok {
+			writeErr(w, http.StatusForbidden, "OUT_OF_SCOPE", "workload is not owned by this app")
+			return
+		}
+		if s.Controller == nil {
+			writeErr(w, http.StatusServiceUnavailable, "RUNTIME_UNAVAILABLE", "controller not configured")
+			return
+		}
+		var err error
+		switch parts[1] {
+		case "start":
+			if s.stopped(r.Context()) {
+				writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
+				return
+			}
+			err = s.Controller.Start(r.Context(), parts[0])
+		case "stop":
+			err = s.Controller.Stop(r.Context(), parts[0])
+		default:
+			writeErr(w, http.StatusNotFound, "NOT_FOUND", "route not found")
+			return
+		}
+		if err != nil {
+			code := firstCode(runtimeengine.CodeOf(err), errCode(err), "RUNTIME_ERROR")
+			writeErr(w, http.StatusConflict, code, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"workload": parts[0], "action": parts[1], "ok": true})
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "read-only endpoint")
+		return
+	}
+	switch sub {
+	case "status", "events", "logs":
+	default:
+		writeErr(w, http.StatusNotFound, "NOT_FOUND", "route not found")
+		return
+	}
+	wl := r.URL.Query().Get("workload")
+	if _, ok := s.Profile.workload(wl); !ok {
+		writeErr(w, http.StatusForbidden, "OUT_OF_SCOPE", "workload is not owned by this app")
+		return
+	}
+	q := url.Values{"workload": {wl}}
+	if c := r.URL.Query().Get("container"); c != "" && sub == "logs" {
+		q.Set("container", c)
+	}
+	status, body, err := s.Runtime.Forward(r.Context(), http.MethodGet, sub+"?"+q.Encode(), nil)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "RUNTIME_UNAVAILABLE", err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// ---- task API (UI trial runs) ----
+
+func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
+	p, ok := principalOf(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "UNAUTHENTICATED", "missing identity headers")
+		return
+	}
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/tasks"), "/")
+	switch {
+	case rest == "" && r.Method == http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"items": s.Ledger.List(p.OrgID, p.ProjectID)})
+	case rest == "" && r.Method == http.MethodPost:
+		var req struct {
+			Tool           string         `json:"tool"`
+			IdempotencyKey string         `json:"idempotencyKey"`
+			Arguments      map[string]any `json:"arguments"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid json")
+			return
+		}
+		if req.Arguments == nil {
+			req.Arguments = map[string]any{}
+		}
+		if p.ProjectID != "" {
+			req.Arguments["project_id"] = p.ProjectID
+		}
+		task, replayed, code, err := s.submit(r.Context(), "ui", p, req.Tool, req.IdempotencyKey, req.Arguments)
+		if err != nil {
+			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
+		status := http.StatusCreated
+		if replayed {
+			status = http.StatusOK
+		}
+		writeJSON(w, status, task)
+	case rest != "" && !strings.Contains(rest, "/") && r.Method == http.MethodGet:
+		t, err := s.Ledger.Get(p.OrgID, rest)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "NOT_FOUND", "task not found")
+			return
+		}
+		writeJSON(w, http.StatusOK, t)
+	case strings.HasSuffix(rest, "/cancel") && r.Method == http.MethodPost:
+		id := strings.TrimSuffix(rest, "/cancel")
+		t, err := s.cancel(p.OrgID, id)
+		if err != nil {
+			status := http.StatusNotFound
+			if errors.Is(err, ErrNotCancellable) {
+				status = http.StatusConflict
+			}
+			writeErr(w, status, errCode(err), err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, t)
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+	}
+}
+
+// cancel only applies before a lease was obtained; running tasks are reclaimed.
+func (s *Server) cancel(orgID, id string) (Task, error) {
+	if _, err := s.Ledger.Get(orgID, id); err != nil {
+		return Task{}, err
+	}
+	var refused bool
+	t, err := s.Ledger.Update(id, func(t *Task) {
+		if t.Status != "queued" || t.LeaseID != "" {
+			refused = true
+			return
+		}
+		t.Status = "cancelled"
+		t.Trace = append(t.Trace, "cancelled:before-lease")
+	})
+	if err != nil {
+		return Task{}, err
+	}
+	if refused {
+		return t, ErrNotCancellable
+	}
+	return t, nil
+}
+
+func (s *Server) submit(ctx context.Context, source string, p principal, toolName, idemKey string, args map[string]any) (Task, bool, int, error) {
+	if s.stopped(ctx) {
+		return Task{}, false, http.StatusConflict, errors.New("APP_STOPPED")
+	}
+	tool, ok := s.Profile.tool(toolName)
+	if !ok {
+		return Task{}, false, http.StatusNotFound, errors.New("UNKNOWN_TOOL")
+	}
+	projectID, _ := args["project_id"].(string)
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return Task{}, false, http.StatusBadRequest, errors.New("INVALID_ARGUMENT: project_id is required")
+	}
+	if p.ProjectID != "" && p.ProjectID != projectID {
+		return Task{}, false, http.StatusForbidden, errors.New("PERMISSION_DENIED: project mismatch")
+	}
+	params, input, err := tool.Normalize(args)
+	if err != nil {
+		return Task{}, false, http.StatusBadRequest, errors.New("INVALID_ARGUMENT: " + err.Error())
+	}
+	route, _ := params["route"].(string)
+	task, replayed, err := s.Ledger.CreateOrReplay(Task{
+		AppID: s.Profile.AppID, Tool: tool.Name, Source: source, UserID: p.UserID, OrganizationID: p.OrgID,
+		ProjectID: projectID, IdempotencyKey: idemKey, ParamsDigest: Digest(tool.Name, params), Params: params,
+		InputArtifact: input, Route: route,
+	})
+	if err != nil {
+		return Task{}, false, http.StatusConflict, err
+	}
+	if !replayed && s.Exec != nil {
+		if s.Async {
+			go s.Exec.Execute(context.Background(), task.TaskID)
+		} else {
+			s.Exec.Execute(ctx, task.TaskID)
+			task, _ = s.Ledger.Get("", task.TaskID)
+		}
+	}
+	return task, replayed, 0, nil
+}
+
+// ---- MCP (JSON-RPC 2.0) ----
+
+func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	var rpc struct {
+		ID     any             `json:"id"`
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&rpc); err != nil {
+		writeJSON(w, http.StatusBadRequest, rpcErr(nil, -32700, "invalid json"))
+		return
+	}
+	switch rpc.Method {
+	case "tools/list":
+		tools := make([]map[string]any, 0, len(s.Profile.Tools)+1)
+		for _, t := range s.Profile.Tools {
+			tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "inputSchema": t.InputSchema})
+		}
+		tools = append(tools, map[string]any{"name": s.Profile.StatusTool, "description": "Read one task of this operator.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"task_id": map[string]any{"type": "string"}}, "required": []string{"task_id"}}})
+		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"tools": tools}})
+	case "tools/call":
+		p, ok := principalOf(r)
+		if !ok {
+			writeJSON(w, http.StatusForbidden, rpcErr(rpc.ID, -32001, "PERMISSION_DENIED"))
+			return
+		}
+		var call struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+		}
+		if err := json.Unmarshal(rpc.Params, &call); err != nil {
+			writeJSON(w, http.StatusBadRequest, rpcErr(rpc.ID, -32602, "invalid params"))
+			return
+		}
+		if call.Arguments == nil {
+			call.Arguments = map[string]any{}
+		}
+		if call.Name == s.Profile.StatusTool {
+			id, _ := call.Arguments["task_id"].(string)
+			t, err := s.Ledger.Get(p.OrgID, id)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, rpcErr(rpc.ID, -32004, "NOT_FOUND"))
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": publicTask(t)})
+			return
+		}
+		idem, _ := call.Arguments["request_id"].(string)
+		if idem == "" {
+			idem, _ = call.Arguments["idempotency_key"].(string)
+		}
+		if idem == "" {
+			idem = strings.TrimSpace(r.Header.Get("X-Idempotency-Key"))
+		}
+		task, _, status, err := s.submit(r.Context(), "mcp", p, call.Name, idem, call.Arguments)
+		if err != nil {
+			code := -32602
+			switch errCode(err) {
+			case "APP_STOPPED":
+				code = -32002
+			case "IDEMPOTENCY_CONFLICT":
+				code = -32003
+			case "UNKNOWN_TOOL":
+				code = -32601
+			case "PERMISSION_DENIED":
+				code = -32001
+			}
+			writeJSON(w, status, rpcErr(rpc.ID, code, err.Error()))
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": publicTask(task)})
+	default:
+		writeJSON(w, http.StatusBadRequest, rpcErr(rpc.ID, -32601, "method not found"))
+	}
+}
+
+func publicTask(t Task) map[string]any {
+	out := map[string]any{
+		"task_id": t.TaskID, "app_id": t.AppID, "canonical_tool": t.Tool, "status": t.Status, "stage": t.Stage,
+		"request_id": t.IdempotencyKey, "project_id": t.ProjectID, "created_at": t.CreatedAt, "updated_at": t.UpdatedAt,
+	}
+	if t.Route != "" {
+		out["route"] = t.Route
+	}
+	if t.OutputArtifact != "" {
+		out["artifact_id"] = t.OutputArtifact
+	}
+	if len(t.StageOutputs) > 0 {
+		out["stage_outputs"] = t.StageOutputs
+	}
+	if t.ErrorCode != "" {
+		out["error"] = map[string]any{"code": t.ErrorCode, "message": t.ErrorMessage}
+	}
+	return out
+}
+
+func rpcErr(id any, code int, msg string) map[string]any {
+	return map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": code, "message": msg}}
+}
+
+func errCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if i := strings.IndexAny(msg, ": ("); i > 0 {
+		return msg[:i]
+	}
+	return msg
+}
+
+func firstCode(v ...string) string {
+	for _, s := range v {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func writeErr(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]any{"errorCode": code, "message": msg})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}

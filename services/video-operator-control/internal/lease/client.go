@@ -1,0 +1,310 @@
+// Package lease is the operator-side client of the Station Runtime :5056 GPU
+// scheduler. Operator control planes hold leases under their own holder app id
+// (for example "video-engine-cluster"); they never touch Kubernetes Lease objects.
+package lease
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Lease is the scheduler lease document returned by :5056.
+type Lease struct {
+	LeaseID         string   `json:"lease_id"`
+	FencingToken    int64    `json:"fencing_token"`
+	Version         int64    `json:"version"`
+	State           string   `json:"state"`
+	StageID         string   `json:"stage_id,omitempty"`
+	AttemptID       string   `json:"attempt_id,omitempty"`
+	HolderTaskID    string   `json:"holder_task_id,omitempty"`
+	GPUUUID         string   `json:"gpu_uuid,omitempty"`
+	GPUUUIDs        []string `json:"gpu_uuids,omitempty"`
+	PeakBudgetMiB   int64    `json:"peak_budget_mib,omitempty"`
+	ReservedVRAMMiB int64    `json:"reserved_vram_mib,omitempty"`
+	ExpiresAt       string   `json:"expires_at,omitempty"`
+	QueuePosition   int      `json:"queue_position,omitempty"`
+	BlockingReason  string   `json:"blocking_reason,omitempty"`
+	// DowngradeSkipped is set locally when :5056 refused a downgrade before
+	// cutover and the transition fell back to a same-budget stage handoff.
+	DowngradeSkipped bool `json:"downgrade_skipped_before_cutover,omitempty"`
+}
+
+var grantedStates = map[string]bool{"leased": true, "running": true, "granted": true}
+
+// Granted reports whether the lease currently authorizes GPU work.
+func (l Lease) Granted() bool { return l.LeaseID != "" && grantedStates[strings.ToLower(l.State)] }
+
+// Terminal reports whether the lease can no longer be used.
+func (l Lease) Terminal() bool {
+	switch strings.ToLower(l.State) {
+	case "released", "expired", "revoked":
+		return true
+	}
+	return false
+}
+
+// PrimaryGPU returns the physical card the lease is bound to.
+func (l Lease) PrimaryGPU() string {
+	if l.GPUUUID != "" {
+		return l.GPUUUID
+	}
+	if len(l.GPUUUIDs) > 0 {
+		return l.GPUUUIDs[0]
+	}
+	return ""
+}
+
+// Budget returns the current VRAM budget of the lease.
+func (l Lease) Budget() int64 {
+	if l.PeakBudgetMiB > 0 {
+		return l.PeakBudgetMiB
+	}
+	return l.ReservedVRAMMiB
+}
+
+// GrantHeaders builds the grant headers forwarded to Runtime warm and engines.
+func (l Lease) GrantHeaders(holderAppID, parentTaskID string) map[string]string {
+	if l.LeaseID == "" {
+		return map[string]string{}
+	}
+	h := map[string]string{
+		"X-VF-GPU-Lease-ID":       l.LeaseID,
+		"X-VF-GPU-Fencing-Token":  strconv.FormatInt(l.FencingToken, 10),
+		"X-VF-GPU-Attempt-ID":     firstNonEmpty(l.AttemptID, "att-1"),
+		"X-VF-GPU-Stage-ID":       firstNonEmpty(l.StageID, "default"),
+		"X-GPU-Holder-App-Id":     holderAppID,
+		"X-VF-GPU-Parent-Task-ID": parentTaskID,
+	}
+	if gpus := strings.Join(l.GPUUUIDs, ","); gpus != "" {
+		h["X-VF-GPU-UUID"] = gpus
+	} else if l.GPUUUID != "" {
+		h["X-VF-GPU-UUID"] = l.GPUUUID
+	}
+	if l.ExpiresAt != "" {
+		h["X-VF-GPU-Expires-At"] = l.ExpiresAt
+	}
+	return h
+}
+
+// AcquireRequest asks :5056 for a new lease for one stage of a task.
+type AcquireRequest struct {
+	TaskID        string
+	AttemptID     string
+	StageID       string
+	ConsumerKind  string
+	CandidateGPUs []string
+}
+
+// TransitionRequest moves a granted lease to the next pipeline stage on the same card.
+type TransitionRequest struct {
+	NewStageID     string
+	ReclaimMode    string
+	ReclaimProof   map[string]any
+	GPUEpoch       int64
+	DowngradeToMiB int64
+}
+
+// ReleaseRequest returns a lease after the worker settled.
+type ReleaseRequest struct {
+	WorkerSettled bool
+	ReclaimMode   string
+	ReclaimProof  map[string]any
+	GPUEpoch      int64
+}
+
+// Client is the :5056 scheduler contract used by operator control planes.
+type Client interface {
+	Acquire(ctx context.Context, req AcquireRequest) (Lease, error)
+	Get(ctx context.Context, leaseID string) (Lease, error)
+	Heartbeat(ctx context.Context, l Lease) (Lease, error)
+	StageHandoff(ctx context.Context, l Lease, req TransitionRequest) (Lease, error)
+	Downgrade(ctx context.Context, l Lease, req TransitionRequest) (Lease, error)
+	Release(ctx context.Context, l Lease, req ReleaseRequest) (Lease, error)
+	HolderAppID() string
+}
+
+// Error is a structured :5056 error.
+type Error struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *Error) Error() string { return fmt.Sprintf("%s (%d): %s", e.Code, e.Status, e.Message) }
+
+// CodeOf extracts a scheduler error code.
+func CodeOf(err error) string {
+	var se *Error
+	if errors.As(err, &se) {
+		return se.Code
+	}
+	return ""
+}
+
+// HTTPClient talks to /internal/v1/gpu-scheduler on Station Runtime :5056.
+type HTTPClient struct {
+	BaseURL   string
+	Holder    string
+	TokenPath string
+	TTL       int
+	HTTP      *http.Client
+}
+
+func (c *HTTPClient) HolderAppID() string { return c.Holder }
+
+func (c *HTTPClient) do(ctx context.Context, method, path string, body any) (Lease, error) {
+	var rdr io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return Lease{}, err
+		}
+		rdr = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.BaseURL, "/")+path, rdr)
+	if err != nil {
+		return Lease{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-GPU-Holder-App-Id", c.Holder)
+	if c.TokenPath != "" {
+		tok, err := os.ReadFile(c.TokenPath)
+		if err != nil {
+			return Lease{}, &Error{Status: 401, Code: "UNAUTHENTICATED", Message: "projected token unavailable"}
+		}
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tok)))
+	}
+	hc := c.HTTP
+	if hc == nil {
+		hc = &http.Client{Timeout: 15 * time.Second}
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return Lease{}, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 400 {
+		var e struct {
+			Code      string `json:"code"`
+			ErrorCode string `json:"errorCode"`
+			Message   string `json:"message"`
+		}
+		_ = json.Unmarshal(raw, &e)
+		return Lease{}, &Error{Status: resp.StatusCode, Code: firstNonEmpty(e.Code, e.ErrorCode, "SCHEDULER_ERROR"), Message: e.Message}
+	}
+	var l Lease
+	if err := json.Unmarshal(raw, &l); err != nil {
+		return Lease{}, err
+	}
+	return l, nil
+}
+
+func (c *HTTPClient) ttl() int {
+	if c.TTL <= 0 {
+		return 90
+	}
+	return c.TTL
+}
+
+func (c *HTTPClient) Acquire(ctx context.Context, r AcquireRequest) (Lease, error) {
+	body := map[string]any{
+		"idempotency_key": fmt.Sprintf("acq:%s:%s:%s", r.TaskID, r.AttemptID, r.StageID),
+		"holder_app_id":   c.Holder,
+		"consumer_kind":   r.ConsumerKind,
+		"task_id":         r.TaskID,
+		"attempt_id":      r.AttemptID,
+		"stage_id":        r.StageID,
+		"ttl_seconds":     c.ttl(),
+	}
+	if len(r.CandidateGPUs) > 0 {
+		body["candidate_gpu_uuids"] = r.CandidateGPUs
+	}
+	return c.do(ctx, http.MethodPost, "/internal/v1/gpu-scheduler/leases/acquire", body)
+}
+
+func (c *HTTPClient) Get(ctx context.Context, id string) (Lease, error) {
+	return c.do(ctx, http.MethodGet, "/internal/v1/gpu-scheduler/leases/"+id, nil)
+}
+
+func (c *HTTPClient) Heartbeat(ctx context.Context, l Lease) (Lease, error) {
+	return c.do(ctx, http.MethodPost, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/heartbeat", map[string]any{
+		"idempotency_key":  fmt.Sprintf("hb:%s:%d:%d", l.LeaseID, l.FencingToken, time.Now().Unix()),
+		"fencing_token":    l.FencingToken,
+		"expected_version": l.Version,
+		"ttl_seconds":      c.ttl(),
+	})
+}
+
+func (c *HTTPClient) transitionBody(prefix string, l Lease, r TransitionRequest) map[string]any {
+	body := map[string]any{
+		"idempotency_key":  fmt.Sprintf("%s:%s:%s:%d", prefix, l.LeaseID, r.NewStageID, l.FencingToken),
+		"fencing_token":    l.FencingToken,
+		"expected_version": l.Version,
+		"ttl_seconds":      c.ttl(),
+		"new_stage_id":     r.NewStageID,
+		"worker_settled":   true,
+		"reclaim_mode":     r.ReclaimMode,
+		"reclaim_proof":    r.ReclaimProof,
+	}
+	if r.GPUEpoch > 0 {
+		body["gpu_epoch"] = r.GPUEpoch
+	}
+	return body
+}
+
+func (c *HTTPClient) StageHandoff(ctx context.Context, l Lease, r TransitionRequest) (Lease, error) {
+	return c.do(ctx, http.MethodPost, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/heartbeat", c.transitionBody("handoff", l, r))
+}
+
+func (c *HTTPClient) Downgrade(ctx context.Context, l Lease, r TransitionRequest) (Lease, error) {
+	body := c.transitionBody("downgrade", l, r)
+	body["downgrade_to_mib"] = r.DowngradeToMiB
+	out, err := c.do(ctx, http.MethodPost, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/downgrade", body)
+	if err != nil && CodeOf(err) == "LOCK_DOWNGRADE_DISABLED_BEFORE_CUTOVER" {
+		out, err = c.StageHandoff(ctx, l, r)
+		out.DowngradeSkipped = err == nil
+	}
+	return out, err
+}
+
+func (c *HTTPClient) Release(ctx context.Context, l Lease, r ReleaseRequest) (Lease, error) {
+	body := map[string]any{
+		"idempotency_key":  fmt.Sprintf("rel:%s:%d", l.LeaseID, l.FencingToken),
+		"fencing_token":    l.FencingToken,
+		"expected_version": l.Version,
+		"worker_settled":   r.WorkerSettled,
+	}
+	if r.ReclaimMode != "" {
+		body["reclaim_mode"] = r.ReclaimMode
+	}
+	if r.ReclaimProof != nil {
+		body["reclaim_proof"] = r.ReclaimProof
+	}
+	if r.GPUEpoch > 0 {
+		body["gpu_epoch"] = r.GPUEpoch
+	}
+	out, err := c.do(ctx, http.MethodPost, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/release", body)
+	if err == nil && (out.LeaseID != l.LeaseID || strings.ToLower(out.State) != "released") {
+		return out, &Error{Status: 409, Code: "LEASE_NOT_RELEASED", Message: "release receipt unconfirmed"}
+	}
+	return out, err
+}
+
+func firstNonEmpty(v ...string) string {
+	for _, s := range v {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
+}

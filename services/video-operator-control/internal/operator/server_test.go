@@ -1,0 +1,167 @@
+package operator_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/cluster"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/operator"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/profiles"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/testfakes"
+)
+
+func newServer(p operator.Profile, plan cluster.Planner, stopped *bool) (*operator.Server, *testfakes.Journal) {
+	j := &testfakes.Journal{}
+	scope := map[string]bool{}
+	for _, w := range p.Workloads {
+		scope[w.Name] = true
+	}
+	rt := &testfakes.Runtime{J: j, Scope: scope, Replicas: map[string]int{}}
+	ledger := operator.NewLedger(p.TaskPrefix)
+	gate := func(context.Context) bool { return *stopped }
+	runner := &cluster.Runner{AppID: p.AppID, Ledger: ledger, Leases: &testfakes.Leases{J: j, Holder: p.AppID}, Runtime: rt,
+		Engines: &testfakes.Engines{J: j}, Workloads: p.Workloads, Plan: plan, IsStopped: gate, Sleep: func(time.Duration) {}}
+	return &operator.Server{Profile: p, Ledger: ledger, Runtime: rt, Exec: runner, Controller: runner, IsStopped: gate}, j
+}
+
+func do(s http.Handler, method, path, body string, hdr map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	return w
+}
+
+var user = map[string]string{"X-User-Id": "u1", "X-Organization-Id": "org-1"}
+var admin = map[string]string{"X-User-Id": "u1", "X-Organization-Id": "org-1", "X-App-Manage": "true"}
+
+func mcpCall(name string, args map[string]any) string {
+	raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "1", "method": "tools/call", "params": map[string]any{"name": name, "arguments": args}})
+	return string(raw)
+}
+
+func TestLipSyncToolsUnifiedLedgerIdempotencyAndStopGate(t *testing.T) {
+	stopped := false
+	p := profiles.LipSyncProfile()
+	srv, j := newServer(p, profiles.SingleStagePlanner(p.Workloads[0]), &stopped)
+
+	w := do(srv, "POST", "/mcp", `{"jsonrpc":"2.0","id":"1","method":"tools/list"}`, nil)
+	if !strings.Contains(w.Body.String(), `"videolipsync.sync"`) || !strings.Contains(w.Body.String(), `"videolipsync.status"`) {
+		t.Fatalf("tools/list: %s", w.Body.String())
+	}
+	args := map[string]any{"project_id": "prj", "source_video_artifact_id": "art_v", "audio_artifact_id": "art_a", "request_id": "req-1"}
+	if w := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), nil); w.Code != http.StatusForbidden {
+		t.Fatalf("anonymous call must be refused: %d", w.Code)
+	}
+	w1 := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), user)
+	w2 := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), user)
+	var r1, r2 struct{ Result map[string]any }
+	_ = json.Unmarshal(w1.Body.Bytes(), &r1)
+	_ = json.Unmarshal(w2.Body.Bytes(), &r2)
+	if r1.Result["task_id"] == nil || r1.Result["task_id"] != r2.Result["task_id"] {
+		t.Fatalf("idempotent replay mismatch: %s | %s", w1.Body.String(), w2.Body.String())
+	}
+	if r1.Result["status"] != "succeeded" || r1.Result["canonical_tool"] != "videolipsync.sync" {
+		t.Fatalf("unexpected result %v", r1.Result)
+	}
+	if strings.Count(strings.Join(j.Snapshot(), "\n"), "lease.acquire:video-lipsync:lipsync") != 1 {
+		t.Fatalf("replay must not acquire again: %v", j.Snapshot())
+	}
+	args["inference_steps"] = 30.0
+	if w := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), user); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "IDEMPOTENCY_CONFLICT") {
+		t.Fatalf("same key different params must conflict: %d %s", w.Code, w.Body.String())
+	}
+	ui := `{"tool":"videolipsync.sync","idempotencyKey":"ui-1","arguments":{"source_video_artifact_id":"art_v","audio_artifact_id":"art_a"}}`
+	uh := map[string]string{"X-User-Id": "u1", "X-Organization-Id": "org-1", "X-Project-Id": "prj"}
+	if w := do(srv, "POST", "/api/v1/tasks", ui, uh); w.Code != http.StatusCreated {
+		t.Fatalf("ui submit: %d %s", w.Code, w.Body.String())
+	}
+	var list struct{ Items []operator.Task }
+	_ = json.Unmarshal(do(srv, "GET", "/api/v1/tasks", "", user).Body.Bytes(), &list)
+	sources := map[string]int{}
+	for _, it := range list.Items {
+		sources[it.Source]++
+	}
+	if sources["mcp"] != 1 || sources["ui"] != 1 {
+		t.Fatalf("unified ledger expected 1 mcp + 1 ui: %+v", sources)
+	}
+	other := map[string]string{"X-User-Id": "u2", "X-Organization-Id": "org-2"}
+	_ = json.Unmarshal(do(srv, "GET", "/api/v1/tasks", "", other).Body.Bytes(), &list)
+	if len(list.Items) != 0 {
+		t.Fatal("cross-organization tasks leaked")
+	}
+	st := do(srv, "POST", "/mcp", mcpCall("videolipsync.status", map[string]any{"task_id": r1.Result["task_id"]}), other)
+	if st.Code != http.StatusNotFound {
+		t.Fatalf("cross-organization status must be NOT_FOUND: %d", st.Code)
+	}
+
+	stopped = true
+	args["request_id"] = "req-2"
+	if w := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), user); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "APP_STOPPED") {
+		t.Fatalf("mcp must return APP_STOPPED: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(srv, "POST", "/api/v1/tasks", ui, uh); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "APP_STOPPED") {
+		t.Fatalf("ui must return APP_STOPPED: %d", w.Code)
+	}
+	if w := do(srv, "POST", "/api/v1/engine/workloads/video-lipsync/start", "", admin); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "APP_STOPPED") {
+		t.Fatalf("start must return APP_STOPPED: %d", w.Code)
+	}
+	if w := do(srv, "GET", "/healthz", "", nil); w.Code != 200 {
+		t.Fatal("healthz must stay up while stopped")
+	}
+}
+
+func TestEngineMonitorScopedToClusterWorkloads(t *testing.T) {
+	stopped := false
+	p := profiles.EngineClusterProfile()
+	srv, j := newServer(p, profiles.EngineClusterPlanner(p.Workloads), &stopped)
+	var rows struct{ Items []map[string]any }
+	w := do(srv, "GET", "/api/v1/engine/workloads", "", user)
+	_ = json.Unmarshal(w.Body.Bytes(), &rows)
+	if len(rows.Items) != 5 {
+		t.Fatalf("workload table must list 5 cluster workloads: %s", w.Body.String())
+	}
+	if w := do(srv, "GET", "/api/v1/engine/logs?workload=video-lipsync", "", user); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "OUT_OF_SCOPE") {
+		t.Fatalf("foreign workload must be OUT_OF_SCOPE: %d", w.Code)
+	}
+	if strings.Contains(strings.Join(j.Snapshot(), "\n"), "runtime.forward") {
+		t.Fatal("out-of-scope read must not reach Runtime")
+	}
+	if w := do(srv, "GET", "/api/v1/engine/events?workload=video-depth-anything", "", user); w.Code != 200 {
+		t.Fatalf("events: %d", w.Code)
+	}
+	if w := do(srv, "POST", "/api/v1/engine/workloads/video-depth-anything/start", "", user); w.Code != http.StatusForbidden {
+		t.Fatalf("start without app:manage must be refused: %d", w.Code)
+	}
+	if w := do(srv, "POST", "/api/v1/engine/workloads/video-depth-anything/start", "", admin); w.Code != 200 {
+		t.Fatalf("start: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(srv, "POST", "/api/v1/engine/workloads/video-depth-anything/stop", "", admin); w.Code != 200 {
+		t.Fatalf("stop: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(srv, "GET", "/", "", nil); w.Code != 200 || !strings.Contains(w.Body.String(), "引擎监控") {
+		t.Fatalf("dashboard not served: %d", w.Code)
+	}
+}
+
+func TestDashboardHasNoDesignNotes(t *testing.T) {
+	stopped := false
+	p := profiles.CharSwapProfile()
+	srv, _ := newServer(p, profiles.SingleStagePlanner(p.Workloads[0]), &stopped)
+	for _, path := range []string{"/", "/static/app.js"} {
+		body := do(srv, "GET", path, "", nil).Body.String()
+		for _, banned := range []string{"A05", "D4", "app_video", "schema", "TODO", "设计说明"} {
+			if strings.Contains(body, banned) {
+				t.Fatalf("%s contains internal note %q", path, banned)
+			}
+		}
+	}
+}

@@ -9,7 +9,7 @@ import pytest
 
 from app.artifacts import ArtifactStore
 from app.executor import VideoExecutor
-from app.gpu_lease import EngineConcurrencyGate, GpuCoordinator, LocalGpuStageSlot
+from app.gpu_lease import EngineConcurrencyGate, GpuQueueSettings, LocalGpuStageSlot
 from app.tasks import TaskStore
 
 
@@ -19,7 +19,7 @@ def _make_store(tmp_path: Path) -> TaskStore:
     return store
 
 
-def test_from_environment_disables_global_stage_slot_and_legacy_lease_when_scheduler_enabled(
+def test_legacy_kubernetes_lease_mode_is_retired_in_every_environment(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -29,23 +29,21 @@ def test_from_environment_disables_global_stage_slot_and_legacy_lease_when_sched
     monkeypatch.setenv("GPU_TASK_ROLE", "h3")
 
     with caplog.at_level(logging.WARNING):
-        coord = GpuCoordinator.from_environment()
+        coord = GpuQueueSettings.from_environment()
         slot = LocalGpuStageSlot.from_environment(store)
         gate = EngineConcurrencyGate.from_environment(store)
 
-    assert coord.enabled is False
+    assert coord.enabled is False and coord.scale_enabled is False and coord.api is None
     assert slot.enabled is False
     assert gate.enabled is True
     assert any("Ignoring legacy GPU_TASK_ROLE=h3" in rec.message for rec in caplog.records)
 
+    # Without :5056 the old GPU_TASK_ROLE K8s Lease mode no longer comes back.
     monkeypatch.delenv("STATION_GPU_SCHEDULER_URL", raising=False)
-    legacy_coord = GpuCoordinator.from_environment()
-    legacy_slot = LocalGpuStageSlot.from_environment(store)
-    legacy_gate = EngineConcurrencyGate.from_environment(store)
-
-    assert legacy_coord.enabled is True
-    assert legacy_slot.enabled is True
-    assert legacy_gate.enabled is False
+    assert GpuQueueSettings.from_environment().enabled is False
+    assert LocalGpuStageSlot.from_environment(store).enabled is False
+    assert EngineConcurrencyGate.from_environment(store).enabled is False
+    assert not hasattr(GpuQueueSettings, "scale_engine") and not hasattr(GpuQueueSettings, "engine_replicas")
 
 
 def test_engine_concurrency_gate_allows_cross_engine_and_blocks_same_engine(tmp_path: Path) -> None:

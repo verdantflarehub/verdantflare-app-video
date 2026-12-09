@@ -17,7 +17,8 @@ if "mcp" not in sys.modules:
     sys.modules["mcp.types"] = _mcp.types
 
 from app.dashboard import task_channel, task_presentation
-from app.gpu_lease import GpuCoordinator, SCHEDULER_CONSUMER_SPECS
+from app.gpu_lease import SCHEDULER_CONSUMER_SPECS
+from app.operator_forward import CANONICAL_TOOLS, OPERATOR_FOR_SERVICE
 from app.lipsync import prepare_request, validate_lipsync_request
 from app.titles import OPERATIONS
 
@@ -69,7 +70,8 @@ def test_lipsync_scheduler_and_dashboard_presentation():
     assert spec["consumer_kind"] == "video.regenerate_2k"
     assert spec["stage_id"] == "lipsync"
     assert spec["reclaim_mode"] == "epoch_unload"
-    assert GpuCoordinator.engine_deployment("lipsync") == "video-lipsync"
+    assert OPERATOR_FOR_SERVICE["lipsync"] == "video-lipsync"
+    assert CANONICAL_TOOLS["video.lipsync"] == "videolipsync.sync"
     assert OPERATIONS["lipsync"] == "视频口型同步"
 
     rec = SimpleNamespace(service="lipsync", runtime_route=None, request={"model": "latentsync-1.6"})
