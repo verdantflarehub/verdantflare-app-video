@@ -31,10 +31,12 @@ func env(key, def string) string {
 	return def
 }
 
-// StopGate caches the app desired_state reported by Runtime for a few seconds.
+// StopGate caches the app desired_state reported by Runtime for a second,
+// using a zero-side-effect empty-lease warm probe so APP_STOPPED is detected accurately.
 type StopGate struct {
 	Runtime  runtimeengine.Client
 	Workload string
+	Ledger   operator.TaskLedger
 	TTL      time.Duration
 	mu       sync.Mutex
 	at       time.Time
@@ -45,18 +47,36 @@ type StopGate struct {
 // because :5056 and Runtime re-check the gate on every lease and warm).
 func (g *StopGate) IsStopped(ctx context.Context) bool {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if time.Since(g.at) < g.TTL {
-		return g.stopped
+		cached := g.stopped
+		g.mu.Unlock()
+		if cached && g.Ledger != nil {
+			g.Ledger.FailQueued("APP_STOPPED", "application is stopped")
+		}
+		return cached
 	}
-	st, err := g.Runtime.Status(ctx, g.Workload)
-	if err == nil {
-		g.stopped = st.DesiredState == "stopped"
-	} else if runtimeengine.CodeOf(err) == "APP_STOPPED" {
-		g.stopped = true
+	g.mu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	stopped := false
+	stCode, body, err := g.Runtime.Forward(probeCtx, http.MethodPost, "warm", []byte(`{}`))
+	if err == nil && stCode == http.StatusConflict && strings.Contains(string(body), "APP_STOPPED") {
+		stopped = true
+	} else if st, sErr := g.Runtime.Status(probeCtx, g.Workload); sErr == nil && st.DesiredState == "stopped" {
+		stopped = true
+	} else if runtimeengine.CodeOf(sErr) == "APP_STOPPED" {
+		stopped = true
 	}
+
+	g.mu.Lock()
+	g.stopped = stopped
 	g.at = time.Now()
-	return g.stopped
+	g.mu.Unlock()
+	if stopped && g.Ledger != nil {
+		g.Ledger.FailQueued("APP_STOPPED", "application is stopped")
+	}
+	return stopped
 }
 
 // Run starts the control plane for a profile and blocks until SIGTERM/SIGINT.
@@ -73,7 +93,7 @@ func Run(profile operator.Profile, plan func([]engine.Workload) cluster.Planner)
 	ttl, _ := strconv.Atoi(env("GPU_LEASE_TTL_SECONDS", "90"))
 	leases := &lease.HTTPClient{BaseURL: env("STATION_GPU_SCHEDULER_URL", runtimeURL), Holder: appID, TokenPath: tokenPath, TTL: ttl}
 	ledger := openLedger(ctx, appID, profile.TaskPrefix)
-	gate := &StopGate{Runtime: rt, Workload: profile.Workloads[0].Name, TTL: 5 * time.Second}
+	gate := &StopGate{Runtime: rt, Workload: profile.Workloads[0].Name, Ledger: ledger, TTL: 1 * time.Second}
 	runner := &cluster.Runner{
 		AppID: appID, Ledger: ledger, Leases: leases, Runtime: rt, Engines: &engine.HTTPClient{},
 		Workloads: profile.Workloads, Plan: plan(profile.Workloads), IsStopped: gate.IsStopped,
@@ -82,8 +102,26 @@ func Run(profile operator.Profile, plan func([]engine.Workload) cluster.Planner)
 	if !dashboard.ValidToken(studioToken) {
 		log.Printf("%s: %s not configured; Studio dashboard endpoints answer 503", appID, dashboard.TokenEnv(profile.AppID))
 	}
-	srv := &operator.Server{Profile: profile, Ledger: ledger, Runtime: rt, Exec: runner, Controller: runner, IsStopped: gate.IsStopped, Async: true,
+	var projACL operator.ProjectVerifier
+	if acl := operator.NewAppProjectVerifierFromEnv(os.Getenv); acl != nil {
+		projACL = acl
+	}
+	srv := &operator.Server{Profile: profile, Ledger: ledger, Runtime: rt, Exec: runner, Controller: runner, ProjectACL: projACL, IsStopped: gate.IsStopped, Async: true,
 		Studio: dashboard.NewHandler(profile.Release(), studioToken)}
+	go func() {
+		stopTicker := time.NewTicker(1500 * time.Millisecond)
+		defer stopTicker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stopTicker.C:
+				if ledger.InFlight() > 0 {
+					_ = gate.IsStopped(ctx)
+				}
+			}
+		}
+	}()
 	go func() {
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()

@@ -347,6 +347,44 @@ func (l *Ledger) List(orgID, projectID string) []operator.Task {
 
 const terminalStatuses = `('succeeded', 'failed', 'cancelled')`
 
+// FailQueued immediately marks all unleased queued tasks in PostgreSQL as failed (D2 stop drain).
+func (l *Ledger) FailQueued(code, message string) int {
+	c, cancel := l.ctx(context.Background())
+	rows, err := l.db.QueryContext(c, `SELECT task_id FROM `+l.table()+` WHERE status = 'queued' ORDER BY created_at`)
+	if err != nil {
+		cancel()
+		return 0
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	_ = rows.Close()
+	cancel()
+
+	failed := 0
+	for _, id := range ids {
+		var changed bool
+		_, uErr := l.Update(id, func(t *operator.Task) {
+			if t.Status != "queued" || t.LeaseID != "" {
+				return
+			}
+			t.Status = "failed"
+			t.ErrorCode = code
+			t.ErrorMessage = message
+			t.Trace = append(t.Trace, "failed:"+code)
+			changed = true
+		})
+		if uErr == nil && changed {
+			failed++
+		}
+	}
+	return failed
+}
+
 // InFlight counts unfinished tasks.
 func (l *Ledger) InFlight() int {
 	ctx, cancel := l.ctx(context.Background())

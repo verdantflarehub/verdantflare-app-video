@@ -218,7 +218,7 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 					return err
 				}
 				held = true
-				if _, err = r.warm(ctx, taskID, w, cur); err != nil {
+				if ident, err = r.warm(ctx, taskID, w, cur); err != nil {
 					r.mark(w.Name, -1)
 					_ = release(w, false)
 					return err
@@ -227,6 +227,19 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 				r.mark(w.Name, -1)
 				_ = release(prev, true)
 				return err
+			}
+		}
+		if cur.StageID == "" || cur.StageID != w.StageID {
+			cur.StageID = w.StageID
+		}
+		if binder, ok := r.Leases.(interface {
+			BindTarget(ctx context.Context, l lease.Lease, podUID, containerID, bootID string) (lease.Lease, error)
+		}); ok && ident.PodUID != "" {
+			if bound, bErr := binder.BindTarget(ctx, cur, ident.PodUID, ident.ContainerID, ident.BootID); bErr == nil && bound.LeaseID != "" {
+				cur = bound
+				if cur.StageID == "" {
+					cur.StageID = w.StageID
+				}
 			}
 		}
 		payload := map[string]any{}
@@ -238,7 +251,7 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 		}
 		stageTask := fmt.Sprintf("%s-s%d", taskID, i+1)
 		_, _ = r.Ledger.Update(taskID, func(t *operator.Task) { t.Status = "running"; t.LeaseID = cur.LeaseID })
-		res, err := r.runEngine(ctx, taskID, w, stageTask, payload, cur)
+		res, err := r.runEngine(ctx, taskID, w, stageTask, payload, cur, ident)
 		r.mark(w.Name, -1)
 		if err != nil {
 			_ = release(w, res.WorkerSettled)
@@ -379,8 +392,8 @@ func (r *Runner) switchRoute(ctx context.Context, taskID string, w engine.Worklo
 	return nil
 }
 
-func (r *Runner) runEngine(ctx context.Context, taskID string, w engine.Workload, stageTask string, payload map[string]any, l lease.Lease) (engine.StageResult, error) {
-	if err := r.Engines.Submit(ctx, w, stageTask, payload, l.GrantHeaders(r.AppID, taskID)); err != nil {
+func (r *Runner) runEngine(ctx context.Context, taskID string, w engine.Workload, stageTask string, payload map[string]any, l lease.Lease, ident engine.Identity) (engine.StageResult, error) {
+	if err := r.Engines.Submit(ctx, w, stageTask, payload, l.GrantHeadersWithIdentity(r.AppID, taskID, ident.PodUID, ident.ContainerID, ident.BootID)); err != nil {
 		return engine.StageResult{WorkerSettled: true}, fail("RUNTIME_REJECTED", "%v", err)
 	}
 	r.trace(taskID, "submit:"+w.Name)

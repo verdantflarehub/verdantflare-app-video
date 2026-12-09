@@ -21,9 +21,9 @@ const (
 
 	// Market appVersions the embedded Studio declarations are exported for
 	// (cmd/studio-export); must equal Chart.yaml appVersion of each chart.
-	EngineClusterAppVersion = "0.1.1"
-	LipSyncAppVersion       = "0.1.6"
-	CharSwapAppVersion      = "0.1.2"
+	EngineClusterAppVersion = "0.1.4"
+	LipSyncAppVersion       = "0.1.7"
+	CharSwapAppVersion      = "0.1.3"
 
 	WorkloadFastH3      = "video-minimax-h3-fasth3"
 	WorkloadRegen2K     = "video-minimax-h3-regenerate-2k"
@@ -54,7 +54,7 @@ func EngineClusterWorkloads() []engine.Workload {
 		{Name: WorkloadFastH3, DisplayName: "FastH3", StageID: "generation", ConsumerKind: "h3", ReclaimMode: "epoch_unload",
 			Endpoint: "videos", URL: env("VIDEO_FASTH3_RUNTIME_URL", svc(WorkloadFastH3)), TokenEnv: "H3_FASTH3_RUNTIME_TOKEN", ExclusiveGroup: "h3-generation"},
 		{Name: WorkloadRegen2K, DisplayName: "Regenerate 2K", StageID: "regenerate_2k", ConsumerKind: "video.regenerate_2k", ReclaimMode: "epoch_unload",
-			Endpoint: "regenerate-2k", URL: env("VIDEO_REGENERATE_2K_RUNTIME_URL", svc(WorkloadRegen2K)), IdleScaleToZero: true, IdleSeconds: 600},
+			Endpoint: "regenerate-2k", URL: env("VIDEO_REGENERATE_2K_RUNTIME_URL", svc(WorkloadRegen2K)), TokenEnv: "H3_FASTH3_RUNTIME_TOKEN", IdleScaleToZero: true, IdleSeconds: 600},
 		{Name: WorkloadSingularity, DisplayName: "Singularity", StageID: "generation", ConsumerKind: "h3", ReclaimMode: "epoch_unload",
 			Endpoint: "videos", URL: env("VIDEO_SINGULARITY_RUNTIME_URL", svc(WorkloadSingularity)), TokenEnv: "H3_SINGULARITY_RUNTIME_TOKEN", ColdStandby: true,
 			IdleScaleToZero: true, IdleSeconds: 600, ExclusiveGroup: "h3-generation"},

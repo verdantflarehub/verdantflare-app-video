@@ -68,6 +68,7 @@ type TaskLedger interface {
 	Update(id string, fn func(*Task)) (Task, error)
 	Get(orgID, id string) (Task, error)
 	List(orgID, projectID string) []Task
+	FailQueued(code, message string) int
 	InFlight() int
 }
 
@@ -157,6 +158,28 @@ func (l *Ledger) List(orgID, projectID string) []Task {
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
 	return out
+}
+
+// FailQueued immediately marks all unleased queued tasks as failed (D2 stop drain)
+// while leaving in-flight leased tasks running to completion.
+func (l *Ledger) FailQueued(code, message string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	n := 0
+	for _, id := range l.order {
+		t := l.tasks[id]
+		if t.Status != "queued" || t.LeaseID != "" {
+			continue
+		}
+		t.Status = "failed"
+		t.ErrorCode = code
+		t.ErrorMessage = message
+		t.Trace = append(t.Trace, "failed:"+code)
+		t.UpdatedAt = now
+		n++
+	}
+	return n
 }
 
 // InFlight counts unfinished tasks.

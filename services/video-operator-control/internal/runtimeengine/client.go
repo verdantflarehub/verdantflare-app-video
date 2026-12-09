@@ -21,16 +21,19 @@ import (
 
 // WorkloadStatus is the cached observation Runtime returns for one workload.
 type WorkloadStatus struct {
-	Name           string `json:"name"`
-	Replicas       int    `json:"replicas"`
-	ReadyReplicas  int    `json:"readyReplicas"`
-	DesiredState   string `json:"desiredState,omitempty"`
-	CPU            string `json:"cpu,omitempty"`
-	Memory         string `json:"memory,omitempty"`
-	GPU            string `json:"gpu,omitempty"`
-	StartedAt      string `json:"startedAt,omitempty"`
-	LeaseHolder    string `json:"leaseHolder,omitempty"`
-	IdleCountdownS int    `json:"idleCountdownSeconds,omitempty"`
+	Name            string `json:"name"`
+	Deployment      string `json:"deployment,omitempty"`
+	Replicas        int    `json:"replicas"`
+	DesiredReplicas int    `json:"desiredReplicas,omitempty"`
+	ReadyReplicas   int    `json:"readyReplicas"`
+	DesiredState    string `json:"desiredState,omitempty"`
+	CPU             string `json:"cpu,omitempty"`
+	Memory          string `json:"memory,omitempty"`
+	GPU             string `json:"gpu,omitempty"`
+	StartedAt       string `json:"startedAt,omitempty"`
+	LeaseHolder     string `json:"leaseHolder,omitempty"`
+	IdleCountdownS  int    `json:"idleCountdownSeconds,omitempty"`
+	IdleScaleInSec  *int64 `json:"idleScaleInSec,omitempty"`
 }
 
 // Error carries Runtime error codes such as APP_STOPPED, OUT_OF_SCOPE, LEASE_REQUIRED.
@@ -106,11 +109,15 @@ func asError(status int, body []byte) error {
 		return nil
 	}
 	var e struct {
-		ErrorCode string `json:"errorCode"`
-		Code      string `json:"code"`
+		ErrorCodeSnake string `json:"error_code"`
+		ErrorCode      string `json:"errorCode"`
+		Code           string `json:"code"`
 	}
 	_ = json.Unmarshal(body, &e)
-	code := e.ErrorCode
+	code := e.ErrorCodeSnake
+	if code == "" {
+		code = e.ErrorCode
+	}
 	if code == "" {
 		code = e.Code
 	}
@@ -133,14 +140,28 @@ func (c *HTTPClient) Status(ctx context.Context, workload string) (WorkloadStatu
 		return WorkloadStatus{}, err
 	}
 	if ws.Name == "" {
-		ws.Name = workload
+		if ws.Deployment != "" {
+			ws.Name = ws.Deployment
+		} else {
+			ws.Name = workload
+		}
+	}
+	if ws.Replicas == 0 && ws.DesiredReplicas > 0 {
+		ws.Replicas = ws.DesiredReplicas
+	}
+	if ws.IdleCountdownS == 0 && ws.IdleScaleInSec != nil && *ws.IdleScaleInSec > 0 {
+		ws.IdleCountdownS = int(*ws.IdleScaleInSec)
 	}
 	return ws, nil
 }
 
 func (c *HTTPClient) Warm(ctx context.Context, workload string, l lease.Lease, holder, taskID string) error {
-	body, _ := json.Marshal(map[string]any{"workload": workload, "replicas": 1})
-	st, resp, err := c.forward(ctx, http.MethodPost, "warm", body, l.GrantHeaders(holder, taskID))
+	body, _ := json.Marshal(map[string]any{"leaseId": l.LeaseID})
+	subPath := "warm"
+	if strings.TrimSpace(workload) != "" {
+		subPath = "warm?workload=" + url.QueryEscape(workload)
+	}
+	st, resp, err := c.forward(ctx, http.MethodPost, subPath, body, l.GrantHeaders(holder, taskID))
 	if err != nil {
 		return err
 	}
@@ -148,8 +169,11 @@ func (c *HTTPClient) Warm(ctx context.Context, workload string, l lease.Lease, h
 }
 
 func (c *HTTPClient) Reclaim(ctx context.Context, workload string) (bool, error) {
-	body, _ := json.Marshal(map[string]any{"workload": workload})
-	st, resp, err := c.Forward(ctx, http.MethodPost, "reclaim", body)
+	subPath := "reclaim"
+	if strings.TrimSpace(workload) != "" {
+		subPath = "reclaim?workload=" + url.QueryEscape(workload)
+	}
+	st, resp, err := c.Forward(ctx, http.MethodPost, subPath, []byte(`{}`))
 	if err != nil {
 		return false, err
 	}
@@ -157,8 +181,10 @@ func (c *HTTPClient) Reclaim(ctx context.Context, workload string) (bool, error)
 		return false, err
 	}
 	var out struct {
-		WorkerSettled bool `json:"worker_settled"`
+		WorkerSettled      bool `json:"workerSettled"`
+		WorkerSettledSnake bool `json:"worker_settled"`
+		ScaledToZero       bool `json:"scaledToZero"`
 	}
 	_ = json.Unmarshal(resp, &out)
-	return out.WorkerSettled, nil
+	return out.WorkerSettled || out.WorkerSettledSnake || out.ScaledToZero, nil
 }

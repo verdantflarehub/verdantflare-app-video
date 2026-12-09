@@ -73,6 +73,11 @@ func (l Lease) Budget() int64 {
 
 // GrantHeaders builds the grant headers forwarded to Runtime warm and engines.
 func (l Lease) GrantHeaders(holderAppID, parentTaskID string) map[string]string {
+	return l.GrantHeadersWithIdentity(holderAppID, parentTaskID, "", "", "")
+}
+
+// GrantHeadersWithIdentity builds the full 12-header GPU grant 6-tuple for Runtime and engines.
+func (l Lease) GrantHeadersWithIdentity(holderAppID, parentTaskID, podUID, containerID, bootID string) map[string]string {
 	if l.LeaseID == "" {
 		return map[string]string{}
 	}
@@ -83,6 +88,15 @@ func (l Lease) GrantHeaders(holderAppID, parentTaskID string) map[string]string 
 		"X-VF-GPU-Stage-ID":       firstNonEmpty(l.StageID, "default"),
 		"X-GPU-Holder-App-Id":     holderAppID,
 		"X-VF-GPU-Parent-Task-ID": parentTaskID,
+	}
+	if podUID != "" {
+		h["X-VF-GPU-Pod-UID"] = podUID
+	}
+	if containerID != "" {
+		h["X-VF-GPU-Container-Id"] = containerID
+	}
+	if bootID != "" {
+		h["X-VF-GPU-Boot-Id"] = bootID
 	}
 	if gpus := strings.Join(l.GPUUUIDs, ","); gpus != "" {
 		h["X-VF-GPU-UUID"] = gpus
@@ -195,12 +209,13 @@ func (c *HTTPClient) do(ctx context.Context, method, path string, body any) (Lea
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 400 {
 		var e struct {
-			Code      string `json:"code"`
-			ErrorCode string `json:"errorCode"`
-			Message   string `json:"message"`
+			Code           string `json:"code"`
+			ErrorCode      string `json:"errorCode"`
+			ErrorCodeSnake string `json:"error_code"`
+			Message        string `json:"message"`
 		}
 		_ = json.Unmarshal(raw, &e)
-		return Lease{}, &Error{Status: resp.StatusCode, Code: firstNonEmpty(e.Code, e.ErrorCode, "SCHEDULER_ERROR"), Message: e.Message}
+		return Lease{}, &Error{Status: resp.StatusCode, Code: firstNonEmpty(e.Code, e.ErrorCode, e.ErrorCodeSnake, "SCHEDULER_ERROR"), Message: e.Message}
 	}
 	var l Lease
 	if err := json.Unmarshal(raw, &l); err != nil {
@@ -234,6 +249,21 @@ func (c *HTTPClient) Acquire(ctx context.Context, r AcquireRequest) (Lease, erro
 
 func (c *HTTPClient) Get(ctx context.Context, id string) (Lease, error) {
 	return c.do(ctx, http.MethodGet, "/internal/v1/gpu-scheduler/leases/"+id, nil)
+}
+
+func (c *HTTPClient) BindTarget(ctx context.Context, l Lease, podUID, containerID, bootID string) (Lease, error) {
+	if l.LeaseID == "" || podUID == "" {
+		return l, nil
+	}
+	body := map[string]any{
+		"idempotency_key":  fmt.Sprintf("bind:%s:%d:%s", l.LeaseID, l.FencingToken, podUID),
+		"fencing_token":    l.FencingToken,
+		"expected_version": l.Version,
+		"pod_uid":          podUID,
+		"container_id":     containerID,
+		"boot_id":          bootID,
+	}
+	return c.do(ctx, http.MethodPost, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/bind-target", body)
 }
 
 func (c *HTTPClient) Heartbeat(ctx context.Context, l Lease) (Lease, error) {

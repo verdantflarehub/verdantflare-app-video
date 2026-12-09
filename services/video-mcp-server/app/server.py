@@ -830,11 +830,17 @@ def _operator_alias(alias: str, service: str, project_id: str, idempotency_key: 
     return operator_forward.forward(alias, arguments, project_id=project_id, idempotency_key=idempotency_key)
 
 
-def _forward_h3_generation(alias: str, *, route: str | None, project_id: str, idempotency_key: str, prompt: str,
+def _forward_h3_generation(alias: str, *, model: str | None = None, route: str | None, project_id: str, idempotency_key: str, prompt: str,
                            duration_seconds: int, aspect_ratio: str | None, references: dict | None,
                            quality_profile: str | None, postprocess: dict | None) -> types.CallToolResult | None:
     """FastH3 / Singularity routes (and their P2 2K / P3 RIFE chain) run in video-engine-cluster."""
-    service = executor._service_for_route(route or executor.runtime_route)
+    if model and model not in {"minimax-h3-ref2va", "MiniMaxAI/MiniMax-H3"} and route not in {"h3-fasth3", "h3-singularity"}:
+        return None
+    effective_route = route or executor.runtime_route
+    if effective_route in {"h3", "local"}:
+        service = "h3-fasth3"
+    else:
+        service = executor._service_for_route(effective_route)
     if service not in {"h3-fasth3", "h3-singularity"}:
         return None
     if not operator_forward.operator_url(operator_forward.ENGINE_CLUSTER):
@@ -1180,7 +1186,7 @@ def video_create(prompt: str,
                   workflow_params: dict[str, object] | None = None,
                   upscale: str | None = None) -> types.CallToolResult:
     """Create an asynchronous video generation task."""
-    forwarded = _forward_h3_generation("video.create", route=route, project_id=project_id, idempotency_key=idempotency_key,
+    forwarded = _forward_h3_generation("video.create", model=model, route=route, project_id=project_id, idempotency_key=idempotency_key,
                                        prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
                                        references=references, quality_profile=quality_profile, postprocess=postprocess)
     if forwarded is not None:
@@ -1219,7 +1225,7 @@ def video_generate(project_id: str, idempotency_key: str, model: str, prompt: st
     References must be registered project artifacts.
     Routes never fall back; retain the returned task id.
     """
-    forwarded = _forward_h3_generation("video.generate", route=route, project_id=project_id, idempotency_key=idempotency_key,
+    forwarded = _forward_h3_generation("video.generate", model=model, route=route, project_id=project_id, idempotency_key=idempotency_key,
                                        prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
                                        references=references, quality_profile=quality_profile, postprocess=postprocess)
     if forwarded is not None:

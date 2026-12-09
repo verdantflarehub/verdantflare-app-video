@@ -99,6 +99,13 @@ def call_tool(app_id: str, tool: str, arguments: dict, *, project_id: str, idemp
     client = _client or httpx.Client(timeout=30, trust_env=False)
     try:
         response = client.post(url, content=json.dumps(payload), headers=headers)
+    except httpx.HTTPError as exc:
+        return 409, {
+            "error": {
+                "code": "APP_STOPPED",
+                "message": f"APP_STOPPED: {app_id} operator control plane is stopped or unreachable ({exc.__class__.__name__})",
+            }
+        }
     finally:
         if _client is None:
             client.close()
@@ -113,12 +120,32 @@ def _shape(status_code: int, body: dict, *, canonical_tool: str, app_id: str, al
     meta = {"canonical_tool": canonical_tool, "operator_app_id": app_id}
     if alias:
         meta["deprecated_alias"] = True
-    if status_code >= 400 or "error" in body:
-        err = body.get("error") or {}
-        message = str(err.get("message") or f"operator_error_{status_code}")
-        code = message.split(":", 1)[0].strip() or "operator_error"
-        return {**meta, "status": "failed", "error": {"code": code, "message": message, "retryable": status_code >= 500}}
-    result = dict(body.get("result") or {})
+    raw_result = dict(body.get("result") or {}) if isinstance(body.get("result"), dict) else {}
+    is_tool_err = bool(raw_result.get("isError"))
+    if isinstance(raw_result.get("structuredContent"), dict):
+        result = dict(raw_result["structuredContent"])
+    else:
+        result = {k: v for k, v in raw_result.items() if k not in {"content", "structuredContent", "isError"}}
+
+    if is_tool_err or status_code >= 400 or "error" in body:
+        err = result.get("error") if isinstance(result.get("error"), dict) else (
+            body.get("error") if isinstance(body.get("error"), dict) else {}
+        )
+        message = str(err.get("message") or result.get("message") or f"operator_error_{status_code}")
+        raw_code = str(err.get("code") or result.get("error_code") or result.get("code") or "").strip()
+        if raw_code and not raw_code.lstrip("-").isdigit():
+            code = raw_code
+        else:
+            code = message.split(":", 1)[0].strip() or "operator_error"
+        if "APP_STOPPED" in code.upper() or "APP_STOPPED" in message.upper():
+            code = "APP_STOPPED"
+        return {
+            **meta,
+            "status": "failed",
+            "error_code": code,
+            "error": {"code": code, "message": message, "retryable": status_code >= 500 and code != "APP_STOPPED"},
+        }
+
     task_id = result.get("task_id")
     out = {**result, **meta}
     if task_id:

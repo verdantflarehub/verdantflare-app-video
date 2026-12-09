@@ -64,21 +64,29 @@ func TestLipSyncToolsUnifiedLedgerIdempotencyAndStopGate(t *testing.T) {
 	}
 	w1 := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), user)
 	w2 := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), user)
-	var r1, r2 struct{ Result map[string]any }
+	var r1, r2 struct {
+		Result map[string]any `json:"result"`
+		Error  any            `json:"error"`
+	}
 	_ = json.Unmarshal(w1.Body.Bytes(), &r1)
 	_ = json.Unmarshal(w2.Body.Bytes(), &r2)
-	if r1.Result["task_id"] == nil || r1.Result["task_id"] != r2.Result["task_id"] {
+	if r1.Error != nil || r2.Error != nil {
+		t.Fatalf("tools/call must never emit top-level JSON-RPC error: %s | %s", w1.Body.String(), w2.Body.String())
+	}
+	sc1, _ := r1.Result["structuredContent"].(map[string]any)
+	sc2, _ := r2.Result["structuredContent"].(map[string]any)
+	if sc1["task_id"] == nil || sc1["task_id"] != sc2["task_id"] {
 		t.Fatalf("idempotent replay mismatch: %s | %s", w1.Body.String(), w2.Body.String())
 	}
-	if r1.Result["status"] != "succeeded" || r1.Result["canonical_tool"] != "videolipsync.sync" {
-		t.Fatalf("unexpected result %v", r1.Result)
+	if sc1["status"] != "succeeded" || sc1["canonical_tool"] != "videolipsync.sync" {
+		t.Fatalf("unexpected result %v", sc1)
 	}
 	if strings.Count(strings.Join(j.Snapshot(), "\n"), "lease.acquire:video-lipsync:lipsync") != 1 {
 		t.Fatalf("replay must not acquire again: %v", j.Snapshot())
 	}
 	args["inference_steps"] = 30.0
-	if w := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), user); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "IDEMPOTENCY_CONFLICT") {
-		t.Fatalf("same key different params must conflict: %d %s", w.Code, w.Body.String())
+	if w := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), user); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "IDEMPOTENCY_CONFLICT") || strings.Contains(w.Body.String(), `"error":{"code":-`) {
+		t.Fatalf("same key different params must conflict via CallToolResult: %d %s", w.Code, w.Body.String())
 	}
 	ui := `{"tool":"videolipsync.sync","idempotencyKey":"ui-1","arguments":{"source_video_artifact_id":"art_v","audio_artifact_id":"art_a"}}`
 	uh := map[string]string{"X-User-Id": "u1", "X-Organization-Id": "org-1", "X-Project-Id": "prj"}
@@ -99,7 +107,7 @@ func TestLipSyncToolsUnifiedLedgerIdempotencyAndStopGate(t *testing.T) {
 	if len(list.Items) != 0 {
 		t.Fatal("cross-organization tasks leaked")
 	}
-	st := do(srv, "POST", "/mcp", mcpCall("videolipsync.status", map[string]any{"task_id": r1.Result["task_id"]}), other)
+	st := do(srv, "POST", "/mcp", mcpCall("videolipsync.status", map[string]any{"task_id": sc1["task_id"]}), other)
 	if st.Code != http.StatusNotFound {
 		t.Fatalf("cross-organization status must be NOT_FOUND: %d", st.Code)
 	}
@@ -117,6 +125,33 @@ func TestLipSyncToolsUnifiedLedgerIdempotencyAndStopGate(t *testing.T) {
 	}
 	if w := do(srv, "GET", "/healthz", "", nil); w.Code != 200 {
 		t.Fatal("healthz must stay up while stopped")
+	}
+}
+
+func TestD2StopFailsUnleasedQueuedTasksWhilePreservingRunningLeasedTasks(t *testing.T) {
+	ledger := operator.NewLedger("vec")
+	runningTask, _, _ := ledger.CreateOrReplay(operator.Task{
+		AppID: "video-engine-cluster", Tool: "videoh3.generate", OrganizationID: "org-1", ProjectID: "prj-1", ParamsDigest: "d1",
+	})
+	_, _ = ledger.Update(runningTask.TaskID, func(tk *operator.Task) {
+		tk.Status = "running"
+		tk.LeaseID = "lease-active-1"
+	})
+	queuedTask, _, _ := ledger.CreateOrReplay(operator.Task{
+		AppID: "video-engine-cluster", Tool: "videoh3.generate", OrganizationID: "org-1", ProjectID: "prj-1", ParamsDigest: "d2",
+	})
+
+	failedCount := ledger.FailQueued("APP_STOPPED", "application is stopped")
+	if failedCount != 1 {
+		t.Fatalf("expected 1 queued task failed, got %d", failedCount)
+	}
+	qAfter, _ := ledger.Get("org-1", queuedTask.TaskID)
+	rAfter, _ := ledger.Get("org-1", runningTask.TaskID)
+	if qAfter.Status != "failed" || qAfter.ErrorCode != "APP_STOPPED" {
+		t.Fatalf("queued task must fail with APP_STOPPED: %+v", qAfter)
+	}
+	if rAfter.Status != "running" || rAfter.LeaseID != "lease-active-1" {
+		t.Fatalf("running leased task must remain running: %+v", rAfter)
 	}
 }
 

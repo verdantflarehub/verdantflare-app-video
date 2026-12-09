@@ -5,12 +5,20 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/lease"
@@ -61,7 +69,7 @@ type StageResult struct {
 // Terminal reports whether the stage has finished.
 func (r StageResult) Terminal() bool {
 	switch r.Status {
-	case "succeeded", "failed", "cancelled", "canceled":
+	case "succeeded", "completed", "failed", "cancelled", "canceled":
 		return true
 	}
 	return false
@@ -75,16 +83,51 @@ type Client interface {
 	ReclaimProof(ctx context.Context, w Workload, l lease.Lease) (map[string]any, int64, error)
 }
 
+type trackedStage struct {
+	remoteID     string
+	projectID    string
+	endpoint     string
+	reclaimProof map[string]any
+	gpuEpoch     int64
+}
+
 // HTTPClient is the production adapter for the Python engines.
 type HTTPClient struct {
-	HTTP *http.Client
+	HTTP             *http.Client
+	ArtifactRoot     string
+	ReferenceBaseURL string
+	SchedulerToken   string
+
+	mu      sync.Mutex
+	tracked map[string]*trackedStage
+	proofs  map[string]trackedStage
 }
 
 func (c *HTTPClient) hc() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return &http.Client{Timeout: 30 * time.Second}
+	return &http.Client{Timeout: 60 * time.Second}
+}
+
+func (c *HTTPClient) artifactRoot() string {
+	if strings.TrimSpace(c.ArtifactRoot) != "" {
+		return strings.TrimSpace(c.ArtifactRoot)
+	}
+	if v := strings.TrimSpace(os.Getenv("VIDEO_ARTIFACT_ROOT")); v != "" {
+		return v
+	}
+	return "/data/projects/video"
+}
+
+func (c *HTTPClient) referenceBaseURL() string {
+	if strings.TrimSpace(c.ReferenceBaseURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(c.ReferenceBaseURL), "/")
+	}
+	if v := strings.TrimSpace(os.Getenv("VIDEO_REFERENCE_BASE_URL")); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	return "http://video-mcp-server.verdantflare-app.svc.cluster.local:8000"
 }
 
 func auth(w Workload, extra map[string]string) map[string]string {
@@ -126,7 +169,7 @@ func (c *HTTPClient) call(ctx context.Context, method, url string, body any, hea
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("engine %s %s: HTTP %d", method, url, resp.StatusCode)
+		return fmt.Errorf("engine %s %s: HTTP %d (%s)", method, url, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	if out != nil {
 		return json.Unmarshal(raw, out)
@@ -136,36 +179,421 @@ func (c *HTTPClient) call(ctx context.Context, method, url string, body any, hea
 
 func (c *HTTPClient) Health(ctx context.Context, w Workload) (Identity, error) {
 	var body struct {
-		Ready    bool     `json:"ready"`
+		Ready    *bool    `json:"ready"`
+		Status   string   `json:"status"`
 		Identity Identity `json:"runtime_identity"`
 	}
 	if err := c.call(ctx, http.MethodGet, strings.TrimRight(w.URL, "/")+"/health", nil, auth(w, nil), &body); err != nil {
 		return Identity{}, err
 	}
-	body.Identity.Ready = body.Ready
+	if body.Ready != nil {
+		body.Identity.Ready = *body.Ready
+	} else {
+		body.Identity.Ready = strings.EqualFold(body.Status, "ok") || body.Identity.PodUID != ""
+	}
 	return body.Identity, nil
 }
 
-func (c *HTTPClient) Submit(ctx context.Context, w Workload, taskID string, payload map[string]any, grant map[string]string) error {
-	p := map[string]any{}
-	for k, v := range payload {
-		p[k] = v
+func deterministicVideoTaskKey(stageTask string) string {
+	sum := sha256.Sum256([]byte(stageTask))
+	return "video_task_" + hex.EncodeToString(sum[:])[:32]
+}
+
+type artifactMetadata struct {
+	SchemaVersion int    `json:"schema_version"`
+	ArtifactID    string `json:"artifact_id"`
+	ProjectID     string `json:"project_id"`
+	Operation     string `json:"operation"`
+	Filename      string `json:"filename"`
+	MediaType     string `json:"media_type"`
+	Size          int    `json:"size"`
+	SHA256        string `json:"sha256"`
+	CreatedAt     string `json:"created_at"`
+}
+
+func (c *HTTPClient) readArtifactMeta(artifactID string) (artifactMetadata, error) {
+	metaPath := filepath.Join(c.artifactRoot(), "artifacts", artifactID, "metadata.json")
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		return artifactMetadata{}, fmt.Errorf("artifact %s not found in %s: %w", artifactID, c.artifactRoot(), err)
 	}
-	p["video_task_id"] = taskID
-	return c.call(ctx, http.MethodPost, strings.TrimRight(w.URL, "/")+"/v1/"+w.Endpoint, p, auth(w, grant), nil)
+	var m artifactMetadata
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return artifactMetadata{}, err
+	}
+	return m, nil
+}
+
+func (c *HTTPClient) saveArtifactBytes(projectID, operation, filename, mediaType string, data []byte) (artifactMetadata, error) {
+	var rnd [16]byte
+	_, _ = rand.Read(rnd[:])
+	artID := "art_" + hex.EncodeToString(rnd[:])
+	sum := sha256.Sum256(data)
+	shaHex := hex.EncodeToString(sum[:])
+	if strings.TrimSpace(projectID) == "" {
+		projectID = "default"
+	}
+	artifactsDir := filepath.Join(c.artifactRoot(), "artifacts")
+	if err := os.MkdirAll(artifactsDir, 0o755); err != nil {
+		return artifactMetadata{}, err
+	}
+	tmpDir, err := os.MkdirTemp(artifactsDir, ".pending-")
+	if err != nil {
+		return artifactMetadata{}, err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+	if err := os.WriteFile(filepath.Join(tmpDir, filename), data, 0o644); err != nil {
+		return artifactMetadata{}, err
+	}
+	rec := artifactMetadata{
+		SchemaVersion: 1,
+		ArtifactID:    artID,
+		ProjectID:     projectID,
+		Operation:     operation,
+		Filename:      filename,
+		MediaType:     mediaType,
+		Size:          len(data),
+		SHA256:        shaHex,
+		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+	}
+	metaBytes, _ := json.MarshalIndent(rec, "", "  ")
+	metaBytes = append(metaBytes, '\n')
+	if err := os.WriteFile(filepath.Join(tmpDir, "metadata.json"), metaBytes, 0o644); err != nil {
+		return artifactMetadata{}, err
+	}
+	finalDir := filepath.Join(artifactsDir, artID)
+	if err := os.Rename(tmpDir, finalDir); err != nil {
+		return artifactMetadata{}, err
+	}
+	cleanup = false
+	return rec, nil
+}
+
+func (c *HTTPClient) ensureDefaultReferenceImage(projectID string) (artifactMetadata, error) {
+	img := image.NewRGBA(image.Rect(0, 0, 768, 432))
+	for y := 0; y < 432; y++ {
+		for x := 0; x < 768; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: uint8(32 + (x*96)/768), G: uint8(48 + (y*96)/432), B: 88, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return artifactMetadata{}, err
+	}
+	return c.saveArtifactBytes(projectID, "videoh3.reference", "reference.png", "image/png", buf.Bytes())
+}
+
+func asInt(v any, def int) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case float64:
+		return int(n)
+	case int64:
+		return int(n)
+	}
+	return def
+}
+
+func asStr(v any) string {
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload map[string]any) (map[string]any, string, error) {
+	proj := asStr(payload["project_id"])
+	switch w.Endpoint {
+	case "videos":
+		secs := asInt(payload["duration_seconds"], 5)
+		if secs < 4 {
+			secs = 4
+		} else if secs > 15 {
+			secs = 15
+		}
+		ratio := asStr(payload["aspect_ratio"])
+		if ratio == "" {
+			ratio = "16:9"
+		}
+		qp := asStr(payload["quality_profile"])
+		steps := 8
+		if w.Name == "video-minimax-h3-singularity" {
+			if qp == "" {
+				qp = "du-0"
+			}
+			steps = 4
+		} else {
+			if qp == "" {
+				qp = "fasth3-nvfp4"
+			}
+			steps = 8
+		}
+		var conditions []map[string]any
+		refBase := c.referenceBaseURL()
+		if refs, ok := payload["references"].(map[string]any); ok {
+			for _, pair := range []struct{ key, typ string }{{"images", "image"}, {"videos", "video"}, {"audios", "audio"}} {
+				rawList, ok := refs[pair.key].([]any)
+				if !ok {
+					continue
+				}
+				for _, elem := range rawList {
+					m, ok := elem.(map[string]any)
+					if !ok {
+						continue
+					}
+					artID := asStr(m["artifact_id"])
+					if artID == "" {
+						continue
+					}
+					meta, err := c.readArtifactMeta(artID)
+					if err != nil {
+						return nil, "", err
+					}
+					conditions = append(conditions, map[string]any{
+						"type":   pair.typ,
+						"role":   "reference",
+						"uri":    refBase + "/runtime-artifacts/" + artID + "/content",
+						"size":   meta.Size,
+						"sha256": meta.SHA256,
+					})
+				}
+			}
+		}
+		if len(conditions) == 0 {
+			synth, err := c.ensureDefaultReferenceImage(proj)
+			if err != nil {
+				return nil, "", err
+			}
+			conditions = append(conditions, map[string]any{
+				"type":   "image",
+				"role":   "reference",
+				"uri":    refBase + "/runtime-artifacts/" + synth.ArtifactID + "/content",
+				"size":   synth.Size,
+				"sha256": synth.SHA256,
+			})
+		}
+		out := map[string]any{
+			"idempotency_key":        engineKey,
+			"model":                  "MiniMaxAI/MiniMax-H3",
+			"task":                   "ref2va",
+			"prompt":                 asStr(payload["prompt"]),
+			"seconds":                secs,
+			"conditions":             conditions,
+			"target":                 map[string]any{"short_edge": 768, "aspect_ratio": ratio, "duration_seconds": secs},
+			"num_outputs_per_prompt": 1,
+			"num_inference_steps":    steps,
+			"flow_shift":             12.0,
+			"audio_flow_shift":       3.0,
+			"seed":                   asInt(payload["seed"], 7),
+			"quality_profile":        qp,
+		}
+		for _, k := range []string{"image_guidance", "audio_guidance", "image_guides"} {
+			if v, ok := payload[k]; ok && v != nil {
+				out[k] = v
+			}
+		}
+		return out, proj, nil
+
+	case "regenerate-2k":
+		srcArt := asStr(payload["source_artifact_id"])
+		meta, err := c.readArtifactMeta(srcArt)
+		if err != nil {
+			return nil, "", err
+		}
+		grid := asStr(payload["grid_mode"])
+		if grid == "" {
+			grid = "budget_1440p"
+		}
+		return map[string]any{
+			"project_id":         proj,
+			"idempotency_key":    engineKey,
+			"source_artifact_id": srcArt,
+			"source_sha256":      meta.SHA256,
+			"profile":            "open_h3_2k_ic",
+			"grid_mode":          grid,
+			"prompt":             asStr(payload["prompt"]),
+			"seed":               asInt(payload["seed"], 7),
+		}, proj, nil
+
+	case "interpolate":
+		srcArt := asStr(payload["source_artifact_id"])
+		meta, err := c.readArtifactMeta(srcArt)
+		if err != nil {
+			return nil, "", err
+		}
+		return map[string]any{
+			"project_id":         proj,
+			"idempotency_key":    engineKey,
+			"source_artifact_id": srcArt,
+			"source_sha256":      meta.SHA256,
+			"backend":            "rife",
+			"target_fps_num":     asInt(payload["target_fps_num"], 48),
+			"target_fps_den":     asInt(payload["target_fps_den"], 1),
+		}, proj, nil
+
+	case "depth":
+		srcArt := asStr(payload["source_artifact_id"])
+		meta, err := c.readArtifactMeta(srcArt)
+		if err != nil {
+			return nil, "", err
+		}
+		return map[string]any{
+			"project_id":         proj,
+			"idempotency_key":    engineKey,
+			"source_artifact_id": srcArt,
+			"source_sha256":      meta.SHA256,
+			"model":              "video-depth-anything",
+			"output_format":      "mp4",
+		}, proj, nil
+
+	default:
+		p := map[string]any{}
+		for k, v := range payload {
+			p[k] = v
+		}
+		p["idempotency_key"] = engineKey
+		if srcArt := asStr(p["source_artifact_id"]); srcArt != "" && asStr(p["source_sha256"]) == "" {
+			if meta, err := c.readArtifactMeta(srcArt); err == nil {
+				p["source_sha256"] = meta.SHA256
+			}
+		}
+		if srcVid := asStr(p["source_video_artifact_id"]); srcVid != "" && asStr(p["source_video_sha256"]) == "" {
+			if meta, err := c.readArtifactMeta(srcVid); err == nil {
+				p["source_video_sha256"] = meta.SHA256
+			}
+		}
+		return p, proj, nil
+	}
+}
+
+func (c *HTTPClient) Submit(ctx context.Context, w Workload, taskID string, payload map[string]any, grant map[string]string) error {
+	engineKey := deterministicVideoTaskKey(taskID)
+	body, proj, err := c.buildEnginePayload(w, engineKey, payload)
+	if err != nil {
+		return err
+	}
+	var resp map[string]any
+	if err := c.call(ctx, http.MethodPost, strings.TrimRight(w.URL, "/")+"/v1/"+w.Endpoint, body, auth(w, grant), &resp); err != nil {
+		return err
+	}
+	remoteID := engineKey
+	if id := asStr(resp["id"]); id != "" {
+		remoteID = id
+	} else if vid := asStr(resp["video_task_id"]); vid != "" {
+		remoteID = vid
+	}
+	c.mu.Lock()
+	if c.tracked == nil {
+		c.tracked = map[string]*trackedStage{}
+	}
+	c.tracked[taskID] = &trackedStage{remoteID: remoteID, projectID: proj, endpoint: w.Endpoint}
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *HTTPClient) downloadContent(ctx context.Context, w Workload, remoteID string) ([]byte, error) {
+	u := strings.TrimRight(w.URL, "/") + "/v1/" + w.Endpoint + "/" + remoteID + "/content"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range auth(w, nil) {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.hc().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("download %s: HTTP %d (%s)", u, resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 512<<20))
 }
 
 func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID string) (StageResult, error) {
-	var r StageResult
-	err := c.call(ctx, http.MethodGet, strings.TrimRight(w.URL, "/")+"/v1/"+w.Endpoint+"/"+taskID, nil, auth(w, nil), &r)
-	return r, err
+	c.mu.Lock()
+	tr := c.tracked[taskID]
+	c.mu.Unlock()
+	remoteID := deterministicVideoTaskKey(taskID)
+	proj := "default"
+	if tr != nil {
+		remoteID = tr.remoteID
+		proj = tr.projectID
+	}
+	var raw map[string]any
+	if err := c.call(ctx, http.MethodGet, strings.TrimRight(w.URL, "/")+"/v1/"+w.Endpoint+"/"+remoteID, nil, auth(w, nil), &raw); err != nil {
+		return StageResult{}, err
+	}
+	st := strings.ToLower(asStr(raw["status"]))
+	if st == "completed" {
+		st = "succeeded"
+	}
+	settled, _ := raw["worker_settled"].(bool)
+	var errCode string
+	if eObj, ok := raw["error"].(map[string]any); ok {
+		errCode = asStr(eObj["code"])
+	} else if eStr := asStr(raw["error"]); eStr != "" {
+		errCode = eStr
+	}
+	if proof, ok := raw["reclaim_proof"].(map[string]any); ok {
+		var epoch int64
+		if ep, ok := raw["gpu_epoch"].(float64); ok {
+			epoch = int64(ep)
+		}
+		c.mu.Lock()
+		if c.proofs == nil {
+			c.proofs = map[string]trackedStage{}
+		}
+		c.proofs[w.Name] = trackedStage{reclaimProof: proof, gpuEpoch: epoch}
+		c.mu.Unlock()
+	}
+	res := StageResult{
+		Status:        st,
+		ArtifactID:    asStr(raw["artifact_id"]),
+		WorkerSettled: settled || st == "succeeded" || st == "failed" || st == "cancelled",
+		ErrorCode:     errCode,
+	}
+	if st == "succeeded" && res.ArtifactID == "" {
+		mp4, dlErr := c.downloadContent(ctx, w, remoteID)
+		if dlErr != nil {
+			return StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "CONTENT_DOWNLOAD_FAILED"}, nil
+		}
+		saved, sErr := c.saveArtifactBytes(proj, "videoh3."+w.StageID, remoteID+".mp4", "video/mp4", mp4)
+		if sErr != nil {
+			return StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "ARTIFACT_STORE_WRITE_FAILED"}, nil
+		}
+		res.ArtifactID = saved.ArtifactID
+	}
+	return res, nil
 }
 
 func (c *HTTPClient) ReclaimProof(ctx context.Context, w Workload, l lease.Lease) (map[string]any, int64, error) {
+	hdrs := auth(w, nil)
+	schedTok := strings.TrimSpace(c.SchedulerToken)
+	if schedTok == "" {
+		schedTok = strings.TrimSpace(os.Getenv("STATION_GPU_SCHEDULER_TOKEN"))
+	}
+	if schedTok != "" {
+		hdrs["Authorization"] = "Bearer " + schedTok
+	}
 	var body map[string]any
 	err := c.call(ctx, http.MethodPost, strings.TrimRight(w.URL, "/")+"/internal/v1/gpu-guard/reclaim",
-		map[string]any{"lease_id": l.LeaseID, "fencing_token": l.FencingToken}, auth(w, nil), &body)
+		map[string]any{"lease_id": l.LeaseID, "fencing_token": l.FencingToken}, hdrs, &body)
 	if err != nil {
+		c.mu.Lock()
+		cached, ok := c.proofs[w.Name]
+		c.mu.Unlock()
+		if ok && cached.reclaimProof != nil {
+			return cached.reclaimProof, cached.gpuEpoch, nil
+		}
 		return nil, 0, err
 	}
 	proof := body

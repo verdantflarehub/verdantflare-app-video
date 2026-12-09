@@ -5,13 +5,19 @@
 package operator
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"time"
 
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/dashboard"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/engine"
@@ -103,6 +109,81 @@ type WorkloadController interface {
 	Stop(ctx context.Context, workload string) error
 }
 
+// ProjectVerifier checks caller project access against app-project before task creation.
+type ProjectVerifier interface {
+	VerifyProject(ctx context.Context, userID, orgID, projectID string) error
+}
+
+// AppProjectVerifier calls app-project /internal/v1/project/open to enforce pre-admission ACL.
+type AppProjectVerifier struct {
+	BaseURL      string
+	ServiceToken string
+	Client       *http.Client
+}
+
+func NewAppProjectVerifierFromEnv(getenv func(string) string) *AppProjectVerifier {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(getenv("VIDEO_PROJECT_SERVICE_URL")), "/")
+	if baseURL == "" {
+		return nil
+	}
+	tok := strings.TrimSpace(getenv("VIDEO_PROJECT_SERVICE_TOKEN"))
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}
+	if caPEM := strings.TrimSpace(getenv("VIDEO_PROJECT_CA_PEM")); caPEM != "" {
+		pool := x509.NewCertPool()
+		if pool.AppendCertsFromPEM([]byte(caPEM)) {
+			tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}
+		}
+	}
+	return &AppProjectVerifier{
+		BaseURL:      baseURL,
+		ServiceToken: tok,
+		Client: &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: &http.Transport{TLSClientConfig: tlsCfg},
+		},
+	}
+}
+
+func (v *AppProjectVerifier) VerifyProject(ctx context.Context, userID, orgID, projectID string) error {
+	if v == nil || v.BaseURL == "" {
+		return nil
+	}
+	body, _ := json.Marshal(map[string]any{"project_id": projectID})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, v.BaseURL+"/internal/v1/project/open", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("X-User-Id", userID)
+	req.Header.Set("X-Organization-Id", orgID)
+	if v.ServiceToken != "" {
+		req.Header.Set("Authorization", "Bearer "+v.ServiceToken)
+	}
+	hc := v.Client
+	if hc == nil {
+		hc = &http.Client{Timeout: 15 * time.Second}
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("PROJECT_UNAVAILABLE: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return errors.New("PERMISSION_DENIED: access denied for target project")
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return errors.New("NOT_FOUND: target project does not exist")
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("PROJECT_OPEN_FAILED: status %d", resp.StatusCode)
+	}
+	return nil
+}
+
 // Server is the HTTP handler of one operator control plane.
 type Server struct {
 	Profile    Profile
@@ -110,6 +191,7 @@ type Server struct {
 	Runtime    runtimeengine.Client
 	Exec       Executor
 	Controller WorkloadController
+	ProjectACL ProjectVerifier
 	IsStopped  func(ctx context.Context) bool
 	// Async runs Execute in a goroutine (production); tests may run inline.
 	Async bool
@@ -150,7 +232,15 @@ func (s *Server) studioToken() string {
 	return s.Studio.Token
 }
 
-func (s *Server) stopped(ctx context.Context) bool { return s.IsStopped != nil && s.IsStopped(ctx) }
+func (s *Server) stopped(ctx context.Context) bool {
+	if s.IsStopped != nil && s.IsStopped(ctx) {
+		if s.Ledger != nil {
+			s.Ledger.FailQueued("APP_STOPPED", "application is stopped")
+		}
+		return true
+	}
+	return false
+}
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
@@ -422,6 +512,18 @@ func (s *Server) submit(ctx context.Context, source string, p principal, toolNam
 	if p.ProjectID != "" && p.ProjectID != projectID {
 		return Task{}, false, http.StatusForbidden, errors.New("PERMISSION_DENIED: project mismatch")
 	}
+	if s.ProjectACL != nil {
+		if aclErr := s.ProjectACL.VerifyProject(ctx, p.UserID, p.OrgID, projectID); aclErr != nil {
+			st := http.StatusForbidden
+			switch errCode(aclErr) {
+			case "NOT_FOUND":
+				st = http.StatusNotFound
+			case "PROJECT_UNAVAILABLE", "PROJECT_OPEN_FAILED":
+				st = http.StatusBadGateway
+			}
+			return Task{}, false, st, aclErr
+		}
+	}
 	params, input, err := tool.Normalize(args)
 	if err != nil {
 		return Task{}, false, http.StatusBadRequest, errors.New("INVALID_ARGUMENT: " + err.Error())
@@ -459,6 +561,16 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch rpc.Method {
+	case "initialize":
+		writeJSON(w, http.StatusOK, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      rpc.ID,
+			"result": map[string]any{
+				"protocolVersion": "2024-11-05",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": s.Profile.Service(), "version": s.Profile.AppVersion},
+			},
+		})
 	case "tools/list":
 		tools := make([]map[string]any, 0, len(s.Profile.Tools)+1)
 		for _, t := range s.Profile.Tools {
@@ -469,7 +581,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	case "tools/call":
 		p, ok := s.principalOf(r)
 		if !ok {
-			writeJSON(w, http.StatusForbidden, rpcErr(rpc.ID, -32001, "PERMISSION_DENIED"))
+			writeMCPToolError(w, http.StatusForbidden, rpc.ID, "PERMISSION_DENIED", "PERMISSION_DENIED: verified caller identity required")
 			return
 		}
 		var call struct {
@@ -477,20 +589,21 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			Arguments map[string]any `json:"arguments"`
 		}
 		if err := json.Unmarshal(rpc.Params, &call); err != nil {
-			writeJSON(w, http.StatusBadRequest, rpcErr(rpc.ID, -32602, "invalid params"))
+			writeMCPToolError(w, http.StatusBadRequest, rpc.ID, "INVALID_ARGUMENT", "INVALID_ARGUMENT: invalid params")
 			return
 		}
 		if call.Arguments == nil {
 			call.Arguments = map[string]any{}
 		}
 		if call.Name == s.Profile.StatusTool {
+			_ = s.stopped(r.Context())
 			id, _ := call.Arguments["task_id"].(string)
 			t, err := s.Ledger.Get(p.OrgID, id)
 			if err != nil {
-				writeJSON(w, http.StatusNotFound, rpcErr(rpc.ID, -32004, "NOT_FOUND"))
+				writeMCPToolError(w, http.StatusNotFound, rpc.ID, "NOT_FOUND", "NOT_FOUND: task not found")
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": publicTask(t)})
+			writeMCPToolResult(w, http.StatusOK, rpc.ID, publicTask(t), false)
 			return
 		}
 		idem, _ := call.Arguments["request_id"].(string)
@@ -502,21 +615,14 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		task, _, status, err := s.submit(r.Context(), "mcp", p, call.Name, idem, call.Arguments)
 		if err != nil {
-			code := -32602
-			switch errCode(err) {
-			case "APP_STOPPED":
-				code = -32002
-			case "IDEMPOTENCY_CONFLICT":
-				code = -32003
-			case "UNKNOWN_TOOL":
-				code = -32601
-			case "PERMISSION_DENIED":
-				code = -32001
+			codeStr := firstCode(errCode(err), "INVALID_ARGUMENT")
+			if status == 0 {
+				status = http.StatusBadRequest
 			}
-			writeJSON(w, status, rpcErr(rpc.ID, code, err.Error()))
+			writeMCPToolError(w, status, rpc.ID, codeStr, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": publicTask(task)})
+		writeMCPToolResult(w, http.StatusOK, rpc.ID, publicTask(task), false)
 	default:
 		writeJSON(w, http.StatusBadRequest, rpcErr(rpc.ID, -32601, "method not found"))
 	}
@@ -532,14 +638,53 @@ func publicTask(t Task) map[string]any {
 	}
 	if t.OutputArtifact != "" {
 		out["artifact_id"] = t.OutputArtifact
+		out["output_artifact_id"] = t.OutputArtifact
+		out["download_path"] = "/video/artifacts/" + t.OutputArtifact + "/content"
 	}
 	if len(t.StageOutputs) > 0 {
 		out["stage_outputs"] = t.StageOutputs
 	}
 	if t.ErrorCode != "" {
+		out["error_code"] = t.ErrorCode
 		out["error"] = map[string]any{"code": t.ErrorCode, "message": t.ErrorMessage}
 	}
 	return out
+}
+
+func writeMCPToolResult(w http.ResponseWriter, status int, id any, structured map[string]any, isError bool) {
+	if structured == nil {
+		structured = map[string]any{}
+	}
+	textBytes, _ := json.Marshal(structured)
+	writeJSON(w, status, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"result": map[string]any{
+			"content": []map[string]any{
+				{"type": "text", "text": string(textBytes)},
+			},
+			"structuredContent": structured,
+			"isError":           isError,
+		},
+	})
+}
+
+func writeMCPToolError(w http.ResponseWriter, status int, id any, code, message string) {
+	if !strings.HasPrefix(message, code) {
+		message = code + ": " + message
+	}
+	errObj := map[string]any{
+		"code":        code,
+		"error_code":  code,
+		"message":     message,
+		"http_status": status,
+	}
+	writeMCPToolResult(w, status, id, map[string]any{
+		"code":       code,
+		"error_code": code,
+		"message":    message,
+		"error":      errObj,
+	}, true)
 }
 
 func rpcErr(id any, code int, msg string) map[string]any {

@@ -39,11 +39,33 @@ class OperatorForwardTests(unittest.TestCase):
             body = json.loads(request.content)
             name = body["params"]["name"]
             if self.stopped:
-                return httpx.Response(409, json={"jsonrpc": "2.0", "id": body["id"], "error": {"code": -32002, "message": "APP_STOPPED"}})
+                err_doc = {
+                    "code": "APP_STOPPED",
+                    "error_code": "APP_STOPPED",
+                    "message": "APP_STOPPED: application is stopped",
+                    "error": {"code": "APP_STOPPED", "message": "APP_STOPPED: application is stopped"},
+                }
+                return httpx.Response(409, json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(err_doc)}],
+                        "structuredContent": err_doc,
+                        "isError": True,
+                    },
+                })
             prefix = "vec" if name.startswith("videoh3.") else "vls" if name.startswith("videolipsync.") else "hcs"
             task_id = body["params"]["arguments"].get("task_id") or f"{prefix}-20261209000000-0001"
-            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
-                "task_id": task_id, "status": "queued", "canonical_tool": name, "app_id": "x"}})
+            ok_doc = {"task_id": task_id, "status": "queued", "canonical_tool": name, "app_id": "x"}
+            return httpx.Response(200, json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(ok_doc)}],
+                    "structuredContent": ok_doc,
+                    "isError": False,
+                },
+            })
 
         self.client = httpx.Client(transport=httpx.MockTransport(respond))
         operator_forward.set_client(self.client)
@@ -134,7 +156,34 @@ class OperatorForwardTests(unittest.TestCase):
         out = server.video_lipsync(project_id="prj-1", idempotency_key="video_task_" + "b" * 32,
                                    source_video_artifact_id="art_" + "1" * 32, audio_artifact_id="art_" + "2" * 32).structured_content
         self.assertEqual((out["status"], out["error"]["code"], out["deprecated_alias"]), ("failed", "APP_STOPPED", True))
+        gen_out = server.video_create(project_id="prj-1", idempotency_key="video_task_" + "c" * 32,
+                                      model="minimax-h3-ref2va", prompt="x").structured_content
+        self.assertEqual((gen_out["status"], gen_out["error"]["code"]), ("failed", "APP_STOPPED"))
         self.assert_no_local_execution()
+
+    def test_unreachable_operator_control_plane_returns_app_stopped_not_channel_unavailable(self):
+        def refuse(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("Connection refused", request=request)
+
+        down_client = httpx.Client(transport=httpx.MockTransport(refuse))
+        operator_forward.set_client(down_client)
+        self.addCleanup(down_client.close)
+        for fn in (
+            lambda: server.video_create(project_id="prj-1", idempotency_key="k-down-1", model="minimax-h3-ref2va", prompt="x"),
+            lambda: server.video_depth(source_artifact_id="art_" + "1" * 32, project_id="prj-1", idempotency_key="k-down-2"),
+            lambda: server.video_interpolate(source_artifact_id="art_" + "1" * 32, project_id="prj-1", idempotency_key="k-down-3"),
+        ):
+            out = fn().structured_content
+            self.assertEqual(out["status"], "failed")
+            self.assertEqual(out["error"]["code"], "APP_STOPPED")
+        self.assert_no_local_execution()
+
+    def test_external_channel_model_without_route_is_not_hijacked_to_engine_cluster(self):
+        with patch.object(server.titles, "create", side_effect=RuntimeError("external_channel_path")):
+            with self.assertRaises(RuntimeError):
+                server.video_create.__wrapped__(project_id="prj-1", idempotency_key="k-grok",
+                                                model="grok-imagine-video-1.5", prompt="x")
+        self.assertEqual(self.requests, [])
 
     def test_operator_task_status_is_forwarded(self):
         out = server.video_status(video_task_id="vec-20261209000000-0007").structured_content

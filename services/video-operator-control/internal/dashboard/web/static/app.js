@@ -8,7 +8,20 @@
   // Inside Studio (wujie) every call goes through the host SDK app.request,
   // which only proxies the routes declared in studio/registration.json.
   const host = (window.$wujie && window.$wujie.props) || null;
-  const sdk = host && host.appSDK && host.appSDK.app && typeof host.appSDK.app.request === 'function' ? host.appSDK : null;
+  const rawSDK = (host && (host.appSDK || host.sdk)) || window.AppSDK || window.__VF_APP_SDK__ || null;
+  const sdk = rawSDK && rawSDK.app && typeof rawSDK.app.request === 'function' ? rawSDK : null;
+  let readySent = false;
+  function notifyHostReady() {
+    if (readySent) return;
+    try {
+      window.$wujie?.props?.dashboardHost?.ready?.();
+      readySent = true;
+    } catch (_) {}
+  }
+  notifyHostReady();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', notifyHostReady, { once: true });
+  }
   async function api(path, opts = {}) {
     if (sdk) {
       const input = { method: opts.method || 'GET', path: '/' + path };
@@ -195,14 +208,20 @@
 
   // ---------- boot ----------
   (async () => {
-    state.profile = await api('api/v1/profile');
-    $('app-title').textContent = state.profile.displayName;
-    document.title = state.profile.displayName;
-    $('stopped-banner').hidden = !state.profile.stopped;
-    $('btn-new').disabled = !!state.profile.stopped;
-    for (const t of state.profile.tools) { $('new-tool').append(el('option', { value: t.name }, t.name)); $('f-tool').append(el('option', { value: t.name }, t.name)); }
-    renderFields();
-    loadTasks();
-    if (host && host.dashboardHost && typeof host.dashboardHost.ready === 'function') host.dashboardHost.ready();
+    try {
+      state.profile = await api('api/v1/profile');
+      $('app-title').textContent = state.profile.displayName;
+      document.title = state.profile.displayName;
+      $('stopped-banner').hidden = !state.profile.stopped;
+      $('btn-new').disabled = !!state.profile.stopped;
+      for (const t of state.profile.tools) { $('new-tool').append(el('option', { value: t.name }, t.name)); $('f-tool').append(el('option', { value: t.name }, t.name)); }
+      renderFields();
+      await loadTasks();
+    } catch (e) {
+      $('stopped-banner').hidden = false;
+      $('stopped-banner').textContent = e && e.message ? e.message : '控制台初始化异常';
+    } finally {
+      notifyHostReady();
+    }
   })();
 })();
