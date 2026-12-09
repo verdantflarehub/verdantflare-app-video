@@ -21,7 +21,7 @@ const (
 
 	// Market appVersions the embedded Studio declarations are exported for
 	// (cmd/studio-export); must equal Chart.yaml appVersion of each chart.
-	EngineClusterAppVersion = "0.1.4"
+	EngineClusterAppVersion = "0.1.5"
 	LipSyncAppVersion       = "0.1.7"
 	CharSwapAppVersion      = "0.1.3"
 
@@ -49,19 +49,26 @@ func env(key, def string) string {
 func svc(name string) string { return "http://" + name + ":8000" }
 
 // EngineClusterWorkloads are the 5 tightly coupled workloads of the cluster.
+// All 5 GPU workloads start at 0 replicas and are warmed on demand under an
+// active :5056 lease, then reclaimed to 0 before releasing the lease so no
+// unbound GPU pod ever blocks :5056 with unbound_card_not_idle.
 func EngineClusterWorkloads() []engine.Workload {
 	return []engine.Workload{
 		{Name: WorkloadFastH3, DisplayName: "FastH3", StageID: "generation", ConsumerKind: "h3", ReclaimMode: "epoch_unload",
-			Endpoint: "videos", URL: env("VIDEO_FASTH3_RUNTIME_URL", svc(WorkloadFastH3)), TokenEnv: "H3_FASTH3_RUNTIME_TOKEN", ExclusiveGroup: "h3-generation"},
+			Endpoint: "videos", URL: env("VIDEO_FASTH3_RUNTIME_URL", svc(WorkloadFastH3)), TokenEnv: "H3_FASTH3_RUNTIME_TOKEN",
+			IdleScaleToZero: true, IdleSeconds: 600, ExclusiveGroup: "h3-generation"},
 		{Name: WorkloadRegen2K, DisplayName: "Regenerate 2K", StageID: "regenerate_2k", ConsumerKind: "video.regenerate_2k", ReclaimMode: "epoch_unload",
-			Endpoint: "regenerate-2k", URL: env("VIDEO_REGENERATE_2K_RUNTIME_URL", svc(WorkloadRegen2K)), TokenEnv: "H3_FASTH3_RUNTIME_TOKEN", IdleScaleToZero: true, IdleSeconds: 600},
+			Endpoint: "regenerate-2k", URL: env("VIDEO_REGENERATE_2K_RUNTIME_URL", svc(WorkloadRegen2K)), TokenEnv: "H3_FASTH3_RUNTIME_TOKEN",
+			IdleScaleToZero: true, IdleSeconds: 600},
 		{Name: WorkloadSingularity, DisplayName: "Singularity", StageID: "generation", ConsumerKind: "h3", ReclaimMode: "epoch_unload",
 			Endpoint: "videos", URL: env("VIDEO_SINGULARITY_RUNTIME_URL", svc(WorkloadSingularity)), TokenEnv: "H3_SINGULARITY_RUNTIME_TOKEN", ColdStandby: true,
 			IdleScaleToZero: true, IdleSeconds: 600, ExclusiveGroup: "h3-generation"},
 		{Name: WorkloadRIFE, DisplayName: "RIFE", StageID: "postprocess_rife", ConsumerKind: "rife", ReclaimMode: "warm_idle_settled",
-			Endpoint: "interpolate", URL: env("VIDEO_INTERPOLATION_RUNTIME_URL", svc(WorkloadRIFE)), Resident: true},
+			Endpoint: "interpolate", URL: env("VIDEO_INTERPOLATION_RUNTIME_URL", svc(WorkloadRIFE)),
+			IdleScaleToZero: true, IdleSeconds: 600},
 		{Name: WorkloadDepth, DisplayName: "Depth", StageID: "depth", ConsumerKind: "depth", ReclaimMode: "warm_idle_settled",
-			Endpoint: "depth", URL: env("VIDEO_DEPTH_RUNTIME_URL", svc(WorkloadDepth)), IdleScaleToZero: true, IdleSeconds: 600},
+			Endpoint: "depth", URL: env("VIDEO_DEPTH_RUNTIME_URL", svc(WorkloadDepth)),
+			IdleScaleToZero: true, IdleSeconds: 600},
 	}
 }
 

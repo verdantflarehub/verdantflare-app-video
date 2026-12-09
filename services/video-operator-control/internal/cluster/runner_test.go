@@ -41,9 +41,7 @@ func newRig(appID string, ws []engine.Workload, plan cluster.Planner, gpus map[s
 
 func clusterRig(gpus map[string]string) *rig {
 	ws := profiles.EngineClusterWorkloads()
-	r := newRig(profiles.EngineClusterAppID, ws, profiles.EngineClusterPlanner(ws), gpus)
-	r.rt.Replicas[profiles.WorkloadRIFE] = 1 // RIFE is resident with one replica
-	return r
+	return newRig(profiles.EngineClusterAppID, ws, profiles.EngineClusterPlanner(ws), gpus)
 }
 
 func (r *rig) run(t *testing.T, tool string, args map[string]any) operator.Task {
@@ -108,9 +106,9 @@ func TestEngineClusterOwnsExactlyFiveWorkloads(t *testing.T) {
 	m := map[string]engine.Workload{}
 	for _, w := range ws {
 		m[w.Name] = w
-	}
-	if !m[profiles.WorkloadRIFE].Resident || m[profiles.WorkloadRIFE].IdleScaleToZero {
-		t.Fatal("RIFE must stay resident with one replica")
+		if w.Resident || !w.IdleScaleToZero {
+			t.Fatalf("%s must not stay resident without a lease (Resident=%v IdleScaleToZero=%v)", w.Name, w.Resident, w.IdleScaleToZero)
+		}
 	}
 	if !m[profiles.WorkloadSingularity].ColdStandby || m[profiles.WorkloadSingularity].ExclusiveGroup != m[profiles.WorkloadFastH3].ExclusiveGroup {
 		t.Fatal("Singularity must be the cold standby in the FastH3 exclusive group")
@@ -141,8 +139,9 @@ func TestSameCardP1P2P3HandoffThenDowngrade(t *testing.T) {
 	}
 	order := []string{
 		"lease.acquire:video-engine-cluster:generation", "runtime.warm:" + profiles.WorkloadFastH3, "engine.submit:" + profiles.WorkloadFastH3,
-		"runtime.warm:" + profiles.WorkloadRegen2K, "lease.handoff:L1:regenerate_2k", "engine.submit:" + profiles.WorkloadRegen2K + ":src=art-generation",
-		"lease.downgrade:L1:postprocess_rife:4096", "engine.submit:" + profiles.WorkloadRIFE + ":src=art-regenerate_2k", "lease.release:L1",
+		"runtime.reclaim:" + profiles.WorkloadFastH3, "runtime.warm:" + profiles.WorkloadRegen2K, "lease.handoff:L1:regenerate_2k", "engine.submit:" + profiles.WorkloadRegen2K + ":src=art-generation",
+		"runtime.reclaim:" + profiles.WorkloadRegen2K, "runtime.warm:" + profiles.WorkloadRIFE, "lease.downgrade:L1:postprocess_rife:4096", "engine.submit:" + profiles.WorkloadRIFE + ":src=art-regenerate_2k",
+		"runtime.reclaim:" + profiles.WorkloadRIFE, "lease.release:L1",
 	}
 	last := -1
 	for _, o := range order {
@@ -152,8 +151,10 @@ func TestSameCardP1P2P3HandoffThenDowngrade(t *testing.T) {
 		}
 		last += i + 1
 	}
-	if indexOf(calls, "runtime.warm:"+profiles.WorkloadRIFE) >= 0 {
-		t.Fatal("resident RIFE must not be re-warmed")
+	for _, w := range profiles.EngineClusterWorkloads() {
+		if r.rt.Replicas[w.Name] != 0 {
+			t.Fatalf("expected %s scaled to 0 after pipeline release, got %d", w.Name, r.rt.Replicas[w.Name])
+		}
 	}
 	if task.OutputArtifact != "art-postprocess_rife" {
 		t.Fatalf("final artifact %s", task.OutputArtifact)
@@ -229,8 +230,8 @@ func TestFailedStageReleasesLease(t *testing.T) {
 	if task.Status != "failed" || task.ErrorCode != "runtime_rejected" {
 		t.Fatalf("expected failed: %+v", task)
 	}
-	if count(r.j.Snapshot(), "lease.release:") != 1 {
-		t.Fatalf("lease leaked: %v", r.j.Snapshot())
+	if count(r.j.Snapshot(), "lease.release:") != 1 || r.rt.Replicas[profiles.WorkloadDepth] != 0 {
+		t.Fatalf("lease or replica leaked: replicas=%d calls=%v", r.rt.Replicas[profiles.WorkloadDepth], r.j.Snapshot())
 	}
 }
 
@@ -254,9 +255,11 @@ func TestCharSwapOwnIdleScaleToZero(t *testing.T) {
 	if indexOf(calls, "lease.acquire:video-minimax-h3-character-swap:character_swap") < 0 || indexOf(calls, "lease.downgrade") >= 0 || indexOf(calls, "lease.handoff") >= 0 {
 		t.Fatalf("character swap must use its own single-stage lease: %v", calls)
 	}
-	if r.rt.Replicas[profiles.WorkloadCharSwap] != 1 {
-		t.Fatal("engine should still be warm after the task")
+	if r.rt.Replicas[profiles.WorkloadCharSwap] != 0 {
+		t.Fatal("engine must be reclaimed to zero before releasing lease")
 	}
+	// Simulate an orphaned non-manual replica to verify the idle reaper safety net.
+	r.rt.Replicas[profiles.WorkloadCharSwap] = 1
 	r.now = r.now.Add(5 * time.Minute)
 	if got := r.runner.ReapIdle(context.Background()); len(got) != 0 {
 		t.Fatalf("reaped before idle window: %v", got)
@@ -268,7 +271,7 @@ func TestCharSwapOwnIdleScaleToZero(t *testing.T) {
 	}
 }
 
-func TestClusterReaperNeverTouchesResidentRIFE(t *testing.T) {
+func TestClusterReaperReclaimsOrphanedIdleWorkloads(t *testing.T) {
 	r := clusterRig(nil)
 	for _, w := range []string{profiles.WorkloadRIFE, profiles.WorkloadRegen2K, profiles.WorkloadDepth, profiles.WorkloadFastH3} {
 		r.rt.Replicas[w] = 1
@@ -276,11 +279,10 @@ func TestClusterReaperNeverTouchesResidentRIFE(t *testing.T) {
 	_ = r.runner.ReapIdle(context.Background()) // boot tick: nothing is idle yet
 	r.now = r.now.Add(time.Hour)
 	got := strings.Join(r.runner.ReapIdle(context.Background()), ",")
-	if strings.Contains(got, profiles.WorkloadRIFE) || strings.Contains(got, profiles.WorkloadFastH3) {
-		t.Fatalf("resident workloads reaped: %s", got)
-	}
-	if !strings.Contains(got, profiles.WorkloadRegen2K) || !strings.Contains(got, profiles.WorkloadDepth) {
-		t.Fatalf("idle on-demand workloads not reaped: %s", got)
+	for _, w := range []string{profiles.WorkloadRIFE, profiles.WorkloadRegen2K, profiles.WorkloadDepth, profiles.WorkloadFastH3} {
+		if !strings.Contains(got, w) || r.rt.Replicas[w] != 0 {
+			t.Fatalf("idle workload %s not reaped to zero: got=%s replicas=%d", w, got, r.rt.Replicas[w])
+		}
 	}
 }
 

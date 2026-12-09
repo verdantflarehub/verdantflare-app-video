@@ -183,8 +183,7 @@ func (c *HTTPClient) Reclaim(ctx context.Context, workload string) (bool, error)
 	var out struct {
 		WorkerSettled      bool `json:"workerSettled"`
 		WorkerSettledSnake bool `json:"worker_settled"`
-		ScaledToZero       bool `json:"scaledToZero"`
 	}
 	_ = json.Unmarshal(resp, &out)
-	return out.WorkerSettled || out.WorkerSettledSnake || out.ScaledToZero, nil
+	return out.WorkerSettled || out.WorkerSettledSnake, nil
 }

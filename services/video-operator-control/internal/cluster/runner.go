@@ -167,16 +167,53 @@ func (r *Runner) mark(workload string, delta int) {
 	r.lastActive[workload] = r.now()
 }
 
+func (r *Runner) reclaimWorkload(ctx context.Context, taskID, workload string, activeLease *lease.Lease) error {
+	if workload == "" {
+		return nil
+	}
+	deadline := r.now().Add(dur(r.ReadyTimeout, 3*time.Minute))
+	for {
+		settled, err := r.Runtime.Reclaim(ctx, workload)
+		if err != nil {
+			return fail(firstCode(runtimeengine.CodeOf(err), "RUNTIME_RECLAIM_FAILED"), "%v", err)
+		}
+		if settled {
+			r.trace(taskID, "reclaim:"+workload)
+			return nil
+		}
+		if !r.now().Before(deadline) {
+			return fail("WORKER_NOT_SETTLED", "%s did not settle after reclaim", workload)
+		}
+		if activeLease != nil && activeLease.LeaseID != "" {
+			if hb, hbErr := r.Leases.Heartbeat(ctx, *activeLease); hbErr == nil && hb.LeaseID != "" {
+				*activeLease = hb
+			}
+		}
+		r.sleep(r.poll())
+	}
+}
+
 func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) error {
 	var cur lease.Lease
 	var prev engine.Workload
 	var prevArtifact string
 	held := false
-	release := func(w engine.Workload, settled bool) error {
+	release := func(w engine.Workload, settled bool, cachedProof map[string]any, cachedEpoch int64) error {
 		if !held {
+			if w.Name != "" {
+				_ = r.reclaimWorkload(ctx, taskID, w.Name, nil)
+			}
 			return nil
 		}
-		proof, epoch, _ := r.Engines.ReclaimProof(ctx, w, cur)
+		proof, epoch := cachedProof, cachedEpoch
+		if proof == nil && w.Name != "" {
+			proof, epoch, _ = r.Engines.ReclaimProof(ctx, w, cur)
+		}
+		if w.Name != "" {
+			if err := r.reclaimWorkload(ctx, taskID, w.Name, &cur); err == nil {
+				settled = true
+			}
+		}
 		if _, err := r.Leases.Release(ctx, cur, lease.ReleaseRequest{WorkerSettled: settled, ReclaimMode: w.ReclaimMode, ReclaimProof: proof, GPUEpoch: epoch}); err != nil {
 			return fail("LEASE_RELEASE_FAILED", "%v", err)
 		}
@@ -198,34 +235,46 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 			held = true
 			if ident, err = r.warm(ctx, taskID, w, cur); err != nil {
 				r.mark(w.Name, -1)
-				_ = release(w, false)
+				_ = release(w, false, nil, 0)
 				return err
 			}
 		} else {
+			prevProof, prevEpoch, prevProofErr := r.Engines.ReclaimProof(ctx, prev, cur)
+			if prev.Name != "" && prev.Name != w.Name {
+				if err := r.reclaimWorkload(ctx, taskID, prev.Name, &cur); err != nil {
+					r.mark(w.Name, -1)
+					_ = release(prev, false, prevProof, prevEpoch)
+					return err
+				}
+			}
 			if ident, err = r.warm(ctx, taskID, w, cur); err != nil {
 				r.mark(w.Name, -1)
-				_ = release(prev, true)
+				_ = r.reclaimWorkload(ctx, taskID, w.Name, &cur)
+				_ = release(engine.Workload{ReclaimMode: prev.ReclaimMode}, true, prevProof, prevEpoch)
 				return err
 			}
 			if crossCard(cur, ident) {
-				// Cross card: release first, then acquire on the next card.
-				if err := release(prev, true); err != nil {
+				// Cross card: prev is already scaled to zero on the old card; release old lease first, then acquire on next card.
+				if err := release(engine.Workload{ReclaimMode: prev.ReclaimMode}, true, prevProof, prevEpoch); err != nil {
 					r.mark(w.Name, -1)
+					_ = r.reclaimWorkload(ctx, taskID, w.Name, nil)
 					return err
 				}
 				if cur, err = r.acquire(ctx, taskID, w, ident.VisibleGPUUUIDs); err != nil {
 					r.mark(w.Name, -1)
+					_ = r.reclaimWorkload(ctx, taskID, w.Name, nil)
 					return err
 				}
 				held = true
 				if ident, err = r.warm(ctx, taskID, w, cur); err != nil {
 					r.mark(w.Name, -1)
-					_ = release(w, false)
+					_ = release(w, false, nil, 0)
 					return err
 				}
-			} else if cur, err = r.transition(ctx, taskID, prev, st, cur); err != nil {
+			} else if cur, err = r.transitionWithProof(ctx, taskID, prev, st, cur, prevProof, prevEpoch, prevProofErr); err != nil {
 				r.mark(w.Name, -1)
-				_ = release(prev, true)
+				_ = r.reclaimWorkload(ctx, taskID, w.Name, &cur)
+				_ = release(engine.Workload{ReclaimMode: prev.ReclaimMode}, true, prevProof, prevEpoch)
 				return err
 			}
 		}
@@ -254,7 +303,7 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 		res, err := r.runEngine(ctx, taskID, w, stageTask, payload, cur, ident)
 		r.mark(w.Name, -1)
 		if err != nil {
-			_ = release(w, res.WorkerSettled)
+			_ = release(w, res.WorkerSettled, nil, 0)
 			return err
 		}
 		prevArtifact = res.ArtifactID
@@ -267,7 +316,7 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 		})
 		prev = w
 	}
-	return release(prev, true)
+	return release(prev, true, nil, 0)
 }
 
 func crossCard(l lease.Lease, ident engine.Identity) bool {
@@ -283,10 +332,12 @@ func crossCard(l lease.Lease, ident engine.Identity) bool {
 	return true
 }
 
-func (r *Runner) transition(ctx context.Context, taskID string, prev engine.Workload, st Stage, cur lease.Lease) (lease.Lease, error) {
-	proof, epoch, err := r.Engines.ReclaimProof(ctx, prev, cur)
-	if err != nil || proof == nil {
-		return cur, fail("RECLAIM_PROOF_UNAVAILABLE", "stage transition blocked: %v", err)
+func (r *Runner) transitionWithProof(ctx context.Context, taskID string, prev engine.Workload, st Stage, cur lease.Lease, proof map[string]any, epoch int64, proofErr error) (lease.Lease, error) {
+	if proof == nil {
+		proof, epoch, proofErr = r.Engines.ReclaimProof(ctx, prev, cur)
+	}
+	if proofErr != nil || proof == nil {
+		return cur, fail("RECLAIM_PROOF_UNAVAILABLE", "stage transition blocked: %v", proofErr)
 	}
 	req := lease.TransitionRequest{NewStageID: st.Workload.StageID, ReclaimMode: prev.ReclaimMode, ReclaimProof: proof, GPUEpoch: epoch}
 	if st.DowngradeToMiB > 0 && (cur.Budget() == 0 || cur.Budget() > st.DowngradeToMiB) {
@@ -383,8 +434,7 @@ func (r *Runner) switchRoute(ctx context.Context, taskID string, w engine.Worklo
 		if err != nil || st.Replicas == 0 {
 			continue
 		}
-		settled, err := r.Runtime.Reclaim(ctx, other.Name)
-		if err != nil || !settled {
+		if err := r.reclaimWorkload(ctx, taskID, other.Name, nil); err != nil {
 			return fail("ROUTE_SWITCH_BLOCKED", "%s still holds the H3 slot", other.Name)
 		}
 		r.trace(taskID, "route-switch:reclaim:"+other.Name)

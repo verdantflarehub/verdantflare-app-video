@@ -155,6 +155,57 @@ func TestD2StopFailsUnleasedQueuedTasksWhilePreservingRunningLeasedTasks(t *test
 	}
 }
 
+func TestAppProjectVerifierSendsAllFourRequiredHeaders(t *testing.T) {
+	var seenReqIDs []string
+	projSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/v1/project/open" || r.Method != http.MethodPost {
+			http.Error(w, "unexpected path", http.StatusNotFound)
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		uid := r.Header.Get("X-User-Id")
+		oid := r.Header.Get("X-Organization-Id")
+		rid := strings.TrimSpace(r.Header.Get("X-Request-Id"))
+		if auth != "Bearer svc-tok-123" || uid == "" || oid == "" || len(rid) != 36 {
+			http.Error(w, "missing required headers", http.StatusForbidden)
+			return
+		}
+		seenReqIDs = append(seenReqIDs, rid)
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if payload["project_id"] == "forbidden-prj" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"project_id":"prj-ok"}`))
+	}))
+	defer projSrv.Close()
+
+	stopped := false
+	p := profiles.EngineClusterProfile()
+	srv, _ := newServer(p, profiles.EngineClusterPlanner(p.Workloads), &stopped)
+	srv.ProjectACL = &operator.AppProjectVerifier{BaseURL: projSrv.URL, ServiceToken: "svc-tok-123", Client: projSrv.Client()}
+
+	// Denied project must return 403 and insert 0 tasks into ledger.
+	wDenied := do(srv, "POST", "/mcp", mcpCall("videoh3.generate", map[string]any{"project_id": "forbidden-prj", "prompt": "rain", "request_id": "acl-1"}), user)
+	if wDenied.Code != http.StatusForbidden || !strings.Contains(wDenied.Body.String(), "PERMISSION_DENIED") {
+		t.Fatalf("expected 403 PERMISSION_DENIED, got %d %s", wDenied.Code, wDenied.Body.String())
+	}
+	if len(srv.Ledger.List("org-1", "")) != 0 {
+		t.Fatalf("denied project must not insert task row")
+	}
+
+	// Authorized project must succeed with distinct X-Request-Id values.
+	wOK := do(srv, "POST", "/mcp", mcpCall("videoh3.generate", map[string]any{"project_id": "prj-ok", "prompt": "rain", "request_id": "acl-2"}), user)
+	if wOK.Code != http.StatusOK || !strings.Contains(wOK.Body.String(), `"status":"succeeded"`) {
+		t.Fatalf("expected 200 succeeded, got %d %s", wOK.Code, wOK.Body.String())
+	}
+	if len(seenReqIDs) != 2 || seenReqIDs[0] == seenReqIDs[1] {
+		t.Fatalf("expected 2 distinct non-empty UUIDv7 X-Request-Id values, got %v", seenReqIDs)
+	}
+}
+
 func TestEngineMonitorScopedToClusterWorkloads(t *testing.T) {
 	stopped := false
 	p := profiles.EngineClusterProfile()

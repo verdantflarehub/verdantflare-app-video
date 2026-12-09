@@ -7,8 +7,10 @@ package operator
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -147,6 +149,22 @@ func NewAppProjectVerifierFromEnv(getenv func(string) string) *AppProjectVerifie
 	}
 }
 
+func newRequestUUIDv7() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	ms := uint64(time.Now().UnixMilli())
+	b[0] = byte(ms >> 40)
+	b[1] = byte(ms >> 32)
+	b[2] = byte(ms >> 24)
+	b[3] = byte(ms >> 16)
+	b[4] = byte(ms >> 8)
+	b[5] = byte(ms)
+	b[6] = (b[6] & 0x0f) | 0x70
+	b[8] = (b[8] & 0x3f) | 0x80
+	hx := hex.EncodeToString(b[:])
+	return fmt.Sprintf("%s-%s-%s-%s-%s", hx[0:8], hx[8:12], hx[12:16], hx[16:20], hx[20:32])
+}
+
 func (v *AppProjectVerifier) VerifyProject(ctx context.Context, userID, orgID, projectID string) error {
 	if v == nil || v.BaseURL == "" {
 		return nil
@@ -160,6 +178,7 @@ func (v *AppProjectVerifier) VerifyProject(ctx context.Context, userID, orgID, p
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("X-User-Id", userID)
 	req.Header.Set("X-Organization-Id", orgID)
+	req.Header.Set("X-Request-Id", newRequestUUIDv7())
 	if v.ServiceToken != "" {
 		req.Header.Set("Authorization", "Bearer "+v.ServiceToken)
 	}
