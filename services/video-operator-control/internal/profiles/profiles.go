@@ -21,7 +21,7 @@ const (
 
 	// Market appVersions the embedded Studio declarations are exported for
 	// (cmd/studio-export); must equal Chart.yaml appVersion of each chart.
-	EngineClusterAppVersion = "0.1.9"
+	EngineClusterAppVersion = "0.1.10"
 	LipSyncAppVersion       = "0.1.7"
 	CharSwapAppVersion      = "0.1.3"
 

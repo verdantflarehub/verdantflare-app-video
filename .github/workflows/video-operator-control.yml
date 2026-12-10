@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  VERSION: 0.1.9
+  VERSION: 0.1.10
 
 jobs:
   build:
