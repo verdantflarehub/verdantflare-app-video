@@ -226,7 +226,7 @@ func (c *HTTPClient) do(ctx context.Context, method, path string, body any) (Lea
 
 func (c *HTTPClient) ttl() int {
 	if c.TTL <= 0 {
-		return 90
+		return 180
 	}
 	return c.TTL
 }
@@ -263,11 +263,11 @@ func (c *HTTPClient) BindTarget(ctx context.Context, l Lease, podUID, containerI
 		"container_id":     containerID,
 		"boot_id":          bootID,
 	}
-	return c.do(ctx, http.MethodPost, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/bind-target", body)
+	return c.mutate(ctx, l, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/bind-target", body)
 }
 
 func (c *HTTPClient) Heartbeat(ctx context.Context, l Lease) (Lease, error) {
-	return c.do(ctx, http.MethodPost, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/heartbeat", map[string]any{
+	return c.mutate(ctx, l, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/heartbeat", map[string]any{
 		"idempotency_key":  fmt.Sprintf("hb:%s:%d:%d", l.LeaseID, l.FencingToken, time.Now().Unix()),
 		"fencing_token":    l.FencingToken,
 		"expected_version": l.Version,
@@ -293,13 +293,13 @@ func (c *HTTPClient) transitionBody(prefix string, l Lease, r TransitionRequest)
 }
 
 func (c *HTTPClient) StageHandoff(ctx context.Context, l Lease, r TransitionRequest) (Lease, error) {
-	return c.do(ctx, http.MethodPost, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/heartbeat", c.transitionBody("handoff", l, r))
+	return c.mutate(ctx, l, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/heartbeat", c.transitionBody("handoff", l, r))
 }
 
 func (c *HTTPClient) Downgrade(ctx context.Context, l Lease, r TransitionRequest) (Lease, error) {
 	body := c.transitionBody("downgrade", l, r)
 	body["downgrade_to_mib"] = r.DowngradeToMiB
-	out, err := c.do(ctx, http.MethodPost, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/downgrade", body)
+	out, err := c.mutate(ctx, l, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/downgrade", body)
 	if err != nil && CodeOf(err) == "LOCK_DOWNGRADE_DISABLED_BEFORE_CUTOVER" {
 		out, err = c.StageHandoff(ctx, l, r)
 		out.DowngradeSkipped = err == nil
@@ -323,11 +323,71 @@ func (c *HTTPClient) Release(ctx context.Context, l Lease, r ReleaseRequest) (Le
 	if r.GPUEpoch > 0 {
 		body["gpu_epoch"] = r.GPUEpoch
 	}
-	out, err := c.do(ctx, http.MethodPost, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/release", body)
-	if err == nil && (out.LeaseID != l.LeaseID || strings.ToLower(out.State) != "released") {
-		return out, &Error{Status: 409, Code: "LEASE_NOT_RELEASED", Message: "release receipt unconfirmed"}
+	out, err := c.mutate(ctx, l, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/release", body)
+	if err != nil {
+		return out, err
 	}
-	return out, err
+	return c.waitRelease(ctx, l.LeaseID, out)
+}
+
+// mutate retries once with the latest version, preserving the original fencing
+// token and operation payload so a refresh cannot transfer lease ownership.
+func (c *HTTPClient) mutate(ctx context.Context, l Lease, path string, body map[string]any) (Lease, error) {
+	out, err := c.do(ctx, http.MethodPost, path, body)
+	var conflict *Error
+	if !errors.As(err, &conflict) || conflict.Status != http.StatusConflict ||
+		conflict.Code == "APP_STOPPED" || conflict.Code == "LOCK_DOWNGRADE_DISABLED_BEFORE_CUTOVER" {
+		return out, err
+	}
+	fresh, getErr := c.Get(ctx, l.LeaseID)
+	if getErr != nil {
+		return Lease{}, getErr
+	}
+	if fresh.LeaseID != l.LeaseID || fresh.FencingToken != l.FencingToken {
+		return out, err
+	}
+	body["expected_version"] = fresh.Version
+	body["idempotency_key"] = fmt.Sprintf("%v:retry:%d", body["idempotency_key"], fresh.Version)
+	return c.do(ctx, http.MethodPost, path, body)
+}
+
+func (c *HTTPClient) waitRelease(ctx context.Context, id string, out Lease) (Lease, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		if out.LeaseID != id {
+			return out, &Error{Status: 409, Code: "LEASE_NOT_RELEASED", Message: "release receipt lease mismatch"}
+		}
+		switch strings.ToLower(out.State) {
+		case "released", "expired":
+			return out, nil
+		case "reclaiming", "reconciling", "draining":
+			// Release is accepted; wait for the scheduler's DCGM samples.
+		default:
+			return out, &Error{Status: 409, Code: "LEASE_NOT_RELEASED", Message: "release receipt unconfirmed"}
+		}
+		select {
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return out, ctx.Err()
+			}
+			return out, nil
+		case <-ticker.C:
+			next, err := c.Get(waitCtx, id)
+			if err != nil {
+				if ctx.Err() != nil {
+					return out, ctx.Err()
+				}
+				if waitCtx.Err() != nil {
+					return out, nil
+				}
+				return out, err
+			}
+			out = next
+		}
+	}
 }
 
 func firstNonEmpty(v ...string) string {

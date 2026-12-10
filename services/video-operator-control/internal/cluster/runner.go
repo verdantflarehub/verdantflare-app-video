@@ -233,7 +233,7 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 				return err
 			}
 			held = true
-			if ident, err = r.warm(ctx, taskID, w, cur); err != nil {
+			if ident, err = r.warm(ctx, taskID, w, &cur); err != nil {
 				r.mark(w.Name, -1)
 				_ = release(w, false, nil, 0)
 				return err
@@ -247,7 +247,7 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 					return err
 				}
 			}
-			if ident, err = r.warm(ctx, taskID, w, cur); err != nil {
+			if ident, err = r.warm(ctx, taskID, w, &cur); err != nil {
 				r.mark(w.Name, -1)
 				_ = r.reclaimWorkload(ctx, taskID, w.Name, &cur)
 				_ = release(engine.Workload{ReclaimMode: prev.ReclaimMode}, true, prevProof, prevEpoch)
@@ -266,7 +266,7 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 					return err
 				}
 				held = true
-				if ident, err = r.warm(ctx, taskID, w, cur); err != nil {
+				if ident, err = r.warm(ctx, taskID, w, &cur); err != nil {
 					r.mark(w.Name, -1)
 					_ = release(w, false, nil, 0)
 					return err
@@ -300,7 +300,7 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 		}
 		stageTask := fmt.Sprintf("%s-s%d", taskID, i+1)
 		_, _ = r.Ledger.Update(taskID, func(t *operator.Task) { t.Status = "running"; t.LeaseID = cur.LeaseID })
-		res, err := r.runEngine(ctx, taskID, w, stageTask, payload, cur, ident)
+		res, err := r.runEngine(ctx, taskID, w, stageTask, payload, &cur, ident)
 		r.mark(w.Name, -1)
 		if err != nil {
 			_ = release(w, res.WorkerSettled, nil, 0)
@@ -392,7 +392,7 @@ func (r *Runner) acquire(ctx context.Context, taskID string, w engine.Workload, 
 
 // warm switches routes inside an exclusive group, then warms via Runtime and
 // waits until the engine reports ready with a concrete identity.
-func (r *Runner) warm(ctx context.Context, taskID string, w engine.Workload, l lease.Lease) (engine.Identity, error) {
+func (r *Runner) warm(ctx context.Context, taskID string, w engine.Workload, l *lease.Lease) (engine.Identity, error) {
 	if err := r.switchRoute(ctx, taskID, w); err != nil {
 		return engine.Identity{}, err
 	}
@@ -403,7 +403,7 @@ func (r *Runner) warm(ctx context.Context, taskID string, w engine.Workload, l l
 		}
 	}
 	if !skip {
-		if err := r.Runtime.Warm(ctx, w.Name, l, r.AppID, taskID); err != nil {
+		if err := r.Runtime.Warm(ctx, w.Name, *l, r.AppID, taskID); err != nil {
 			return engine.Identity{}, fail(firstCode(runtimeengine.CodeOf(err), "RUNTIME_WARM_FAILED"), "%v", err)
 		}
 		r.trace(taskID, "warm:"+w.Name)
@@ -417,6 +417,11 @@ func (r *Runner) warm(ctx context.Context, taskID string, w engine.Workload, l l
 		}
 		if !r.now().Before(deadline) {
 			return engine.Identity{}, fail("RUNTIME_NOT_READY", "%s did not become ready", w.Name)
+		}
+		if l.LeaseID != "" {
+			if hb, err := r.Leases.Heartbeat(ctx, *l); err == nil && hb.LeaseID != "" {
+				*l = hb
+			}
 		}
 		r.sleep(r.poll())
 	}
@@ -442,7 +447,7 @@ func (r *Runner) switchRoute(ctx context.Context, taskID string, w engine.Worklo
 	return nil
 }
 
-func (r *Runner) runEngine(ctx context.Context, taskID string, w engine.Workload, stageTask string, payload map[string]any, l lease.Lease, ident engine.Identity) (engine.StageResult, error) {
+func (r *Runner) runEngine(ctx context.Context, taskID string, w engine.Workload, stageTask string, payload map[string]any, l *lease.Lease, ident engine.Identity) (engine.StageResult, error) {
 	if err := r.Engines.Submit(ctx, w, stageTask, payload, l.GrantHeadersWithIdentity(r.AppID, taskID, ident.PodUID, ident.ContainerID, ident.BootID)); err != nil {
 		return engine.StageResult{WorkerSettled: true}, fail("RUNTIME_REJECTED", "%v", err)
 	}
@@ -459,8 +464,8 @@ func (r *Runner) runEngine(ctx context.Context, taskID string, w engine.Workload
 		if !r.now().Before(deadline) {
 			return engine.StageResult{WorkerSettled: false}, fail("STAGE_TIMEOUT", "%s timed out", w.Name)
 		}
-		if hb, err := r.Leases.Heartbeat(ctx, l); err == nil && hb.LeaseID != "" {
-			l = hb
+		if hb, err := r.Leases.Heartbeat(ctx, *l); err == nil && hb.LeaseID != "" {
+			*l = hb
 		}
 		r.sleep(r.poll())
 	}
