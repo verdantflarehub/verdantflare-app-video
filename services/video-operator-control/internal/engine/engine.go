@@ -600,9 +600,9 @@ func (c *HTTPClient) ReclaimProof(ctx context.Context, w Workload, l lease.Lease
 	if p, ok := body["reclaim_proof"].(map[string]any); ok {
 		proof = p
 	}
-	var epoch int64
-	if v, ok := body["gpu_epoch"].(float64); ok {
-		epoch = int64(v)
+	epoch := int64(asInt(body["gpu_epoch"], 0))
+	if epoch == 0 {
+		epoch = int64(asInt(proof["sealed_gpu_epoch"], 0))
 	}
 	return proof, epoch, nil
 }

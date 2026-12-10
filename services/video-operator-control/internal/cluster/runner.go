@@ -196,6 +196,7 @@ func (r *Runner) reclaimWorkload(ctx context.Context, taskID, workload string, a
 func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) error {
 	var cur lease.Lease
 	var prev engine.Workload
+	var prevIdent engine.Identity
 	var prevArtifact string
 	held := false
 	release := func(w engine.Workload, settled bool, cachedProof map[string]any, cachedEpoch int64) error {
@@ -214,7 +215,7 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 				settled = true
 			}
 		}
-		if _, err := r.Leases.Release(ctx, cur, lease.ReleaseRequest{WorkerSettled: settled, ReclaimMode: w.ReclaimMode, ReclaimProof: proof, GPUEpoch: epoch}); err != nil {
+		if _, err := r.Leases.Release(ctx, cur, lease.ReleaseRequest{PodUID: cur.PodUID, ContainerID: cur.ContainerID, BootID: cur.BootID, WorkerSettled: settled, ReclaimMode: w.ReclaimMode, ReclaimProof: proof, GPUEpoch: epoch}); err != nil {
 			return fail("LEASE_RELEASE_FAILED", "%v", err)
 		}
 		r.trace(taskID, "release:"+cur.LeaseID)
@@ -226,6 +227,7 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 		r.mark(w.Name, 1)
 		_, _ = r.Ledger.Update(taskID, func(t *operator.Task) { t.Stage = w.StageID })
 		var ident engine.Identity
+		reboundInTransition := false
 		var err error
 		if !held {
 			if cur, err = r.acquire(ctx, taskID, w, nil); err != nil {
@@ -238,24 +240,40 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 				_ = release(w, false, nil, 0)
 				return err
 			}
-		} else {
-			prevProof, prevEpoch, prevProofErr := r.Engines.ReclaimProof(ctx, prev, cur)
-			if prev.Name != "" && prev.Name != w.Name {
-				if err := r.reclaimWorkload(ctx, taskID, prev.Name, &cur); err != nil {
+			if crossCard(cur, ident) {
+				// The new Pod has not been bound to this lease. Keep it warm
+				// while replacing the scheduler's reservation on the wrong card.
+				_, err = r.Leases.Release(ctx, cur, lease.ReleaseRequest{ReclaimMode: "abort_unstarted"})
+				var schedulerErr *lease.Error
+				if errors.As(err, &schedulerErr) && (schedulerErr.Status == 400 || schedulerErr.Status == 409) {
+					_, err = r.Leases.Release(ctx, cur, lease.ReleaseRequest{WorkerSettled: true})
+				}
+				if err != nil {
 					r.mark(w.Name, -1)
-					_ = release(prev, false, prevProof, prevEpoch)
+					_ = r.reclaimWorkload(ctx, taskID, w.Name, &cur)
+					return fail("LEASE_RELEASE_FAILED", "%v", err)
+				}
+				r.trace(taskID, "release:"+cur.LeaseID)
+				held = false
+				if cur, err = r.acquire(ctx, taskID, w, ident.VisibleGPUUUIDs); err != nil {
+					r.mark(w.Name, -1)
+					_ = r.reclaimWorkload(ctx, taskID, w.Name, nil)
 					return err
 				}
+				held = true
 			}
+		} else {
+			prevProof, prevEpoch, prevProofErr := r.Engines.ReclaimProof(ctx, prev, cur)
+			// Keep the bound Pod alive until the next Pod is ready and rebound.
 			if ident, err = r.warm(ctx, taskID, w, &cur); err != nil {
 				r.mark(w.Name, -1)
 				_ = r.reclaimWorkload(ctx, taskID, w.Name, &cur)
-				_ = release(engine.Workload{ReclaimMode: prev.ReclaimMode}, true, prevProof, prevEpoch)
+				_ = release(prev, false, prevProof, prevEpoch)
 				return err
 			}
 			if crossCard(cur, ident) {
-				// Cross card: prev is already scaled to zero on the old card; release old lease first, then acquire on next card.
-				if err := release(engine.Workload{ReclaimMode: prev.ReclaimMode}, true, prevProof, prevEpoch); err != nil {
+				// Cross card: settle the old Pod and release before reacquiring.
+				if err := release(prev, false, prevProof, prevEpoch); err != nil {
 					r.mark(w.Name, -1)
 					_ = r.reclaimWorkload(ctx, taskID, w.Name, nil)
 					return err
@@ -266,16 +284,27 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 					return err
 				}
 				held = true
-				if ident, err = r.warm(ctx, taskID, w, &cur); err != nil {
+				if ready, healthErr := r.Engines.Health(ctx, w); healthErr == nil && ready.Ready && ready.PodUID != "" {
+					ident = ready
+				} else if ident, err = r.warm(ctx, taskID, w, &cur); err != nil {
 					r.mark(w.Name, -1)
 					_ = release(w, false, nil, 0)
 					return err
 				}
-			} else if cur, err = r.transitionWithProof(ctx, taskID, prev, st, cur, prevProof, prevEpoch, prevProofErr); err != nil {
+			} else if cur, err = r.transitionWithProof(ctx, taskID, prev, st, cur, prevIdent, ident, prevProof, prevEpoch, prevProofErr); err != nil {
 				r.mark(w.Name, -1)
 				_ = r.reclaimWorkload(ctx, taskID, w.Name, &cur)
-				_ = release(engine.Workload{ReclaimMode: prev.ReclaimMode}, true, prevProof, prevEpoch)
+				_ = release(prev, false, prevProof, prevEpoch)
 				return err
+			} else {
+				reboundInTransition = true
+				if prev.Name != "" && prev.Name != w.Name {
+					if err := r.reclaimWorkload(ctx, taskID, prev.Name, &cur); err != nil {
+						r.mark(w.Name, -1)
+						_ = release(w, false, nil, 0)
+						return err
+					}
+				}
 			}
 		}
 		if cur.StageID == "" || cur.StageID != w.StageID {
@@ -283,7 +312,7 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 		}
 		if binder, ok := r.Leases.(interface {
 			BindTarget(ctx context.Context, l lease.Lease, podUID, containerID, bootID string) (lease.Lease, error)
-		}); ok && ident.PodUID != "" {
+		}); ok && !reboundInTransition && ident.PodUID != "" {
 			if bound, bErr := binder.BindTarget(ctx, cur, ident.PodUID, ident.ContainerID, ident.BootID); bErr == nil && bound.LeaseID != "" {
 				cur = bound
 				if cur.StageID == "" {
@@ -315,6 +344,7 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 			t.OutputArtifact = res.ArtifactID
 		})
 		prev = w
+		prevIdent = ident
 	}
 	return release(prev, true, nil, 0)
 }
@@ -332,14 +362,14 @@ func crossCard(l lease.Lease, ident engine.Identity) bool {
 	return true
 }
 
-func (r *Runner) transitionWithProof(ctx context.Context, taskID string, prev engine.Workload, st Stage, cur lease.Lease, proof map[string]any, epoch int64, proofErr error) (lease.Lease, error) {
+func (r *Runner) transitionWithProof(ctx context.Context, taskID string, prev engine.Workload, st Stage, cur lease.Lease, prevIdent, ident engine.Identity, proof map[string]any, epoch int64, proofErr error) (lease.Lease, error) {
 	if proof == nil {
 		proof, epoch, proofErr = r.Engines.ReclaimProof(ctx, prev, cur)
 	}
 	if proofErr != nil || proof == nil {
 		return cur, fail("RECLAIM_PROOF_UNAVAILABLE", "stage transition blocked: %v", proofErr)
 	}
-	req := lease.TransitionRequest{NewStageID: st.Workload.StageID, ReclaimMode: prev.ReclaimMode, ReclaimProof: proof, GPUEpoch: epoch}
+	req := lease.TransitionRequest{PodUID: prevIdent.PodUID, ContainerID: prevIdent.ContainerID, BootID: prevIdent.BootID, NextPodUID: ident.PodUID, NextContainerID: ident.ContainerID, NextBootID: ident.BootID, NewStageID: st.Workload.StageID, ReclaimMode: prev.ReclaimMode, ReclaimProof: proof, GPUEpoch: epoch}
 	if st.DowngradeToMiB > 0 && (cur.Budget() == 0 || cur.Budget() > st.DowngradeToMiB) {
 		req.DowngradeToMiB = st.DowngradeToMiB
 		next, err := r.Leases.Downgrade(ctx, cur, req)

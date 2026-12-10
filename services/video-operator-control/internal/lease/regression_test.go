@@ -7,9 +7,57 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestAcquireCandidateIdempotency(t *testing.T) {
+	seen := map[string]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		key, _ := body["idempotency_key"].(string)
+		raw, _ := json.Marshal(body)
+		if prior, ok := seen[key]; ok && prior != string(raw) {
+			w.WriteHeader(409)
+			fmt.Fprint(w, `{"code":"IDEMPOTENCY_CONFLICT"}`)
+			return
+		}
+		seen[key] = string(raw)
+		want := "acq:task:attempt:stage"
+		if candidates, ok := body["candidate_gpu_uuids"].([]any); ok {
+			var ids []string
+			for _, id := range candidates {
+				ids = append(ids, id.(string))
+			}
+			want += ":" + strings.Join(ids, ",")
+		}
+		if key != want {
+			t.Errorf("key=%q, want %q", key, want)
+		}
+		fmt.Fprint(w, `{"lease_id":"L1","state":"leased"}`)
+	}))
+	defer srv.Close()
+	c := &HTTPClient{BaseURL: srv.URL}
+	for _, candidates := range [][]string{nil, {}, {"GPU-0"}, {"GPU-1"}, {"GPU-1", "GPU-0"}, {"GPU-0", "GPU-1"}, {"GPU-0"}} {
+		before := append([]string{}, candidates...)
+		_, err := c.Acquire(context.Background(), AcquireRequest{TaskID: "task", AttemptID: "attempt", StageID: "stage", CandidateGPUs: candidates})
+		if err != nil {
+			t.Fatalf("candidates=%v: %v", candidates, err)
+		}
+		if !reflect.DeepEqual(before, append([]string{}, candidates...)) {
+			t.Fatalf("caller slice mutated: %v -> %v", before, candidates)
+		}
+	}
+	if len(seen) != 4 {
+		t.Fatalf("got %d distinct keys, want 4: %v", len(seen), seen)
+	}
+}
 
 func TestMutationRefreshesVersionOnce(t *testing.T) {
 	operations := map[string]func(*HTTPClient, context.Context, Lease) (Lease, error){
@@ -155,5 +203,22 @@ func TestReleaseCancellation(t *testing.T) {
 func TestDefaultTTL(t *testing.T) {
 	if (&HTTPClient{}).ttl() != 180 || (&HTTPClient{TTL: 42}).ttl() != 42 {
 		t.Fatal("TTL default/override incorrect")
+	}
+}
+
+func TestTransitionIdentityFields(t *testing.T) {
+	c := &HTTPClient{}
+	r := TransitionRequest{PodUID: "prev", ContainerID: "container", BootID: "boot", NextPodUID: "next", NextContainerID: "next-container", NextBootID: "next-boot"}
+	body := c.transitionBody("handoff", Lease{}, r)
+	for key, want := range map[string]string{"pod_uid": "prev", "container_id": "container", "boot_id": "boot", "next_pod_uid": "next", "next_container_id": "next-container", "next_boot_id": "next-boot"} {
+		if body[key] != want {
+			t.Fatalf("%s=%v want %s", key, body[key], want)
+		}
+	}
+	body = c.transitionBody("handoff", Lease{}, TransitionRequest{PodUID: "unknown-pod", ContainerID: "unknown-container", NextBootID: "unknown-boot"})
+	for _, key := range []string{"pod_uid", "container_id", "boot_id", "next_pod_uid", "next_container_id", "next_boot_id"} {
+		if _, ok := body[key]; ok {
+			t.Fatalf("placeholder/empty identity serialized: %s", key)
+		}
 	}
 }

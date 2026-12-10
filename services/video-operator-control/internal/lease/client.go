@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +20,9 @@ import (
 
 // Lease is the scheduler lease document returned by :5056.
 type Lease struct {
+	PodUID          string   `json:"pod_uid,omitempty"`
+	ContainerID     string   `json:"container_id,omitempty"`
+	BootID          string   `json:"boot_id,omitempty"`
 	LeaseID         string   `json:"lease_id"`
 	FencingToken    int64    `json:"fencing_token"`
 	Version         int64    `json:"version"`
@@ -120,19 +124,22 @@ type AcquireRequest struct {
 
 // TransitionRequest moves a granted lease to the next pipeline stage on the same card.
 type TransitionRequest struct {
-	NewStageID     string
-	ReclaimMode    string
-	ReclaimProof   map[string]any
-	GPUEpoch       int64
-	DowngradeToMiB int64
+	PodUID, ContainerID, BootID             string
+	NextPodUID, NextContainerID, NextBootID string
+	NewStageID                              string
+	ReclaimMode                             string
+	ReclaimProof                            map[string]any
+	GPUEpoch                                int64
+	DowngradeToMiB                          int64
 }
 
 // ReleaseRequest returns a lease after the worker settled.
 type ReleaseRequest struct {
-	WorkerSettled bool
-	ReclaimMode   string
-	ReclaimProof  map[string]any
-	GPUEpoch      int64
+	PodUID, ContainerID, BootID string
+	WorkerSettled               bool
+	ReclaimMode                 string
+	ReclaimProof                map[string]any
+	GPUEpoch                    int64
 }
 
 // Client is the :5056 scheduler contract used by operator control planes.
@@ -242,7 +249,11 @@ func (c *HTTPClient) Acquire(ctx context.Context, r AcquireRequest) (Lease, erro
 		"ttl_seconds":     c.ttl(),
 	}
 	if len(r.CandidateGPUs) > 0 {
-		body["candidate_gpu_uuids"] = r.CandidateGPUs
+		// Canonicalize both key and payload without changing the caller's slice.
+		candidates := append([]string(nil), r.CandidateGPUs...)
+		sort.Strings(candidates)
+		body["idempotency_key"] = fmt.Sprintf("acq:%s:%s:%s:%s", r.TaskID, r.AttemptID, r.StageID, strings.Join(candidates, ","))
+		body["candidate_gpu_uuids"] = candidates
 	}
 	return c.do(ctx, http.MethodPost, "/internal/v1/gpu-scheduler/leases/acquire", body)
 }
@@ -289,7 +300,17 @@ func (c *HTTPClient) transitionBody(prefix string, l Lease, r TransitionRequest)
 	if r.GPUEpoch > 0 {
 		body["gpu_epoch"] = r.GPUEpoch
 	}
+	addIdentity(body, "", r.PodUID, r.ContainerID, r.BootID)
+	addIdentity(body, "next_", r.NextPodUID, r.NextContainerID, r.NextBootID)
 	return body
+}
+
+func addIdentity(body map[string]any, prefix, pod, container, boot string) {
+	for key, value := range map[string]string{"pod_uid": pod, "container_id": container, "boot_id": boot} {
+		if value != "" && !strings.HasPrefix(value, "unknown-") {
+			body[prefix+key] = value
+		}
+	}
 }
 
 func (c *HTTPClient) StageHandoff(ctx context.Context, l Lease, r TransitionRequest) (Lease, error) {
@@ -323,6 +344,7 @@ func (c *HTTPClient) Release(ctx context.Context, l Lease, r ReleaseRequest) (Le
 	if r.GPUEpoch > 0 {
 		body["gpu_epoch"] = r.GPUEpoch
 	}
+	addIdentity(body, "", r.PodUID, r.ContainerID, r.BootID)
 	out, err := c.mutate(ctx, l, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/release", body)
 	if err != nil {
 		return out, err
