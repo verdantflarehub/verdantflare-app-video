@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/engine"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/lease"
@@ -497,5 +498,116 @@ func TestMultiStageAtomicRebinding(t *testing.T) {
 				t.Fatalf("ready Pod warmed twice: %v", calls)
 			}
 		})
+	}
+}
+
+type bindingLeases struct {
+	*testfakes.Leases
+	t         *testing.T
+	failStage string
+	calls     int
+}
+
+func (f *bindingLeases) BindTarget(ctx context.Context, l lease.Lease, pod, container, boot string, gpus ...string) (lease.Lease, error) {
+	f.calls++
+	want := "GPU-1"
+	if l.StageID == "generation" {
+		want = "GPU-0"
+	}
+	if !reflect.DeepEqual(gpus, []string{want}) {
+		f.t.Errorf("stage %s GPUs=%v want %s", l.StageID, gpus, want)
+	}
+	if l.StageID == f.failStage {
+		return lease.Lease{}, &lease.Error{Status: 400, Code: "INVALID_REQUEST"}
+	}
+	l.StageID = ""
+	l.PodUID = ""
+	l.ContainerID = ""
+	l.BootID = ""
+	return l, nil
+}
+func TestCrossCardBindForwardingAndFailure(t *testing.T) {
+	for _, failStage := range []string{"", "generation", "regenerate_2k"} {
+		t.Run("fail="+failStage, func(t *testing.T) {
+			r := clusterRig(map[string]string{profiles.WorkloadRegen2K: "GPU-1"})
+			r.leases.GPUFor = func(stage string, candidates []string) string {
+				if len(candidates) > 0 {
+					return candidates[0]
+				}
+				return "GPU-wrong"
+			}
+			ls := &bindingLeases{Leases: r.leases, t: t, failStage: failStage}
+			r.runner.Leases = ls
+			task := r.run(t, "videoh3.generate", map[string]any{"project_id": "prj", "prompt": "rain", "postprocess": map[string]any{"regenerate_2k": true}})
+			calls := r.j.Snapshot()
+			wantSubmits, wantBinds := 2, 2
+			if failStage != "" {
+				wantSubmits = 1
+				if failStage == "generation" {
+					wantSubmits = 0
+					wantBinds = 1
+				}
+				if task.Status != "failed" || task.ErrorCode != "INVALID_REQUEST" {
+					t.Fatalf("task=%+v", task)
+				}
+			} else if task.Status != "succeeded" {
+				t.Fatalf("task=%+v", task)
+			}
+			if ls.calls != wantBinds || count(calls, "engine.submit:") != wantSubmits || len(ls.Held) != 0 {
+				t.Fatalf("binds=%d held=%v calls=%v", ls.calls, ls.Held, calls)
+			}
+			for _, replicas := range r.rt.Replicas {
+				if replicas != 0 {
+					t.Fatal("worker not reclaimed")
+				}
+			}
+		})
+	}
+}
+
+type backgroundLeases struct {
+	*testfakes.Leases
+	started chan struct{}
+	stopped chan struct{}
+}
+
+func (f *backgroundLeases) Heartbeat(ctx context.Context, l lease.Lease) (lease.Lease, error) {
+	close(f.started)
+	<-ctx.Done()
+	l.Version++
+	close(f.stopped)
+	return l, nil
+}
+
+type blockedPollEngine struct {
+	*testfakes.Engines
+	started <-chan struct{}
+}
+
+func (f *blockedPollEngine) Poll(ctx context.Context, w engine.Workload, id string) (engine.StageResult, error) {
+	select {
+	case <-f.started:
+		return f.Engines.Poll(ctx, w, id)
+	case <-time.After(35 * time.Second):
+		return engine.StageResult{Status: "failed", ErrorCode: "HEARTBEAT_MISSING"}, nil
+	}
+}
+func TestBackgroundHeartbeatDuringBlockedPollStopsBeforeRelease(t *testing.T) {
+	r := clusterRig(nil)
+	ls := &backgroundLeases{Leases: r.leases, started: make(chan struct{}), stopped: make(chan struct{})}
+	r.runner.Leases = ls
+	r.runner.Engines = &blockedPollEngine{Engines: r.eng, started: ls.started}
+	r.runner.Sleep = nil
+	task := r.run(t, "videoh3.generate", map[string]any{"project_id": "prj", "prompt": "rain"})
+	if task.Status != "succeeded" {
+		t.Fatalf("task=%+v", task)
+	}
+	select {
+	case <-ls.stopped:
+	default:
+		t.Fatal("heartbeat still running after pipeline return")
+	}
+	if len(ls.Held) != 0 {
+		t.Fatal("lease not released")
 	}
 }

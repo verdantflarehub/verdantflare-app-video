@@ -293,3 +293,67 @@ func TestTransitionIdentityFields(t *testing.T) {
 		}
 	}
 }
+
+func TestBindTargetGPUFallbackAndIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		actual, reserved []string
+		primary          string
+		want             []string
+	}{
+		{"actual", []string{"GPU-b", "", "unknown-card", "GPU-a", "GPU-b"}, []string{"GPU-c"}, "GPU-d", []string{"GPU-a", "GPU-b"}},
+		{"reserved", []string{"unknown", ""}, []string{"GPU-b", "GPU-a", "GPU-b", "unknown-x"}, "GPU-d", []string{"GPU-a", "GPU-b"}},
+		{"primary", nil, []string{"unknown-x", ""}, "GPU-d", []string{"GPU-d"}},
+		{"empty", nil, nil, "unknown-card", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var b struct {
+					GPUs []string `json:"actual_gpu_uuids"`
+					TTL  int      `json:"ttl_seconds"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+					t.Error(err)
+				}
+				if !reflect.DeepEqual(b.GPUs, tc.want) || b.TTL != 91 {
+					t.Errorf("body=%+v want=%v", b, tc.want)
+				}
+				fmt.Fprint(w, `{"lease_id":"L1","version":2}`)
+			}))
+			defer srv.Close()
+			c := &HTTPClient{BaseURL: srv.URL, TTL: 91}
+			l := Lease{LeaseID: "L1", GPUUUIDs: tc.reserved, GPUUUID: tc.primary, StageID: "stage", AttemptID: "attempt", HolderTaskID: "task", PodUID: "old"}
+			out, err := c.BindTarget(context.Background(), l, "pod", "container", "boot", tc.actual...)
+			if err != nil || out.StageID != "stage" || out.AttemptID != "attempt" || out.HolderTaskID != "task" || out.PodUID != "pod" || out.ContainerID != "container" || out.BootID != "boot" || out.Version != 2 {
+				t.Fatalf("out=%+v err=%v", out, err)
+			}
+		})
+	}
+}
+
+func TestHeartbeatPreservesIdentityAndUniqueKeys(t *testing.T) {
+	keys := map[string]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+			t.Error(err)
+		}
+		key, _ := b["idempotency_key"].(string)
+		if keys[key] {
+			t.Error("heartbeat key reused")
+		}
+		keys[key] = true
+		fmt.Fprint(w, `{"lease_id":"L1","version":9}`)
+	}))
+	defer srv.Close()
+	c := &HTTPClient{BaseURL: srv.URL}
+	l := Lease{LeaseID: "L1", StageID: "stage", AttemptID: "attempt", HolderTaskID: "task", PodUID: "pod", ContainerID: "container", BootID: "boot"}
+	for i := 0; i < 3; i++ {
+		out, err := c.Heartbeat(context.Background(), l)
+		want := l
+		want.Version = 9
+		if err != nil || !reflect.DeepEqual(out, want) {
+			t.Fatalf("out=%+v err=%v", out, err)
+		}
+	}
+}

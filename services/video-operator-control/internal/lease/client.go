@@ -16,8 +16,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+var hbSeq atomic.Uint64
 
 // Lease is the scheduler lease document returned by :5056.
 type Lease struct {
@@ -263,7 +266,7 @@ func (c *HTTPClient) Get(ctx context.Context, id string) (Lease, error) {
 	return c.do(ctx, http.MethodGet, "/internal/v1/gpu-scheduler/leases/"+id, nil)
 }
 
-func (c *HTTPClient) BindTarget(ctx context.Context, l Lease, podUID, containerID, bootID string) (Lease, error) {
+func (c *HTTPClient) BindTarget(ctx context.Context, l Lease, podUID, containerID, bootID string, actualGPUs ...string) (Lease, error) {
 	if l.LeaseID == "" || podUID == "" {
 		return l, nil
 	}
@@ -274,17 +277,55 @@ func (c *HTTPClient) BindTarget(ctx context.Context, l Lease, podUID, containerI
 		"pod_uid":          podUID,
 		"container_id":     containerID,
 		"boot_id":          bootID,
+		"ttl_seconds":      c.ttl(),
 	}
-	return c.mutate(ctx, l, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/bind-target", body)
+	var gpus []string
+	seen := map[string]bool{}
+	for _, source := range [][]string{actualGPUs, l.GPUUUIDs, {l.GPUUUID}} {
+		for _, gpu := range source {
+			if gpu != "" && !strings.HasPrefix(gpu, "unknown") && !seen[gpu] {
+				seen[gpu] = true
+				gpus = append(gpus, gpu)
+			}
+		}
+		if len(gpus) > 0 {
+			break
+		}
+	}
+	sort.Strings(gpus)
+	if len(gpus) > 0 {
+		body["actual_gpu_uuids"] = gpus
+	}
+	out, err := c.mutate(ctx, l, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/bind-target", body)
+	if err == nil {
+		l.PodUID = firstNonEmpty(podUID, l.PodUID)
+		l.ContainerID = firstNonEmpty(containerID, l.ContainerID)
+		l.BootID = firstNonEmpty(bootID, l.BootID)
+		preserveIdentity(&out, l)
+	}
+	return out, err
 }
 
 func (c *HTTPClient) Heartbeat(ctx context.Context, l Lease) (Lease, error) {
-	return c.mutate(ctx, l, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/heartbeat", map[string]any{
-		"idempotency_key":  fmt.Sprintf("hb:%s:%d:%d", l.LeaseID, l.FencingToken, time.Now().Unix()),
+	out, err := c.mutate(ctx, l, "/internal/v1/gpu-scheduler/leases/"+l.LeaseID+"/heartbeat", map[string]any{
+		"idempotency_key":  fmt.Sprintf("hb:%s:%d:%d:%d", l.LeaseID, l.FencingToken, time.Now().UnixNano(), hbSeq.Add(1)),
 		"fencing_token":    l.FencingToken,
 		"expected_version": l.Version,
 		"ttl_seconds":      c.ttl(),
 	})
+	if err == nil {
+		preserveIdentity(&out, l)
+	}
+	return out, err
+}
+
+func preserveIdentity(out *Lease, l Lease) {
+	out.StageID = firstNonEmpty(out.StageID, l.StageID)
+	out.AttemptID = firstNonEmpty(out.AttemptID, l.AttemptID)
+	out.HolderTaskID = firstNonEmpty(out.HolderTaskID, l.HolderTaskID)
+	out.PodUID = firstNonEmpty(out.PodUID, l.PodUID)
+	out.ContainerID = firstNonEmpty(out.ContainerID, l.ContainerID)
+	out.BootID = firstNonEmpty(out.BootID, l.BootID)
 }
 
 func (c *HTTPClient) transitionBody(prefix string, l Lease, r TransitionRequest) map[string]any {

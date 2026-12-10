@@ -358,14 +358,30 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 		if cur.StageID == "" || cur.StageID != w.StageID {
 			cur.StageID = w.StageID
 		}
-		if binder, ok := r.Leases.(interface {
-			BindTarget(ctx context.Context, l lease.Lease, podUID, containerID, bootID string) (lease.Lease, error)
-		}); ok && !reboundInTransition && ident.PodUID != "" {
-			if bound, bErr := binder.BindTarget(ctx, cur, ident.PodUID, ident.ContainerID, ident.BootID); bErr == nil && bound.LeaseID != "" {
+		if !reboundInTransition && ident.PodUID != "" {
+			var bound lease.Lease
+			var bErr error
+			switch binder := r.Leases.(type) {
+			case interface {
+				BindTarget(context.Context, lease.Lease, string, string, string, ...string) (lease.Lease, error)
+			}:
+				bound, bErr = binder.BindTarget(ctx, cur, ident.PodUID, ident.ContainerID, ident.BootID, ident.VisibleGPUUUIDs...)
+			case interface {
+				BindTarget(context.Context, lease.Lease, string, string, string) (lease.Lease, error)
+			}:
+				bound, bErr = binder.BindTarget(ctx, cur, ident.PodUID, ident.ContainerID, ident.BootID)
+			}
+			if bErr != nil {
+				r.mark(w.Name, -1)
+				_ = release(w, ident, false, nil, 0)
+				return fail(firstCode(lease.CodeOf(bErr), "LEASE_BIND_FAILED"), "bind target: %v", bErr)
+			}
+			if bound.LeaseID != "" {
 				cur = bound
-				if cur.StageID == "" {
-					cur.StageID = w.StageID
-				}
+				cur.StageID = firstCode(cur.StageID, w.StageID)
+				cur.PodUID = firstCode(cur.PodUID, ident.PodUID)
+				cur.ContainerID = firstCode(cur.ContainerID, ident.ContainerID)
+				cur.BootID = firstCode(cur.BootID, ident.BootID)
 			}
 		}
 		payload := map[string]any{}
@@ -530,6 +546,34 @@ func (r *Runner) runEngine(ctx context.Context, taskID string, w engine.Workload
 		return engine.StageResult{WorkerSettled: true}, fail("RUNTIME_REJECTED", "%v", err)
 	}
 	r.trace(taskID, "submit:"+w.Name)
+	// Poll may synchronously download a large artifact. Serialize renewals and
+	// join the background worker before the caller transitions or releases l.
+	var leaseMu sync.Mutex
+	heartbeat := func(beatCtx context.Context) {
+		leaseMu.Lock()
+		defer leaseMu.Unlock()
+		if hb, err := r.Leases.Heartbeat(beatCtx, *l); err == nil && hb.LeaseID != "" {
+			*l = hb
+		}
+	}
+	if r.Sleep == nil {
+		beatCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(25 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-beatCtx.Done():
+					return
+				case <-ticker.C:
+					heartbeat(beatCtx)
+				}
+			}
+		}()
+		defer func() { cancel(); <-done }()
+	}
 	deadline := r.now().Add(dur(r.StageTimeout, 2*time.Hour))
 	for {
 		res, err := r.Engines.Poll(ctx, w, stageTask)
@@ -542,9 +586,7 @@ func (r *Runner) runEngine(ctx context.Context, taskID string, w engine.Workload
 		if !r.now().Before(deadline) {
 			return engine.StageResult{WorkerSettled: false}, fail("STAGE_TIMEOUT", "%s timed out", w.Name)
 		}
-		if hb, err := r.Leases.Heartbeat(ctx, *l); err == nil && hb.LeaseID != "" {
-			*l = hb
-		}
+		heartbeat(ctx)
 		r.sleep(r.poll())
 	}
 }
