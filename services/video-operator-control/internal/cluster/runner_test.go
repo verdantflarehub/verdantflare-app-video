@@ -141,7 +141,7 @@ func TestSameCardP1P2P3HandoffThenDowngrade(t *testing.T) {
 		"lease.acquire:video-engine-cluster:generation", "runtime.warm:" + profiles.WorkloadFastH3, "engine.submit:" + profiles.WorkloadFastH3,
 		"runtime.warm:" + profiles.WorkloadRegen2K, "lease.handoff:L1:regenerate_2k", "runtime.reclaim:" + profiles.WorkloadFastH3, "engine.submit:" + profiles.WorkloadRegen2K + ":src=art-generation",
 		"runtime.warm:" + profiles.WorkloadRIFE, "lease.downgrade:L1:postprocess_rife:4096", "runtime.reclaim:" + profiles.WorkloadRegen2K, "engine.submit:" + profiles.WorkloadRIFE + ":src=art-regenerate_2k",
-		"runtime.reclaim:" + profiles.WorkloadRIFE, "lease.release:L1",
+		"lease.release:L1", "runtime.reclaim:" + profiles.WorkloadRIFE,
 	}
 	last := -1
 	for _, o := range order {

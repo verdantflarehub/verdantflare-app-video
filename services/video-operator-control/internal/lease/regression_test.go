@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -11,6 +12,76 @@ import (
 	"testing"
 	"time"
 )
+
+func TestSupervisorIdentityPositiveIntegers(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value any
+		want  uint64
+	}{
+		{"float", float64(123), 123}, {"int", int(123), 123}, {"int64", int64(123), 123},
+		{"uint64", uint64(123), 123}, {"number", json.Number("123"), 123},
+		{"max", uint64(math.MaxUint64), math.MaxUint64}, {"number-max", json.Number("18446744073709551615"), math.MaxUint64},
+		{"zero", 0, 0}, {"negative", int64(-1), 0}, {"fraction", 1.5, 0},
+		{"nan", math.NaN(), 0}, {"inf", math.Inf(1), 0}, {"overflow-float", math.Exp2(64), 0},
+		{"overflow-number", json.Number("18446744073709551616"), 0},
+		{"bad-number", json.Number("bad"), 0}, {"negative-number", json.Number("-1"), 0},
+		{"string", "123", 0}, {"nil", nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proof := map[string]any{"supervisor_pid": tc.value, "supervisor_starttime_ticks": tc.value}
+			body := (&HTTPClient{}).transitionBody("handoff", Lease{}, TransitionRequest{ReclaimProof: proof})
+			for _, key := range []string{"supervisor_pid", "supervisor_starttime_ticks"} {
+				got, exists := body[key]
+				if tc.want == 0 && exists || tc.want > 0 && got != tc.want {
+					t.Fatalf("%s=%v exists=%v want=%d", key, got, exists, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestReleaseModeKeysAndSupervisorWireFields(t *testing.T) {
+	keys := map[string]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		mode, _ := b["reclaim_mode"].(string)
+		key := b["idempotency_key"].(string)
+		if keys[key] || key != "rel:L1:3:"+firstNonEmpty(mode, "plain") {
+			t.Errorf("conflicting/wrong key: %s", key)
+		}
+		keys[key] = true
+		if mode == "epoch_unload" {
+			if b["supervisor_pid"] != float64(123) || b["supervisor_starttime_ticks"] != float64(456) {
+				t.Errorf("missing supervisor: %v", b)
+			}
+			w.WriteHeader(503)
+			fmt.Fprint(w, `{"code":"RECLAIM_FAILED_QUARANTINED"}`)
+			return
+		}
+		if b["reclaim_proof"] != nil || b["gpu_epoch"] != nil || b["supervisor_pid"] != nil {
+			t.Errorf("stale live proof: %v", b)
+		}
+		fmt.Fprint(w, `{"lease_id":"L1","state":"released"}`)
+	}))
+	defer srv.Close()
+	c := &HTTPClient{BaseURL: srv.URL}
+	l := Lease{LeaseID: "L1", FencingToken: 3}
+	_, err := c.Release(context.Background(), l, ReleaseRequest{ReclaimMode: "epoch_unload", ReclaimProof: map[string]any{"supervisor_pid": int64(123), "supervisor_starttime_ticks": json.Number("456")}, GPUEpoch: 3})
+	if CodeOf(err) != "RECLAIM_FAILED_QUARANTINED" {
+		t.Fatalf("unexpected online error: %v", err)
+	}
+	for _, mode := range []string{"container_exited", ""} {
+		if _, err := c.Release(context.Background(), l, ReleaseRequest{ReclaimMode: mode}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestAcquireCandidateIdempotency(t *testing.T) {
 	seen := map[string]string{}

@@ -112,7 +112,7 @@ func TestFirstStageCrossCardReacquiresWithoutReclaimingReadyPod(t *testing.T) {
 					bound = true
 					r.j.Add("scheduler.bind:L2")
 				case strings.HasSuffix(req.URL.Path, "/L2/release"):
-					if !bound || r.rt.Replicas[profiles.WorkloadFastH3] != 0 || body["worker_settled"] != true {
+					if !bound || r.rt.Replicas[profiles.WorkloadFastH3] != 1 || body["worker_settled"] != true {
 						t.Errorf("final release before worker settled: %v", body)
 					}
 					releasedNew = true
@@ -244,9 +244,151 @@ func TestPipelinePreservesHeartbeatVersionAndExpiry(t *testing.T) {
 
 type proofJournal struct{ *testfakes.Engines }
 
+type unavailableProof struct{ *testfakes.Engines }
+
+func (f *unavailableProof) ReclaimProof(context.Context, engine.Workload, lease.Lease) (map[string]any, int64, error) {
+	f.J.Add("proof:unavailable")
+	return nil, 0, fmt.Errorf("engine unavailable")
+}
+
+func TestDepthReleaseLiveProofAndFallback(t *testing.T) {
+	for _, scenario := range []string{"live", "proof-unavailable", "online-failed", "already-released", "already-expired", "warm-failed", "warm-failed-400", "warm-failed-409"} {
+		t.Run(scenario, func(t *testing.T) {
+			r := clusterRig(nil)
+			r.runner.Engines = &proofJournal{r.eng}
+			if scenario == "proof-unavailable" {
+				r.runner.Engines = &unavailableProof{r.eng}
+			}
+			warmFailed := strings.HasPrefix(scenario, "warm-failed")
+			if warmFailed {
+				r.rt.Desired = "stopped"
+			}
+			var current lease.Lease
+			online, exited, aborts, legacy, gets := 0, 0, 0, 0, 0
+			keys := map[string]string{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == http.MethodGet {
+					gets++
+					r.j.Add("scheduler.get")
+					json.NewEncoder(w).Encode(current)
+					return
+				}
+				var b map[string]any
+				if err := json.NewDecoder(req.Body).Decode(&b); err != nil {
+					t.Error(err)
+					w.WriteHeader(400)
+					return
+				}
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/acquire"):
+					current = lease.Lease{LeaseID: "L1", State: "leased", GPUUUID: "GPU-0", Version: 1, FencingToken: 7}
+				case strings.HasSuffix(req.URL.Path, "/bind-target"):
+					// Deliberately omit identity from the receipt: release must use the engine identity.
+					current.Version++
+				case strings.HasSuffix(req.URL.Path, "/release"):
+					mode, _ := b["reclaim_mode"].(string)
+					key := b["idempotency_key"].(string)
+					if old, ok := keys[key]; ok && old != mode {
+						t.Errorf("mode key collision: %v", b)
+					}
+					keys[key] = mode
+					r.j.Add("scheduler.release:" + mode)
+					if !warmFailed && (b["pod_uid"] != "pod-"+profiles.WorkloadDepth || b["container_id"] != "c" || b["boot_id"] != "b") {
+						t.Errorf("missing target identity: %v", b)
+					}
+					switch mode {
+					case "abort_unstarted":
+						aborts++
+						if !warmFailed || b["worker_settled"] != false || b["pod_uid"] != nil || count(r.j.Snapshot(), "runtime.reclaim:") != 0 {
+							t.Errorf("invalid abort: %v", b)
+						}
+						if strings.HasSuffix(scenario, "400") || strings.HasSuffix(scenario, "409") {
+							status := 400
+							if strings.HasSuffix(scenario, "409") {
+								status = 409
+							}
+							w.WriteHeader(status)
+							fmt.Fprint(w, `{"code":"UNSUPPORTED_ABORT"}`)
+							return
+						}
+					case "":
+						legacy++
+						if !warmFailed || b["worker_settled"] != true {
+							t.Errorf("invalid legacy fallback: %v", b)
+						}
+					case "warm_idle_settled":
+						online++
+						if r.rt.Replicas[profiles.WorkloadDepth] != 1 || b["supervisor_pid"] != float64(123) || b["supervisor_starttime_ticks"] != float64(456) || b["gpu_epoch"] != float64(3) || b["worker_settled"] != true {
+							t.Errorf("invalid live release: %v", b)
+						}
+						if scenario != "live" {
+							current.Version++
+							current.State = "quarantined"
+							if strings.HasPrefix(scenario, "already-") {
+								current.State = strings.TrimPrefix(scenario, "already-")
+							}
+							w.WriteHeader(503)
+							fmt.Fprint(w, `{"code":"RECLAIM_FAILED_QUARANTINED"}`)
+							return
+						}
+					case "container_exited":
+						exited++
+						if r.rt.Replicas[profiles.WorkloadDepth] != 0 || b["worker_settled"] != true || b["reclaim_proof"] != nil || b["gpu_epoch"] != nil || b["expected_version"] != float64(current.Version) {
+							t.Errorf("invalid exited fallback: %v", b)
+						}
+					default:
+						t.Errorf("unexpected mode: %s", mode)
+					}
+					current.State = "released"
+				default:
+					t.Errorf("unexpected call: %s", req.URL.Path)
+				}
+				json.NewEncoder(w).Encode(current)
+			}))
+			defer srv.Close()
+			r.runner.Leases = &lease.HTTPClient{BaseURL: srv.URL, Holder: r.runner.AppID}
+			task := r.run(t, "videoh3.depth", map[string]any{"project_id": "prj", "source_artifact_id": "art_src"})
+			calls := r.j.Snapshot()
+			if warmFailed {
+				if task.Status != "failed" || task.ErrorCode != "APP_STOPPED" || aborts == 0 || online != 0 || exited != 0 {
+					t.Fatalf("bad warm cleanup: %+v %v", task, calls)
+				}
+				if scenario != "warm-failed" && legacy != 1 {
+					t.Fatalf("missing legacy fallback: %v", calls)
+				}
+			} else if task.Status != "succeeded" {
+				t.Fatalf("release failed: %+v %v", task, calls)
+			}
+			if count(calls, "runtime.reclaim:") != 1 || r.rt.Replicas[profiles.WorkloadDepth] != 0 {
+				t.Fatalf("not scaled to zero: %v", calls)
+			}
+			if scenario == "live" || scenario == "online-failed" || strings.HasPrefix(scenario, "already-") {
+				if online != 1 || indexOf(calls, "proof:") > indexOf(calls, "scheduler.release:warm_idle_settled") || indexOf(calls, "scheduler.release:warm_idle_settled") > indexOf(calls, "runtime.reclaim:") {
+					t.Fatalf("bad online order: %v", calls)
+				}
+			}
+			if scenario == "proof-unavailable" || scenario == "online-failed" {
+				if exited != 1 || indexOf(calls, "runtime.reclaim:") > indexOf(calls, "scheduler.release:container_exited") {
+					t.Fatalf("bad fallback order: %v", calls)
+				}
+			} else if exited != 0 {
+				t.Fatalf("unnecessary exited release: %v", calls)
+			}
+			if scenario == "online-failed" || strings.HasPrefix(scenario, "already-") {
+				if gets != 1 || indexOf(calls, "scheduler.get") < indexOf(calls, "runtime.reclaim:") {
+					t.Fatalf("missing refresh after reclaim: %v", calls)
+				}
+			}
+		})
+	}
+}
+
 func (f *proofJournal) ReclaimProof(ctx context.Context, w engine.Workload, l lease.Lease) (map[string]any, int64, error) {
 	f.J.Add("proof:" + w.Name)
-	return f.Engines.ReclaimProof(ctx, w, l)
+	proof, epoch, err := f.Engines.ReclaimProof(ctx, w, l)
+	proof["supervisor_pid"] = int64(123)
+	proof["supervisor_starttime_ticks"] = uint64(456)
+	return proof, epoch, err
 }
 
 func TestMultiStageAtomicRebinding(t *testing.T) {
@@ -310,7 +452,7 @@ func TestMultiStageAtomicRebinding(t *testing.T) {
 					current.StageID = b["new_stage_id"].(string)
 					r.j.Add("scheduler.transition:" + next)
 				case strings.HasSuffix(req.URL.Path, "/release"):
-					if r.rt.Replicas[strings.TrimPrefix(current.PodUID, "pod-")] != 0 || b["worker_settled"] != true || b["pod_uid"] != current.PodUID {
+					if r.rt.Replicas[strings.TrimPrefix(current.PodUID, "pod-")] != 1 || b["worker_settled"] != true || b["pod_uid"] != current.PodUID || b["supervisor_pid"] != float64(123) || b["supervisor_starttime_ticks"] != float64(456) {
 						t.Errorf("invalid release: %v current=%+v", b, current)
 					}
 					current.State = "released"
@@ -332,7 +474,7 @@ func TestMultiStageAtomicRebinding(t *testing.T) {
 			calls := r.j.Snapshot()
 			order := []string{"proof:" + profiles.WorkloadFastH3, "runtime.warm:" + profiles.WorkloadRegen2K}
 			if cross {
-				order = append(order, "runtime.reclaim:"+profiles.WorkloadFastH3, "scheduler.release:L1", "scheduler.acquire:L2", "scheduler.bind:pod-"+profiles.WorkloadRegen2K)
+				order = append(order, "scheduler.release:L1", "runtime.reclaim:"+profiles.WorkloadFastH3, "scheduler.acquire:L2", "scheduler.bind:pod-"+profiles.WorkloadRegen2K)
 				if acquires != 2 || binds != 2 || transitions != 1 {
 					t.Fatalf("wrong counts: %d %d %d", acquires, binds, transitions)
 				}

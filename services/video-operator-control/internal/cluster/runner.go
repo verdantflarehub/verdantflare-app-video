@@ -199,27 +199,75 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 	var prevIdent engine.Identity
 	var prevArtifact string
 	held := false
-	release := func(w engine.Workload, settled bool, cachedProof map[string]any, cachedEpoch int64) error {
+	release := func(w engine.Workload, targetIdent engine.Identity, settled bool, cachedProof map[string]any, cachedEpoch int64) error {
 		if !held {
 			if w.Name != "" {
 				_ = r.reclaimWorkload(ctx, taskID, w.Name, nil)
 			}
 			return nil
 		}
+		finish := func() {
+			r.trace(taskID, "release:"+cur.LeaseID)
+			held = false
+		}
+		podUID := firstCode(targetIdent.PodUID, cur.PodUID)
+		cid := firstCode(targetIdent.ContainerID, cur.ContainerID)
+		bootID := firstCode(targetIdent.BootID, cur.BootID)
+		if podUID == "" {
+			_, err := r.Leases.Release(ctx, cur, lease.ReleaseRequest{ReclaimMode: "abort_unstarted"})
+			var schedulerErr *lease.Error
+			if errors.As(err, &schedulerErr) && (schedulerErr.Status == 400 || schedulerErr.Status == 409) {
+				_, err = r.Leases.Release(ctx, cur, lease.ReleaseRequest{WorkerSettled: true})
+			}
+			if w.Name != "" {
+				_ = r.reclaimWorkload(ctx, taskID, w.Name, nil)
+			}
+			if err != nil {
+				return fail("LEASE_RELEASE_FAILED", "%v", err)
+			}
+			finish()
+			return nil
+		}
 		proof, epoch := cachedProof, cachedEpoch
 		if proof == nil && w.Name != "" {
 			proof, epoch, _ = r.Engines.ReclaimProof(ctx, w, cur)
 		}
+		var releaseErr error
+		if proof != nil {
+			// Live reclaim modes verify the supervisor in a running container.
+			_, releaseErr = r.Leases.Release(ctx, cur, lease.ReleaseRequest{PodUID: podUID, ContainerID: cid, BootID: bootID, WorkerSettled: true, ReclaimMode: w.ReclaimMode, ReclaimProof: proof, GPUEpoch: epoch})
+			if releaseErr == nil {
+				finish()
+				if w.Name != "" {
+					_ = r.reclaimWorkload(ctx, taskID, w.Name, nil)
+				}
+				return nil
+			}
+		}
+		// Without live proof, retire the container and use tombstone verification.
 		if w.Name != "" {
 			if err := r.reclaimWorkload(ctx, taskID, w.Name, &cur); err == nil {
 				settled = true
 			}
 		}
-		if _, err := r.Leases.Release(ctx, cur, lease.ReleaseRequest{PodUID: cur.PodUID, ContainerID: cur.ContainerID, BootID: cur.BootID, WorkerSettled: settled, ReclaimMode: w.ReclaimMode, ReclaimProof: proof, GPUEpoch: epoch}); err != nil {
+		if releaseErr != nil {
+			fresh, err := r.Leases.Get(ctx, cur.LeaseID)
+			if err != nil {
+				return fail("LEASE_RELEASE_FAILED", "%v; refresh: %v", releaseErr, err)
+			}
+			if fresh.LeaseID != cur.LeaseID || fresh.FencingToken != cur.FencingToken {
+				return fail("LEASE_RELEASE_FAILED", "lease ownership changed during release")
+			}
+			cur = fresh
+			if cur.State == "released" || cur.State == "expired" {
+				finish()
+				return nil
+			}
+		}
+		if _, err := r.Leases.Release(ctx, cur, lease.ReleaseRequest{PodUID: podUID, ContainerID: cid, BootID: bootID, WorkerSettled: settled, ReclaimMode: "container_exited"}); err != nil {
 			return fail("LEASE_RELEASE_FAILED", "%v", err)
 		}
-		r.trace(taskID, "release:"+cur.LeaseID)
-		held = false
+		finish()
 		return nil
 	}
 	for i, st := range stages {
@@ -237,7 +285,7 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 			held = true
 			if ident, err = r.warm(ctx, taskID, w, &cur); err != nil {
 				r.mark(w.Name, -1)
-				_ = release(w, false, nil, 0)
+				_ = release(w, ident, false, nil, 0)
 				return err
 			}
 			if crossCard(cur, ident) {
@@ -268,12 +316,12 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 			if ident, err = r.warm(ctx, taskID, w, &cur); err != nil {
 				r.mark(w.Name, -1)
 				_ = r.reclaimWorkload(ctx, taskID, w.Name, &cur)
-				_ = release(prev, false, prevProof, prevEpoch)
+				_ = release(prev, prevIdent, false, prevProof, prevEpoch)
 				return err
 			}
 			if crossCard(cur, ident) {
 				// Cross card: settle the old Pod and release before reacquiring.
-				if err := release(prev, false, prevProof, prevEpoch); err != nil {
+				if err := release(prev, prevIdent, false, prevProof, prevEpoch); err != nil {
 					r.mark(w.Name, -1)
 					_ = r.reclaimWorkload(ctx, taskID, w.Name, nil)
 					return err
@@ -288,20 +336,20 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 					ident = ready
 				} else if ident, err = r.warm(ctx, taskID, w, &cur); err != nil {
 					r.mark(w.Name, -1)
-					_ = release(w, false, nil, 0)
+					_ = release(w, ident, false, nil, 0)
 					return err
 				}
 			} else if cur, err = r.transitionWithProof(ctx, taskID, prev, st, cur, prevIdent, ident, prevProof, prevEpoch, prevProofErr); err != nil {
 				r.mark(w.Name, -1)
 				_ = r.reclaimWorkload(ctx, taskID, w.Name, &cur)
-				_ = release(prev, false, prevProof, prevEpoch)
+				_ = release(prev, prevIdent, false, prevProof, prevEpoch)
 				return err
 			} else {
 				reboundInTransition = true
 				if prev.Name != "" && prev.Name != w.Name {
 					if err := r.reclaimWorkload(ctx, taskID, prev.Name, &cur); err != nil {
 						r.mark(w.Name, -1)
-						_ = release(w, false, nil, 0)
+						_ = release(w, ident, false, nil, 0)
 						return err
 					}
 				}
@@ -332,7 +380,7 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 		res, err := r.runEngine(ctx, taskID, w, stageTask, payload, &cur, ident)
 		r.mark(w.Name, -1)
 		if err != nil {
-			_ = release(w, res.WorkerSettled, nil, 0)
+			_ = release(w, ident, res.WorkerSettled, nil, 0)
 			return err
 		}
 		prevArtifact = res.ArtifactID
@@ -346,7 +394,7 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 		prev = w
 		prevIdent = ident
 	}
-	return release(prev, true, nil, 0)
+	return release(prev, prevIdent, true, nil, 0)
 }
 
 func crossCard(l lease.Lease, ident engine.Identity) bool {

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"sort"
@@ -302,7 +303,37 @@ func (c *HTTPClient) transitionBody(prefix string, l Lease, r TransitionRequest)
 	}
 	addIdentity(body, "", r.PodUID, r.ContainerID, r.BootID)
 	addIdentity(body, "next_", r.NextPodUID, r.NextContainerID, r.NextBootID)
+	addSupervisorIdentity(body, r.ReclaimProof)
 	return body
+}
+
+func addSupervisorIdentity(body, proof map[string]any) {
+	for _, key := range []string{"supervisor_pid", "supervisor_starttime_ticks"} {
+		var n uint64
+		switch v := proof[key].(type) {
+		case int:
+			if v > 0 {
+				n = uint64(v)
+			}
+		case int64:
+			if v > 0 {
+				n = uint64(v)
+			}
+		case uint64:
+			n = v
+		case float64:
+			if v > 0 && v < math.Exp2(64) && math.Trunc(v) == v {
+				n = uint64(v)
+			}
+		case json.Number:
+			if parsed, err := strconv.ParseUint(string(v), 10, 64); err == nil {
+				n = parsed
+			}
+		}
+		if n > 0 {
+			body[key] = n
+		}
+	}
 }
 
 func addIdentity(body map[string]any, prefix, pod, container, boot string) {
@@ -330,7 +361,7 @@ func (c *HTTPClient) Downgrade(ctx context.Context, l Lease, r TransitionRequest
 
 func (c *HTTPClient) Release(ctx context.Context, l Lease, r ReleaseRequest) (Lease, error) {
 	body := map[string]any{
-		"idempotency_key":  fmt.Sprintf("rel:%s:%d", l.LeaseID, l.FencingToken),
+		"idempotency_key":  fmt.Sprintf("rel:%s:%d:%s", l.LeaseID, l.FencingToken, firstNonEmpty(r.ReclaimMode, "plain")),
 		"fencing_token":    l.FencingToken,
 		"expected_version": l.Version,
 		"worker_settled":   r.WorkerSettled,
@@ -340,6 +371,7 @@ func (c *HTTPClient) Release(ctx context.Context, l Lease, r ReleaseRequest) (Le
 	}
 	if r.ReclaimProof != nil {
 		body["reclaim_proof"] = r.ReclaimProof
+		addSupervisorIdentity(body, r.ReclaimProof)
 	}
 	if r.GPUEpoch > 0 {
 		body["gpu_epoch"] = r.GPUEpoch
