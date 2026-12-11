@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/engine"
@@ -24,6 +25,8 @@ import (
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/operator"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/runtimeengine"
 )
+
+var manualStartSequence atomic.Uint64
 
 // Stage is one GPU step of a task.
 type Stage struct {
@@ -784,7 +787,22 @@ func (r *Runner) Start(ctx context.Context, name string) error {
 	}
 	r.slot.Lock()
 	defer r.slot.Unlock()
-	id := "manual-" + name
+	r.mu.Lock()
+	previous, exists := r.manual[name]
+	r.mu.Unlock()
+	if exists {
+		current, err := r.Leases.Get(ctx, previous.LeaseID)
+		if err != nil {
+			return err
+		}
+		if current.Granted() {
+			return nil
+		}
+		return fail("MANUAL_LEASE_NOT_ACTIVE", "stop and reconcile %s before starting again", name)
+	}
+	// A new start after stop is a new reservation. Reusing a permanent acquire
+	// key would replay the previously released lease forever.
+	id := fmt.Sprintf("manual-%s-%d-%d", name, r.now().UnixNano(), manualStartSequence.Add(1))
 	l, err := r.Leases.Acquire(ctx, lease.AcquireRequest{TaskID: id, AttemptID: "att-1", StageID: w.StageID, ConsumerKind: w.ConsumerKind})
 	if err != nil {
 		return fail(firstCode(lease.CodeOf(err), "GPU_SCHEDULER_UNAVAILABLE"), "%v", err)
