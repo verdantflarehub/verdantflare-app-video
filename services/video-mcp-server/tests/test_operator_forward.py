@@ -151,6 +151,21 @@ class OperatorForwardTests(unittest.TestCase):
             self.assertEqual(set(args["postprocess"]), {"regenerate_2k", "interpolate"})
         self.assert_no_local_execution()
 
+    def test_local_h3_first_frame_survives_both_generation_aliases(self):
+        for generate in (server.video_create, server.video_generate):
+            with self.subTest(alias=generate.__name__):
+                references = {"images": [{"artifact_id": "art_opening", "purpose": "opening"},
+                                          {"artifact_id": "art_identity", "purpose": "identity"}],
+                              "videos": [], "audios": []}
+                generate(project_id="prj-1", idempotency_key="first-frame-" + generate.__name__,
+                         model="minimax-h3-ref2va", prompt="same shot", duration_seconds=5,
+                         aspect_ratio="16:9", references=references, route="h3-fasth3",
+                         image_guidance="first_frame")
+                args = self.payload()["params"]["arguments"]
+                self.assertEqual(args["image_guidance"], "first_frame")
+                self.assertEqual(args["references"], references)
+                self.assert_no_local_execution()
+
     def test_routes_outside_the_cluster_are_not_forwarded(self):
         with patch.object(server.titles, "create", side_effect=RuntimeError("local path")):
             with self.assertRaises(Exception):

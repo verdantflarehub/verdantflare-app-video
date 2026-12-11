@@ -21,7 +21,7 @@ const (
 
 	// Market appVersions the embedded Studio declarations are exported for
 	// (cmd/studio-export); must equal Chart.yaml appVersion of each chart.
-	EngineClusterAppVersion = "0.1.11"
+	EngineClusterAppVersion = "0.1.12"
 	LipSyncAppVersion       = "0.1.7"
 	CharSwapAppVersion      = "0.1.3"
 
@@ -221,6 +221,7 @@ func EngineClusterProfile() operator.Profile {
 					"duration_seconds": map[string]any{"type": "integer"},
 					"aspect_ratio":     map[string]any{"type": "string"},
 					"quality_profile":  map[string]any{"type": "string"},
+					"image_guidance":   map[string]any{"type": "string", "enum": []string{"reference", "first_frame"}},
 					"references":       map[string]any{"type": "object"},
 					"seed":             map[string]any{"type": "integer"},
 					"postprocess":      map[string]any{"type": "object"},
@@ -253,6 +254,13 @@ func EngineClusterProfile() operator.Profile {
 						} else if s != "" {
 							p[k] = s
 						}
+					}
+					if raw, ok := a["image_guidance"]; ok && raw != nil {
+						guidance, err := enum(a, "image_guidance", "reference", "reference", "first_frame")
+						if err != nil {
+							return nil, "", err
+						}
+						p["image_guidance"] = guidance
 					}
 					if refs, ok := a["references"].(map[string]any); ok {
 						p["references"] = refs

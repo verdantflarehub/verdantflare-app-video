@@ -797,6 +797,40 @@ func publicTask(t Task) map[string]any {
 		"task_id": t.TaskID, "app_id": t.AppID, "canonical_tool": t.Tool, "status": t.Status, "stage": t.Stage,
 		"request_id": t.IdempotencyKey, "project_id": t.ProjectID, "created_at": t.CreatedAt, "updated_at": t.UpdatedAt,
 	}
+	if t.Tool == "videoh3.generate" {
+		if guidance, exists := t.Params["image_guidance"]; exists {
+			out["image_guidance"] = guidance
+		}
+		// Image-only numbering is the same ordered list consumed by the engine.
+		// Mixed video references may contribute audio slots and need engine metadata;
+		// do not invent a mapping for those tasks.
+		if refs, ok := t.Params["references"].(map[string]any); ok {
+			videos, _ := refs["videos"].([]any)
+			audios, _ := refs["audios"].([]any)
+			images, _ := refs["images"].([]any)
+			if len(videos) == 0 && len(audios) == 0 {
+				mapping := make([]map[string]any, 0, len(images))
+				valid := true
+				for i, item := range images {
+					image, ok := item.(map[string]any)
+					if !ok {
+						valid = false
+						break
+					}
+					id, idOK := image["artifact_id"].(string)
+					purpose, purposeOK := image["purpose"].(string)
+					if !idOK || !purposeOK || id == "" {
+						valid = false
+						break
+					}
+					mapping = append(mapping, map[string]any{"tag": fmt.Sprintf("<Picture %d>", i+1), "artifact_id": id, "purpose": purpose, "role": "images"})
+				}
+				if valid {
+					out["reference_mapping"] = mapping
+				}
+			}
+		}
+	}
 	if t.Tool == "h3motion.transfer" {
 		out["version"] = t.Version
 		out["cancel_requested"] = t.CancelRequested

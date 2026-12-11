@@ -859,7 +859,8 @@ def _operator_alias(alias: str, service: str, project_id: str, idempotency_key: 
 
 def _forward_h3_generation(alias: str, *, model: str | None = None, route: str | None, project_id: str, idempotency_key: str, prompt: str,
                            duration_seconds: int, aspect_ratio: str | None, references: dict | None,
-                           quality_profile: str | None, postprocess: dict | None) -> types.CallToolResult | None:
+                           quality_profile: str | None, postprocess: dict | None,
+                           image_guidance: str | None = None) -> types.CallToolResult | None:
     """FastH3 / Singularity routes (and their P2 2K / P3 RIFE chain) run in video-engine-cluster."""
     if model and model not in {"minimax-h3-ref2va", "MiniMaxAI/MiniMax-H3"} and route not in {"h3-fasth3", "h3-singularity"}:
         return None
@@ -878,6 +879,7 @@ def _forward_h3_generation(alias: str, *, model: str | None = None, route: str |
     forwarded = operator_forward.forward(alias, {
         "prompt": prompt, "route": service, "duration_seconds": duration_seconds, "aspect_ratio": aspect_ratio,
         "references": references or None, "quality_profile": quality_profile, "postprocess": chain,
+        **({"image_guidance": image_guidance} if image_guidance is not None else {}),
     }, project_id=project_id, idempotency_key=idempotency_key)
     return _result(forwarded)
 
@@ -1229,7 +1231,8 @@ def video_create(prompt: str,
     """Create an asynchronous video generation task."""
     forwarded = _forward_h3_generation("video.create", model=model, route=route, project_id=project_id, idempotency_key=idempotency_key,
                                        prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
-                                       references=references, quality_profile=quality_profile, postprocess=postprocess)
+                                       references=references, quality_profile=quality_profile, postprocess=postprocess,
+                                       image_guidance=image_guidance)
     if forwarded is not None:
         return forwarded
     record, naming = titles.create(executor, title=title, project_id=project_id, idempotency_key=idempotency_key, model=model,
@@ -1268,7 +1271,8 @@ def video_generate(project_id: str, idempotency_key: str, model: str, prompt: st
     """
     forwarded = _forward_h3_generation("video.generate", model=model, route=route, project_id=project_id, idempotency_key=idempotency_key,
                                        prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
-                                       references=references, quality_profile=quality_profile, postprocess=postprocess)
+                                       references=references, quality_profile=quality_profile, postprocess=postprocess,
+                                       image_guidance=image_guidance)
     if forwarded is not None:
         return forwarded
     record, naming = titles.create(executor, title=title, project_id=project_id, idempotency_key=idempotency_key, model=model,
