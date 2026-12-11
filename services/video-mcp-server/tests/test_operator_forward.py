@@ -31,6 +31,12 @@ CALLER_ID = {"user_id": "user-1", "organization_id": "org-1"}
 
 
 class OperatorForwardTests(unittest.TestCase):
+    def test_motion_tools_are_advertised_with_their_call_schemas(self):
+        for name in ("video.motion_transfer", "video.motion_transfer.preview"):
+            with self.subTest(name=name):
+                schemas = [tool["inputSchema"] for tool in server.registry.tools if tool["name"] == name]
+                self.assertEqual(schemas, [server.mcp._tool_manager.get_tool(name).parameters])
+
     def setUp(self):
         self.requests: list[httpx.Request] = []
         self.stopped = False

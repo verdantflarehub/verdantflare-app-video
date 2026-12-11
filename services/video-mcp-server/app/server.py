@@ -1193,7 +1193,10 @@ def video_preflight(project_id: str, prompt: str = "",
 
 # Publish the registered parameter schemas instead of maintaining a second
 # copy for Studio discovery. MCP is pinned; parity is checked in local tests.
-for _name in ("video.import_prepare", "video.import_chunk", "video.import_status", "video.import_commit", "video.preflight"):
+for _name in (
+    "video.import_prepare", "video.import_chunk", "video.import_status", "video.import_commit",
+    "video.preflight", "video.motion_transfer", "video.motion_transfer.preview",
+):
     _tool = mcp._tool_manager.get_tool(_name)
     VIDEO_TOOLS_SCHEMA.append({"name": _name, "description": _tool.description, "inputSchema": _tool.parameters})
 
