@@ -1,4 +1,4 @@
-"""Frame-exact media processing for the hmt-14s-v1 candidate recipe."""
+"""Frame-exact media processing for the hmt-14s-v2 candidate recipe."""
 from fractions import Fraction
 from pathlib import Path
 import os

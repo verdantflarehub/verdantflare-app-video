@@ -1,13 +1,20 @@
 {
-  "recipe": "hmt-14s-v1",
+  "recipe": "hmt-14s-v2",
+  "render": {
+    "sampler": "lcm",
+    "steps": 6,
+    "dit_quant": "int8",
+    "lora_strength": 1.0,
+    "vram_budget": "auto"
+  },
   "weights": [
     {
-      "path": "diffusion_models/minimax-h3-ref2va-int4.safetensors",
-      "repository": "sfumato-ai/MiniMax-H3-INT4",
-      "revision": "7b3aca37f1a8447cf60e64108a0e6ae12a5cec2b",
-      "upstream_path": "dit/minimax-h3-ref2va-int4.safetensors",
-      "bytes": 11773628456,
-      "sha256": "158ea7d687b3d91a71a99eb6ebbac342b11a651d8c34481331be88ecac69d7ea"
+      "path": "diffusion_models/minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+      "repository": "smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models",
+      "revision": "a36feb17fbd1f20ff4bdd509ccd07e2b7b585a38",
+      "upstream_path": "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+      "bytes": 20970379632,
+      "sha256": "a629cfea8d89a071b140c6e1935dc9a23e72de6badc18975a2bb9e6d1423d76d"
     },
     {
       "path": "loras/pika_h3_flex_ref2va_v1_bf16.safetensors",

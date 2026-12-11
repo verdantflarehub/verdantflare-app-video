@@ -1,5 +1,6 @@
 """Prepare the Tela v0.5.18 invocation inside an isolated job directory."""
 from pathlib import Path
+import json
 import os
 
 
@@ -25,19 +26,29 @@ def render_command(directory: Path, models: Path, checkpoint: str, lora: str,
         stream.write(
             "subject_definitions:\n<Subject 1> is the person depicted in <Picture 1>.\n\n"
             "summary:\n<Subject 1> performs the choreography from <Video 1>.\n\n"
-            "retention_analysis:\nPreserve the face, hairstyle, build, outfit and shoes from <Picture 1>. "
-            "Transfer the sequence, timing, direction and amplitude of the gestures from <Video 1>.\n\n"
-            f"detailed_description:\n[Shot 1] Keep the arms, fingers and feet visible. {scene} {prompt}\n\n"
+            "retention_analysis:\n<Subject 1> (throughout [Shot 1]): face, hair, build, clothing silhouette, "
+            "sleeve length, fabric pattern and shoes fully_preserved from <Picture 1>.\n"
+            "<Video 1> (throughout [Shot 1]): gesture timing, arm direction, head turns and body orientation "
+            "attribute_transfer from <Video 1>.\n\n"
+            "detailed_description:\n[Shot 1] The person dressed exactly as in <Picture 1> performs each gesture "
+            "at the same instant as the dancer in <Video 1>, including changes between front and side views. "
+            f"Keep the arms, fingers and feet visible. {scene} {prompt}\n\n"
             "overall_soundscape: None.\n\nnon_diegetic_music: None.\n"
         )
     output = directory / "render"
     output.mkdir()
+    config = json.loads(Path(__file__).with_name("weights.json").read_bytes())["render"]
     args = ["tela", "render", "--models", str(models), "--checkpoint", checkpoint,
-            "--lora", f"{lora}:1.0:branch", "--quant", "dit=w4a8", "--quant", "vae-video-dec=int8",
+            "--lora", f"{lora}:{config['lora_strength']}:branch", "--quant", f"dit={config['dit_quant']}",
+            "--quant", "vae-video-dec=int8", "--sampler", config["sampler"], "--steps", str(config["steps"]),
+            "--vram-budget", config["vram_budget"],
             "--spark", "on", "--ref", f"{character.resolve()}:0.92mp"]
     if environment:
         args.extend(["--ref", f"{environment.resolve()}:0.92mp"])
-    args.extend(["--ref", str(guide.resolve()), "--size", "576x960", "--frames", "345",
+    # Match the reference workflow's Force Single Pass request for the padded clip.
+    # The worker independently checks the executed count in the render log.
+    frames = "345"
+    args.extend(["--ref", str(guide.resolve()), "--size", "576x960", "--frames", frames, "--window-frames", frames,
                  "--audio", "none", "--seed", str(seed), "--prompt", f"@{prompt_path.resolve()}",
                  "-o", str((output / "raw.mp4").resolve())])
     env = {k: v for k, v in os.environ.items() if not k.startswith("TELA_")}

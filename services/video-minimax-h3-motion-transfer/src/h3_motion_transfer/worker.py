@@ -31,6 +31,7 @@ def execute(request, work: Path, artifact_root: Path, models: Path, checkpoint: 
     args, env = render_command(work, models, checkpoint, lora, inputs["character_image_artifact_id"],
                                guide, inputs.get("environment_image_artifact_id"), request["prompt"], request["seed"])
     log = work / "tela.log"
+    (work / "tela-argv.json").write_text(json.dumps(args, ensure_ascii=False), encoding="utf-8")
     with log.open("xb") as stream:
         inherited = os.environ.get("MOTION_SLOT_FD")
         options = {"pass_fds": (int(inherited),)} if inherited is not None else {}
@@ -38,18 +39,12 @@ def execute(request, work: Path, artifact_root: Path, models: Path, checkpoint: 
     if render.returncode:
         raise SystemExit(tela_failure_exit(log))
     raw = work / "render" / "raw.mp4"
-    # Only explicit runtime evidence may establish the executed window count.
-    counts = []
-    reported_output = False
-    with log.open(encoding="utf-8", errors="replace") as stream:
-        for line in stream:
-            counts.extend(re.findall(r"(?i)\b(?:window_count|windows)\s*[:=]\s*(\d+)\b", line))
-            if str(raw.resolve()) in line and re.search(r"(?i)\b(?:saved|wrote|written)\b", line):
-                reported_output = True
-    if set(counts) != {"1"} or not reported_output:
+    evidence = render_evidence(log, raw)
+    (work / "render-evidence.json").write_text(json.dumps(evidence), encoding="utf-8")
+    if evidence["window_counts"] != [1] or not evidence["output_reported"]:
         raise SystemExit(UNAVAILABLE_RECIPE_EXIT)
     result = package_render(source, raw, work, request["audio_mode"])
-    result.update(recipe="hmt-14s-v1", seed=request["seed"], input_sha256=request["input_sha256"],
+    result.update(recipe="hmt-14s-v2", seed=request["seed"], input_sha256=request["input_sha256"],
                   output_sha256=sha256(work / "output.mp4"), comparison_sha256=sha256(work / "comparison.mp4"),
                   tela_log_sha256=sha256(log), frame_counts=[336, 345, 345, 336])
     receipt = work / "receipt.json"
@@ -57,6 +52,22 @@ def execute(request, work: Path, artifact_root: Path, models: Path, checkpoint: 
     pending.write_text(json.dumps(result), encoding="utf-8")
     pending.replace(receipt)
     return result
+
+
+def render_evidence(log: Path, raw: Path):
+    # Only explicit runtime evidence may establish the executed window count.
+    counts = []
+    reported_output = False
+    path = re.escape(str(raw))
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if line.startswith("context_window "):
+                counts.extend(re.findall(r"\bwindows=(\d+)(?=\s|$)", line))
+            if re.search(rf"^clip i=\d+/\d+ .*?\bout={path}(?=\s|$)", line):
+                reported_output = True
+            elif re.search(rf"{path}(?=\s|$)", line) and re.search(r"(?i)\b(?:saved|wrote|written)\b", line):
+                reported_output = True
+    return {"window_counts": sorted({int(value) for value in counts}), "output_reported": reported_output}
 
 
 if __name__ == "__main__":

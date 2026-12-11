@@ -650,7 +650,7 @@ func (s *Server) submit(ctx context.Context, source string, p principal, toolNam
 		if s.MotionValidationProject == "" || projectID != s.MotionValidationProject {
 			return Task{}, false, http.StatusConflict, errors.New("RECIPE_NOT_READY: motion recipe unverified")
 		}
-		params["resolved_recipe"] = "hmt-14s-v1"
+		params["resolved_recipe"] = "hmt-14s-v2"
 	}
 	route, _ := params["route"].(string)
 	task, replayed, err := s.Ledger.CreateOrReplay(Task{
@@ -756,7 +756,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			report := map[string]any{
 				"canonical_tool": call.Name, "status": "unavailable", "gpu_verified": false,
 				"capability_status": "unverified", "can_submit": false, "blocked_reason": "RECIPE_NOT_READY", "reason": "RECIPE_NOT_READY",
-				"source_media": params["source_media"], "candidate_recipe": "hmt-14s-v1",
+				"source_media": params["source_media"], "candidate_recipe": "hmt-14s-v2",
 				"resolved_output": map[string]any{"width": 576, "height": 960, "frames": 336, "fps": 24, "audio_mode": params["audio_mode"]},
 			}
 			if projectID == s.MotionValidationProject && projectID != "" {
@@ -764,7 +764,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				report["can_submit"] = true
 				delete(report, "blocked_reason")
 				report["capability_status"] = "candidate"
-				report["resolved_recipe"] = "hmt-14s-v1"
+				report["resolved_recipe"] = "hmt-14s-v2"
 				delete(report, "reason")
 			}
 			writeMCPToolResult(w, http.StatusOK, rpc.ID, report, false)

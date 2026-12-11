@@ -13,7 +13,7 @@ COPY src/ ./src/
 COPY --from=lease-fence fence.py ./src/h3_character_swap/fence.py
 ENV PATH="/opt/tela/bin:$PATH" PYTHONPATH=/opt/motion/src \
     VIDEO_GPU_GRANT_POLICY=enforce VIDEO_ARTIFACT_ROOT=/data/projects/video \
-    MOTION_MODEL_ROOT=/models/MiniMax-H3/motion-transfer/hmt-14s-v1 MOTION_TASK_ROOT=/data/projects/motion-transfer/tasks \
-    MOTION_CHECKPOINT=minimax-h3-ref2va-int4.safetensors MOTION_LORA=pika_h3_flex_ref2va_v1_bf16.safetensors
+    MOTION_MODEL_ROOT=/models/MiniMax-H3/motion-transfer/hmt-14s-v2 MOTION_TASK_ROOT=/data/projects/motion-transfer/tasks \
+    MOTION_CHECKPOINT=minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors MOTION_LORA=pika_h3_flex_ref2va_v1_bf16.safetensors
 EXPOSE 8000
 ENTRYPOINT ["tini", "-g", "--", "python", "-m", "h3_motion_transfer"]

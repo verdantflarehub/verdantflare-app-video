@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"sync"
 	"time"
@@ -74,6 +75,19 @@ func Digest(tool string, params map[string]any) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// MatchesSubmission keeps retries bound to the recipe selected on first submission.
+func (cur Task) MatchesSubmission(t Task) bool {
+	if cur.ParamsDigest == t.ParamsDigest {
+		return true
+	}
+	if cur.Tool != "h3motion.transfer" || cur.Tool != t.Tool || cur.Params["resolved_recipe"] != "hmt-14s-v1" || t.Params["resolved_recipe"] != "hmt-14s-v2" {
+		return false
+	}
+	params := maps.Clone(t.Params)
+	params["resolved_recipe"] = cur.Params["resolved_recipe"]
+	return cur.ParamsDigest == Digest(t.Tool, params)
+}
+
 // TaskLedger is the unified task ledger shared by UI trial runs, MCP calls and
 // the cluster runner. Ledger is the in-process implementation used by unit
 // tests and installations without a database; internal/pgledger persists the
@@ -117,7 +131,7 @@ func (l *Ledger) CreateOrReplay(t Task) (Task, bool, error) {
 		for _, id := range l.order {
 			cur := l.tasks[id]
 			if cur.OrganizationID == t.OrganizationID && cur.ProjectID == t.ProjectID && cur.IdempotencyKey == t.IdempotencyKey {
-				if cur.ParamsDigest != t.ParamsDigest {
+				if !cur.MatchesSubmission(t) {
 					return Task{}, false, ErrIdempotencyConflict
 				}
 				return clone(cur), true, nil

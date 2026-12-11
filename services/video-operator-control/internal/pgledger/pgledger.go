@@ -211,7 +211,7 @@ func (l *Ledger) findByKey(ctx context.Context, t operator.Task) (operator.Task,
 }
 
 func replay(cur, t operator.Task) (operator.Task, bool, error) {
-	if cur.ParamsDigest != t.ParamsDigest {
+	if !cur.MatchesSubmission(t) {
 		return operator.Task{}, false, operator.ErrIdempotencyConflict
 	}
 	return cur, true, nil
