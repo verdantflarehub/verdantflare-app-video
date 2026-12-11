@@ -522,7 +522,7 @@ func SingleStagePlanner(w engine.Workload) cluster.Planner {
 
 // All returns every operator profile served by this source tree.
 func All() []operator.Profile {
-	return []operator.Profile{EngineClusterProfile(), LipSyncProfile(), CharSwapProfile()}
+	return []operator.Profile{EngineClusterProfile(), LipSyncProfile(), CharSwapProfile(), MotionTransferProfile()}
 }
 
 // ByAppID returns one profile.

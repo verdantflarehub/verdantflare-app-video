@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -311,5 +312,206 @@ func TestStudioRoutesDisabledWithoutHandler(t *testing.T) {
 	srv, _ := newServer(p, profiles.SingleStagePlanner(p.Workloads[0]), &stopped)
 	if w := do(srv, "GET", dashboard.DeclarationPath, "", nil); w.Code != http.StatusNotFound {
 		t.Fatalf("no studio handler: %d", w.Code)
+	}
+}
+
+type allowProject struct{}
+
+func (allowProject) VerifyProject(context.Context, string, string, string) error { return nil }
+
+func TestMotionPreflightIsReadOnly(t *testing.T) {
+	stopped := false
+	p := profiles.MotionTransferProfile()
+	srv, j := newServer(p, profiles.SingleStagePlanner(p.Workloads[0]), &stopped)
+	srv.ProjectACL = allowProject{}
+	srv.VerifyInput = func(string, string, string) (string, error) { return strings.Repeat("a", 64), nil }
+	srv.ProbeMotion = func(context.Context, string, string) (map[string]any, error) {
+		return map[string]any{"frames": 336}, nil
+	}
+	args := map[string]any{"project_id": "project-a", "source_artifact_id": "dance", "character_image_artifact_id": "shuning"}
+	w := do(srv, "POST", "/mcp", mcpCall("h3motion.preflight", args), user)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "RECIPE_NOT_READY") {
+		t.Fatalf("unexpected response %d %s", w.Code, w.Body)
+	}
+	w = do(srv, "POST", "/mcp", mcpCall("h3motion.transfer", args), user)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "RECIPE_NOT_READY") {
+		t.Fatal(w.Body)
+	}
+	verify := srv.VerifyInput
+	srv.VerifyInput = func(string, string, string) (string, error) {
+		return "", errors.New("NOT_FOUND: input artifact unavailable in this project")
+	}
+	for _, action := range []string{"h3motion.preflight", "h3motion.transfer"} {
+		w = do(srv, "POST", "/mcp", mcpCall(action, args), user)
+		if w.Code != http.StatusNotFound {
+			t.Fatal(action, w.Body)
+		}
+	}
+	srv.VerifyInput = verify
+	srv.ProbeMotion = func(context.Context, string, string) (map[string]any, error) {
+		return nil, errors.New("INVALID_ARGUMENT: expected 24 fps CFR")
+	}
+	for _, action := range []string{"h3motion.preflight", "h3motion.transfer"} {
+		w = do(srv, "POST", "/mcp", mcpCall(action, args), user)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "24 fps") {
+			t.Fatal(action, w.Body)
+		}
+	}
+	delete(args, "character_image_artifact_id")
+	w = do(srv, "POST", "/mcp", mcpCall("h3motion.preflight", args), user)
+	if w.Code != http.StatusBadRequest {
+		t.Fatal(w.Body)
+	}
+	var tasks struct{ Items []operator.Task }
+	err := json.Unmarshal(do(srv, "GET", "/api/v1/tasks", "", user).Body.Bytes(), &tasks)
+	if err != nil || len(tasks.Items) != 0 || len(j.Snapshot()) != 0 {
+		t.Fatal(tasks, j.Snapshot(), err)
+	}
+}
+
+func TestMotionReadsUseOriginalProjectAndTask(t *testing.T) {
+	p := profiles.MotionTransferProfile()
+	stopped := false
+	srv, j := newServer(p, profiles.SingleStagePlanner(p.Workloads[0]), &stopped)
+	srv.ProjectACL = allowProject{}
+	task, _, err := srv.Ledger.CreateOrReplay(operator.Task{ProjectID: "project-a", OrganizationID: "org-1", Tool: "h3motion.transfer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = srv.Ledger.Update(task.TaskID, func(t *operator.Task) {
+		t.Status = "succeeded"
+		t.OutputArtifact = "result-a"
+		t.StageOutputs = map[string]any{"comparison_artifact_id": "comparison-a"}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"h3motion.status", "h3motion.result", "h3motion.preview"} {
+		args := map[string]any{"task_id": task.TaskID}
+		w := do(srv, "POST", "/mcp", mcpCall(name, args), user)
+		var envelope struct {
+			Result struct {
+				Structured map[string]any `json:"structuredContent"`
+			}
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
+			t.Fatal(err)
+		}
+		got := envelope.Result.Structured
+		if w.Code != http.StatusOK || got["task_id"] != task.TaskID || got["comparison_artifact_id"] != "comparison-a" || got["output_artifact_id"] != "result-a" {
+			t.Fatal(name, got)
+		}
+		args["project_id"] = "project-b"
+		w = do(srv, "POST", "/mcp", mcpCall(name, args), user)
+		if w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), "comparison-a") {
+			t.Fatal(name, w.Body)
+		}
+	}
+	if len(j.Snapshot()) != 0 {
+		t.Fatal(j.Snapshot())
+	}
+}
+
+func TestMotionCancellationOnOriginalTask(t *testing.T) {
+	p := profiles.MotionTransferProfile()
+	stopped := false
+	srv, _ := newServer(p, profiles.SingleStagePlanner(p.Workloads[0]), &stopped)
+	srv.ProjectACL = allowProject{}
+	for _, initial := range []string{"queued", "running", "succeeded"} {
+		t.Run(initial, func(t *testing.T) {
+			task, _, err := srv.Ledger.CreateOrReplay(operator.Task{Tool: "h3motion.transfer", ProjectID: "project-a", OrganizationID: "org-1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = srv.Ledger.Update(task.TaskID, func(task *operator.Task) { task.Status = initial })
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 2; i++ {
+				w := do(srv, "POST", "/mcp", mcpCall("h3motion.cancel", map[string]any{"task_id": task.TaskID}), user)
+				if w.Code != http.StatusOK {
+					t.Fatal(w.Body)
+				}
+			}
+			got, err := srv.Ledger.Get("org-1", task.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := initial
+			if initial == "queued" {
+				want = "cancelled"
+			}
+			if got.Status != want || got.CancelRequested != (initial != "succeeded") {
+				t.Fatal(got)
+			}
+			if got.CancelRequested && got.Version != 1 {
+				t.Fatal("duplicate cancellation changed the version", got)
+			}
+		})
+	}
+}
+
+func TestMotionValidationProjectAdmission(t *testing.T) {
+	p := profiles.MotionTransferProfile()
+	stopped := false
+	srv, j := newServer(p, profiles.SingleStagePlanner(p.Workloads[0]), &stopped)
+	srv.Exec = nil
+	srv.ProjectACL = allowProject{}
+	srv.VerifyInput = func(string, string, string) (string, error) { return strings.Repeat("a", 64), nil }
+	srv.ProbeMotion = func(context.Context, string, string) (map[string]any, error) {
+		return map[string]any{"frames": 336}, nil
+	}
+	srv.MotionValidationProject = "validation-project"
+	args := map[string]any{"project_id": "other-project", "source_artifact_id": "dance", "character_image_artifact_id": "shuning", "request_id": "first"}
+	w := do(srv, "POST", "/mcp", mcpCall("h3motion.preflight", args), user)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"can_submit":false`) || !strings.Contains(w.Body.String(), `"blocked_reason":"RECIPE_NOT_READY"`) {
+		t.Fatal(w.Body)
+	}
+	w = do(srv, "POST", "/mcp", mcpCall("h3motion.transfer", args), user)
+	if w.Code != http.StatusConflict {
+		t.Fatal(w.Body)
+	}
+	args["project_id"] = srv.MotionValidationProject
+	w = do(srv, "POST", "/mcp", mcpCall("h3motion.preflight", args), user)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "validation_only") || !strings.Contains(w.Body.String(), `"can_submit":true`) || !strings.Contains(w.Body.String(), `"gpu_verified":false`) {
+		t.Fatal(w.Body)
+	}
+	w = do(srv, "POST", "/mcp", mcpCall("h3motion.transfer", args), user)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "queued") || !strings.Contains(w.Body.String(), "hmt-") {
+		t.Fatal(w.Body)
+	}
+	if len(j.Snapshot()) != 0 {
+		t.Fatal("preflight or queued-only submission started work")
+	}
+}
+
+func TestMotionDashboardTaskScopeAndCancellation(t *testing.T) {
+	p := profiles.MotionTransferProfile()
+	stopped := false
+	s, _ := newServer(p, profiles.SingleStagePlanner(p.Workloads[0]), &stopped)
+	s.ProjectACL = allowProject{}
+	task, _, err := s.Ledger.CreateOrReplay(operator.Task{OrganizationID: "org-1", ProjectID: "prj", Tool: "h3motion.transfer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.Ledger.Update(task.TaskID, func(row *operator.Task) { row.Status = "running" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers := map[string]string{"X-User-Id": "u1", "X-Organization-Id": "org-1", "X-Project-Id": "another"}
+	path := "/api/v1/tasks/" + task.TaskID
+	if got := do(s, "POST", path+"/cancel", "", headers); got.Code != http.StatusNotFound {
+		t.Fatal(got.Code)
+	}
+	if got := do(s, "GET", path, "", headers); got.Code != http.StatusNotFound {
+		t.Fatal(got.Code)
+	}
+	headers["X-Project-Id"] = "prj"
+	if got := do(s, "POST", path+"/cancel", "", headers); got.Code != http.StatusOK {
+		t.Fatal(got.Code, got.Body)
+	}
+	current, err := s.Ledger.Get("org-1", task.TaskID)
+	if err != nil || !current.CancelRequested || current.Status != "running" {
+		t.Fatal(current, err)
 	}
 }

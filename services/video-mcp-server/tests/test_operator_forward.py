@@ -22,6 +22,7 @@ from app.delivery import CALLER
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 ENV = {
+    "H3_MOTION_TRANSFER_OPERATOR_MCP_URL": "http://h3-motion-control:8080/mcp",
     "VIDEO_ENGINE_CLUSTER_MCP_URL": "http://video-engine-cluster-control:8080/mcp",
     "VIDEO_LIPSYNC_OPERATOR_MCP_URL": "http://video-lipsync-control:8080/mcp",
     "H3_CHARSWAP_OPERATOR_MCP_URL": "http://h3-charswap-control:8080/mcp",
@@ -190,6 +191,38 @@ class OperatorForwardTests(unittest.TestCase):
         self.assertEqual((out["task_id"], out["canonical_tool"]), ("vec-20261209000000-0007", "videoh3.status"))
         out = server.video_lipsync_status("vls-20261209000000-0001").structured_content
         self.assertEqual(out["canonical_tool"], "videolipsync.status")
+
+    def test_motion_task_reads_use_original_task(self):
+        for query, tool in ((server.video_result, "h3motion.result"),
+                            (server.video_motion_transfer_preview, "h3motion.preview")):
+            with self.subTest(tool=tool):
+                out = query("hmt-original").structured_content
+                params = self.payload()["params"]
+                self.assertEqual(params["name"], tool)
+                self.assertEqual(params["arguments"]["task_id"], "hmt-original")
+                self.assertNotIn("request_id", params["arguments"])
+                self.assertEqual(out["video_task_id"], "hmt-original")
+        self.assert_no_local_execution()
+
+    def test_explicit_motion_preflight_with_character_image(self):
+        for selector in ("operation", "route", "mode"):
+            with self.subTest(selector=selector):
+                server.video_preflight(project_id="project-a", **{selector: "motion_transfer"},
+                                       source_artifact_id="dance", character_image_artifact_id="shuning")
+                params = self.payload()["params"]
+                self.assertEqual(params["name"], "h3motion.preflight")
+                self.assertEqual(params["arguments"]["character_image_artifact_id"], "shuning")
+                self.assertNotIn("request_id", params["arguments"])
+        self.assert_no_local_execution()
+
+    def test_motion_transfer_uses_independent_operator(self):
+        operator_forward.forward("video.motion_transfer", {"source_artifact_id": "source"},
+                                 project_id="project-a", idempotency_key="motion-1")
+        request = self.requests[-1]
+        self.assertEqual(request.url.host, "h3-motion-control")
+        self.assertEqual(json.loads(request.content)["params"]["name"], "h3motion.transfer")
+        self.assertEqual(operator_forward.operator_for_task("hmt-example"), operator_forward.MOTION_TRANSFER)
+        self.assertEqual(operator_forward.operator_for_task("hcs-example"), operator_forward.CHARSWAP)
 
     def test_capabilities_point_at_operator_tools(self):
         caps = operator_forward.capabilities()

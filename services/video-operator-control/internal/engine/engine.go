@@ -9,12 +9,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,6 +52,7 @@ type Workload struct {
 
 // Identity is the runtime identity an engine reports on /health.
 type Identity struct {
+	ModelError      string   `json:"-"`
 	Ready           bool     `json:"ready"`
 	PodUID          string   `json:"pod_uid"`
 	ContainerID     string   `json:"container_id"`
@@ -79,7 +82,7 @@ func (r StageResult) Terminal() bool {
 type Client interface {
 	Health(ctx context.Context, w Workload) (Identity, error)
 	Submit(ctx context.Context, w Workload, taskID string, payload map[string]any, grant map[string]string) error
-	Poll(ctx context.Context, w Workload, taskID string) (StageResult, error)
+	Poll(ctx context.Context, w Workload, taskID, projectID string) (StageResult, error)
 	ReclaimProof(ctx context.Context, w Workload, l lease.Lease) (map[string]any, int64, error)
 }
 
@@ -179,9 +182,10 @@ func (c *HTTPClient) call(ctx context.Context, method, url string, body any, hea
 
 func (c *HTTPClient) Health(ctx context.Context, w Workload) (Identity, error) {
 	var body struct {
-		Ready    *bool    `json:"ready"`
-		Status   string   `json:"status"`
-		Identity Identity `json:"runtime_identity"`
+		ModelError string   `json:"model_error"`
+		Ready      *bool    `json:"ready"`
+		Status     string   `json:"status"`
+		Identity   Identity `json:"runtime_identity"`
 	}
 	if err := c.call(ctx, http.MethodGet, strings.TrimRight(w.URL, "/")+"/health", nil, auth(w, nil), &body); err != nil {
 		return Identity{}, err
@@ -190,6 +194,9 @@ func (c *HTTPClient) Health(ctx context.Context, w Workload) (Identity, error) {
 		body.Identity.Ready = *body.Ready
 	} else {
 		body.Identity.Ready = strings.EqualFold(body.Status, "ok") || body.Identity.PodUID != ""
+	}
+	if w.StageID == "motion_transfer" {
+		body.Identity.ModelError = body.ModelError
 	}
 	return body.Identity, nil
 }
@@ -310,6 +317,33 @@ func asStr(v any) string {
 func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload map[string]any) (map[string]any, string, error) {
 	proj := asStr(payload["project_id"])
 	switch w.Endpoint {
+	case "motion-transfer":
+		if proj == "" {
+			return nil, "", fmt.Errorf("project ID required for motion transfer")
+		}
+		body := map[string]any{"idempotency_key": engineKey, "project_id": proj}
+		for _, field := range []string{"prompt", "seed", "audio_mode", "quality_preset", "environment_mode"} {
+			body[field] = payload[field]
+		}
+		admitted, _ := payload["input_sha256"].(map[string]any)
+		digests := map[string]string{}
+		for _, ref := range []struct{ field, kind string }{{"source_artifact_id", "video"}, {"character_image_artifact_id", "image"}, {"environment_image_artifact_id", "image"}} {
+			id := asStr(payload[ref.field])
+			if ref.field == "environment_image_artifact_id" && id == "" {
+				continue
+			}
+			digest, err := c.VerifyInputDigest(proj, id, ref.kind)
+			if err != nil {
+				return nil, "", err
+			}
+			if admitted[ref.field] != digest {
+				return nil, "", fmt.Errorf("INVALID_ARGUMENT: %s content changed after admission", ref.field)
+			}
+			body[ref.field] = id
+			digests[ref.field] = digest
+		}
+		body["input_sha256"] = digests
+		return body, proj, nil
 	case "videos":
 		secs := asInt(payload["duration_seconds"], 5)
 		if secs < 4 {
@@ -518,15 +552,35 @@ func (c *HTTPClient) downloadContent(ctx context.Context, w Workload, remoteID s
 	return io.ReadAll(io.LimitReader(resp.Body, 512<<20))
 }
 
-func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID string) (StageResult, error) {
+// Cancel requests termination of the original motion stage. Poll confirms settlement.
+func (c *HTTPClient) Cancel(ctx context.Context, w Workload, stageTask string) error {
+	if w.StageID != "motion_transfer" {
+		return fmt.Errorf("cancel unsupported for %s", w.StageID)
+	}
+	remoteID := deterministicVideoTaskKey(stageTask)
+	c.mu.Lock()
+	if tr := c.tracked[stageTask]; tr != nil {
+		remoteID = tr.remoteID
+	}
+	c.mu.Unlock()
+	var response map[string]any
+	return c.call(ctx, http.MethodPost, strings.TrimRight(w.URL, "/")+"/v1/"+w.Endpoint+"/"+url.PathEscape(remoteID)+"/cancel", nil, auth(w, nil), &response)
+}
+
+func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID string) (StageResult, error) {
 	c.mu.Lock()
 	tr := c.tracked[taskID]
 	c.mu.Unlock()
 	remoteID := deterministicVideoTaskKey(taskID)
-	proj := "default"
+	proj := projectID
+	if strings.TrimSpace(proj) == "" {
+		return StageResult{}, fmt.Errorf("project ID required to poll stage")
+	}
 	if tr != nil {
 		remoteID = tr.remoteID
-		proj = tr.projectID
+		if tr.projectID != "" && tr.projectID != projectID {
+			return StageResult{}, fmt.Errorf("stage project mismatch")
+		}
 	}
 	var raw map[string]any
 	if err := c.call(ctx, http.MethodGet, strings.TrimRight(w.URL, "/")+"/v1/"+w.Endpoint+"/"+remoteID, nil, auth(w, nil), &raw); err != nil {
@@ -560,6 +614,32 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID string) (Stage
 		ArtifactID:    asStr(raw["artifact_id"]),
 		WorkerSettled: settled || st == "succeeded" || st == "failed" || st == "cancelled",
 		ErrorCode:     errCode,
+	}
+	if w.StageID == "motion_transfer" {
+		res.WorkerSettled = settled
+		if st == "succeeded" {
+			if !settled {
+				return StageResult{Status: "collecting"}, nil
+			}
+			for _, file := range []struct{ role, endpoint string }{{"output", "content"}, {"comparison", "preview"}} {
+				saved, err := c.collectMotionFile(ctx, w, proj, taskID, remoteID, file.role, file.endpoint, asStr(raw[file.role+"_sha256"]))
+				if errors.Is(err, errMotionDigest) {
+					return StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "ARTIFACT_DIGEST_MISMATCH"}, nil
+				}
+				if err != nil {
+					return StageResult{}, err
+				}
+				if res.Output == nil {
+					res.Output = map[string]any{}
+				}
+				res.Output[file.role+"_artifact_id"] = saved.ArtifactID
+				res.Output[file.role+"_sha256"] = saved.SHA256
+				if file.role == "output" {
+					res.ArtifactID = saved.ArtifactID
+				}
+			}
+		}
+		return res, nil
 	}
 	if st == "succeeded" && res.ArtifactID == "" {
 		mp4, dlErr := c.downloadContent(ctx, w, remoteID)

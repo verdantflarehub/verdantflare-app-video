@@ -565,6 +565,33 @@ def _submit_regenerate_2k(
     return {**res, **naming}
 
 
+@mcp.tool(name="video.motion_transfer")
+@tool_errors
+def video_motion_transfer(project_id: str, idempotency_key: str, source_artifact_id: str,
+                          character_image_artifact_id: str, prompt: str = "",
+                          environment_mode: str = "model_default", environment_image_artifact_id: str | None = None,
+                          audio_mode: str = "preserve_source", quality_preset: str = "standard",
+                          seed: int = 7) -> types.CallToolResult:
+    """Transfer the motion in a project video to the target character."""
+    authorize(executor.client, project_id)
+    arguments = {"source_artifact_id": source_artifact_id, "character_image_artifact_id": character_image_artifact_id,
+                 "environment_mode": environment_mode, "prompt": prompt, "audio_mode": audio_mode,
+                 "quality_preset": quality_preset, "seed": seed}
+    if environment_image_artifact_id is not None:
+        arguments["environment_image_artifact_id"] = environment_image_artifact_id
+    return _result(operator_forward.forward("video.motion_transfer", arguments, project_id=project_id,
+                                            idempotency_key=idempotency_key))
+
+
+@mcp.tool(name="video.motion_transfer.preview")
+@tool_errors
+def video_motion_transfer_preview(video_task_id: str) -> types.CallToolResult:
+    """Read the comparison artifact of an existing motion-transfer task."""
+    if operator_forward.operator_for_task(video_task_id) != operator_forward.MOTION_TRANSFER:
+        raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
+    return _result(operator_forward.status(video_task_id, action="preview"))
+
+
 @mcp.tool(name="video.character_swap")
 @mcp.tool(name="video.character_swap.generate")
 @tool_errors
@@ -855,11 +882,11 @@ def _forward_h3_generation(alias: str, *, model: str | None = None, route: str |
     return _result(forwarded)
 
 
-def _operator_task(task_id: str) -> types.CallToolResult | None:
+def _operator_task(task_id: str, action: str = "status") -> types.CallToolResult | None:
     """Status/result of a task that lives in an operator ledger (vec-/vls-/hcs- ids)."""
     if not operator_forward.operator_for_task(task_id or ""):
         return None
-    return _result(operator_forward.status(task_id))
+    return _result(operator_forward.status(task_id, action=action))
 
 
 @mcp.tool(name="video.capabilities")
@@ -955,8 +982,19 @@ def video_preflight(project_id: str, prompt: str = "",
                     audio_artifact_id: str | None = None,
                     inference_steps: int = 20,
                     guidance_scale: float = 1.5,
-                    audio_mix_mode: str = "driver_wav") -> types.CallToolResult:
+                    audio_mix_mode: str = "driver_wav", operation: str | None = None,
+                    environment_mode: str = "model_default", environment_image_artifact_id: str | None = None,
+                    audio_mode: str = "preserve_source", quality_preset: str = "standard") -> types.CallToolResult:
     """Validate exact media and parameters and read the selected channel's real pricing and admission."""
+    if "motion_transfer" in (operation, route, mode):
+        authorize(executor.client, project_id)
+        if image_guides is not None:
+            raise ValueError("image_guides_require_h3_fasth3")
+        return _result(operator_forward.motion_preflight({
+            "source_artifact_id": source_artifact_id, "character_image_artifact_id": character_image_artifact_id,
+            "environment_mode": environment_mode, "environment_image_artifact_id": environment_image_artifact_id,
+            "audio_mode": audio_mode, "quality_preset": quality_preset, "prompt": prompt, "seed": seed,
+        }, project_id=project_id))
     if image_guides is not None and (
         source_artifact_id is not None or character_image_artifact_id is not None
         or route in {"character_swap", "regenerate_2k", "lipsync"}
@@ -1249,6 +1287,8 @@ def video_cancel(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
     tid = video_task_id or task_id
     if not tid:
         return _result({"error": "task_id is required"})
+    if operator_forward.operator_for_task(tid) == operator_forward.MOTION_TRANSFER:
+        return _result(operator_forward.status(tid, action="cancel"))
     t_store = _active_tasks()
     existing = t_store.get(tid)
     if _is_task_nsfw(existing):
@@ -1324,7 +1364,7 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
     tid = video_task_id or task_id
     if not tid:
         return _result({"error": "task_id is required"})
-    if (forwarded := _operator_task(tid)) is not None:
+    if (forwarded := _operator_task(tid, "result")) is not None:
         return forwarded
     t_store = _active_tasks()
     a_store = _active_artifacts()

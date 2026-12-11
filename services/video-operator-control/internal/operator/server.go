@@ -28,6 +28,10 @@ import (
 
 // ToolSpec declares one MCP tool owned by the operator.
 type ToolSpec struct {
+	TaskCancel  bool
+	TaskRead    bool
+	InputKinds  map[string]string
+	Preflight   bool
 	Name        string
 	Description string
 	InputSchema map[string]any
@@ -37,7 +41,8 @@ type ToolSpec struct {
 
 // Profile is the per-operator manifest.
 type Profile struct {
-	AppID string `json:"appId"`
+	ProjectScopedReads bool   `json:"-"`
+	AppID              string `json:"appId"`
 	// AppVersion is the Market appVersion the embedded Studio declaration is
 	// exported for (overridable at runtime with VF_APP_VERSION).
 	AppVersion string `json:"appVersion"`
@@ -133,6 +138,9 @@ func NewAppProjectVerifierFromEnv(getenv func(string) string) *AppProjectVerifie
 	}
 	tok := strings.TrimSpace(getenv("VIDEO_PROJECT_SERVICE_TOKEN"))
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}
+	if getenv("VF_APP_ID") == "video-minimax-h3-motion-transfer" {
+		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
 	if caPEM := strings.TrimSpace(getenv("VIDEO_PROJECT_CA_PEM")); caPEM != "" {
 		pool := x509.NewCertPool()
 		if pool.AppendCertsFromPEM([]byte(caPEM)) {
@@ -205,13 +213,16 @@ func (v *AppProjectVerifier) VerifyProject(ctx context.Context, userID, orgID, p
 
 // Server is the HTTP handler of one operator control plane.
 type Server struct {
-	Profile    Profile
-	Ledger     TaskLedger
-	Runtime    runtimeengine.Client
-	Exec       Executor
-	Controller WorkloadController
-	ProjectACL ProjectVerifier
-	IsStopped  func(ctx context.Context) bool
+	MotionValidationProject string
+	Profile                 Profile
+	Ledger                  TaskLedger
+	Runtime                 runtimeengine.Client
+	Exec                    Executor
+	Controller              WorkloadController
+	ProjectACL              ProjectVerifier
+	VerifyInput             func(project, artifactID, kind string) (string, error)
+	ProbeMotion             func(context.Context, string, string) (map[string]any, error)
+	IsStopped               func(ctx context.Context) bool
 	// Async runs Execute in a goroutine (production); tests may run inline.
 	Async bool
 	// Studio serves /studio/* (declaration, asset index, assets). Its Token is
@@ -432,6 +443,22 @@ func (s *Server) forwardEngineRead(w http.ResponseWriter, r *http.Request, sub, 
 
 // ---- task API (UI trial runs) ----
 
+func (s *Server) taskProjectAccess(ctx context.Context, p principal, project, requested string) (int, error) {
+	if !s.Profile.ProjectScopedReads {
+		return http.StatusOK, nil
+	}
+	if project == "" || (p.ProjectID != "" && p.ProjectID != project) || (requested != "" && requested != project) {
+		return http.StatusNotFound, errors.New("NOT_FOUND: task not found")
+	}
+	if s.ProjectACL == nil {
+		return http.StatusServiceUnavailable, errors.New("PROJECT_UNAVAILABLE: project verifier unavailable")
+	}
+	if err := s.ProjectACL.VerifyProject(ctx, p.UserID, p.OrgID, project); err != nil {
+		return http.StatusForbidden, errors.New("PERMISSION_DENIED: project access unavailable")
+	}
+	return http.StatusOK, nil
+}
+
 func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.principalOf(r)
 	if !ok {
@@ -441,6 +468,10 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/tasks"), "/")
 	switch {
 	case rest == "" && r.Method == http.MethodGet:
+		if code, err := s.taskProjectAccess(r.Context(), p, p.ProjectID, ""); err != nil {
+			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": s.Ledger.List(p.OrgID, p.ProjectID)})
 	case rest == "" && r.Method == http.MethodPost:
 		var req struct {
@@ -474,9 +505,31 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "NOT_FOUND", "task not found")
 			return
 		}
+		if code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, ""); err != nil {
+			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, t)
 	case strings.HasSuffix(rest, "/cancel") && r.Method == http.MethodPost:
 		id := strings.TrimSuffix(rest, "/cancel")
+		if s.Profile.ProjectScopedReads {
+			t, err := s.Ledger.Get(p.OrgID, id)
+			if err != nil {
+				writeErr(w, http.StatusNotFound, "NOT_FOUND", "task not found")
+				return
+			}
+			if code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, ""); err != nil {
+				writeErr(w, code, errCode(err), err.Error())
+				return
+			}
+			t, err = s.Ledger.Update(id, func(task *Task) { task.RequestCancellation() })
+			if err != nil {
+				writeErr(w, http.StatusServiceUnavailable, "LEDGER_UNAVAILABLE", "cancel intent could not be saved")
+				return
+			}
+			writeJSON(w, http.StatusOK, t)
+			return
+		}
 		t, err := s.cancel(p.OrgID, id)
 		if err != nil {
 			status := http.StatusNotFound
@@ -515,21 +568,24 @@ func (s *Server) cancel(orgID, id string) (Task, error) {
 	return t, nil
 }
 
-func (s *Server) submit(ctx context.Context, source string, p principal, toolName, idemKey string, args map[string]any) (Task, bool, int, error) {
+func (s *Server) validateInputs(ctx context.Context, p principal, toolName string, args map[string]any) (ToolSpec, string, map[string]any, string, int, error) {
 	if s.stopped(ctx) {
-		return Task{}, false, http.StatusConflict, errors.New("APP_STOPPED")
+		return ToolSpec{}, "", nil, "", http.StatusConflict, errors.New("APP_STOPPED")
 	}
 	tool, ok := s.Profile.tool(toolName)
 	if !ok {
-		return Task{}, false, http.StatusNotFound, errors.New("UNKNOWN_TOOL")
+		return ToolSpec{}, "", nil, "", http.StatusNotFound, errors.New("UNKNOWN_TOOL")
 	}
 	projectID, _ := args["project_id"].(string)
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
-		return Task{}, false, http.StatusBadRequest, errors.New("INVALID_ARGUMENT: project_id is required")
+		return ToolSpec{}, "", nil, "", http.StatusBadRequest, errors.New("INVALID_ARGUMENT: project_id is required")
 	}
 	if p.ProjectID != "" && p.ProjectID != projectID {
-		return Task{}, false, http.StatusForbidden, errors.New("PERMISSION_DENIED: project mismatch")
+		return ToolSpec{}, "", nil, "", http.StatusForbidden, errors.New("PERMISSION_DENIED: project mismatch")
+	}
+	if len(tool.InputKinds) > 0 && (s.ProjectACL == nil || s.VerifyInput == nil) {
+		return ToolSpec{}, "", nil, "", http.StatusServiceUnavailable, errors.New("PROJECT_UNAVAILABLE: input verifier unavailable")
 	}
 	if s.ProjectACL != nil {
 		if aclErr := s.ProjectACL.VerifyProject(ctx, p.UserID, p.OrgID, projectID); aclErr != nil {
@@ -540,12 +596,61 @@ func (s *Server) submit(ctx context.Context, source string, p principal, toolNam
 			case "PROJECT_UNAVAILABLE", "PROJECT_OPEN_FAILED":
 				st = http.StatusBadGateway
 			}
-			return Task{}, false, st, aclErr
+			return ToolSpec{}, "", nil, "", st, aclErr
 		}
+	}
+	if tool.TaskRead || tool.TaskCancel {
+		return ToolSpec{}, "", nil, "", http.StatusBadRequest, errors.New("INVALID_ARGUMENT: task query cannot submit")
 	}
 	params, input, err := tool.Normalize(args)
 	if err != nil {
-		return Task{}, false, http.StatusBadRequest, errors.New("INVALID_ARGUMENT: " + err.Error())
+		return ToolSpec{}, "", nil, "", http.StatusBadRequest, errors.New("INVALID_ARGUMENT: " + err.Error())
+	}
+	digests := map[string]any{}
+	for field, kind := range tool.InputKinds {
+		if id, present := params[field].(string); present {
+			digest, err := s.VerifyInput(projectID, id, kind)
+			if err != nil {
+				code := http.StatusBadRequest
+				if errCode(err) == "NOT_FOUND" {
+					code = http.StatusNotFound
+				}
+				return ToolSpec{}, "", nil, "", code, err
+			}
+			digests[field] = digest
+		}
+	}
+	if len(tool.InputKinds) > 0 {
+		params["input_sha256"] = digests
+		if s.ProbeMotion == nil {
+			return ToolSpec{}, "", nil, "", http.StatusServiceUnavailable, errors.New("PROBE_UNAVAILABLE")
+		}
+		media, err := s.ProbeMotion(ctx, projectID, input)
+		if err != nil {
+			code := http.StatusBadRequest
+			if errCode(err) == "PROBE_UNAVAILABLE" {
+				code = http.StatusServiceUnavailable
+			}
+			return ToolSpec{}, "", nil, "", code, err
+		}
+		params["source_media"] = media
+	}
+	return tool, projectID, params, input, http.StatusOK, nil
+}
+
+func (s *Server) submit(ctx context.Context, source string, p principal, toolName, idemKey string, args map[string]any) (Task, bool, int, error) {
+	tool, projectID, params, input, code, err := s.validateInputs(ctx, p, toolName, args)
+	if err != nil {
+		return Task{}, false, code, err
+	}
+	if tool.Preflight {
+		return Task{}, false, http.StatusBadRequest, errors.New("INVALID_ARGUMENT: preflight cannot create a task")
+	}
+	if len(tool.InputKinds) > 0 {
+		if s.MotionValidationProject == "" || projectID != s.MotionValidationProject {
+			return Task{}, false, http.StatusConflict, errors.New("RECIPE_NOT_READY: motion recipe unverified")
+		}
+		params["resolved_recipe"] = "hmt-14s-v1"
 	}
 	route, _ := params["route"].(string)
 	task, replayed, err := s.Ledger.CreateOrReplay(Task{
@@ -614,7 +719,8 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		if call.Arguments == nil {
 			call.Arguments = map[string]any{}
 		}
-		if call.Name == s.Profile.StatusTool {
+		spec, _ := s.Profile.tool(call.Name)
+		if call.Name == s.Profile.StatusTool || spec.TaskRead || spec.TaskCancel {
 			_ = s.stopped(r.Context())
 			id, _ := call.Arguments["task_id"].(string)
 			t, err := s.Ledger.Get(p.OrgID, id)
@@ -622,7 +728,46 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				writeMCPToolError(w, http.StatusNotFound, rpc.ID, "NOT_FOUND", "NOT_FOUND: task not found")
 				return
 			}
-			writeMCPToolResult(w, http.StatusOK, rpc.ID, publicTask(t), false)
+			requested, _ := call.Arguments["project_id"].(string)
+			if code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, requested); err != nil {
+				writeMCPToolError(w, code, rpc.ID, errCode(err), err.Error())
+				return
+			}
+			if spec.TaskCancel {
+				t, err = s.Ledger.Update(id, func(task *Task) { task.RequestCancellation() })
+				if err != nil {
+					writeMCPToolError(w, http.StatusServiceUnavailable, rpc.ID, "LEDGER_UNAVAILABLE", "cancel intent could not be saved")
+					return
+				}
+			}
+			out := publicTask(t)
+			if spec.TaskRead || spec.TaskCancel {
+				out["canonical_tool"] = call.Name
+			}
+			writeMCPToolResult(w, http.StatusOK, rpc.ID, out, false)
+			return
+		}
+		if tool, ok := s.Profile.tool(call.Name); ok && tool.Preflight {
+			_, projectID, params, _, code, err := s.validateInputs(r.Context(), p, call.Name, call.Arguments)
+			if err != nil {
+				writeMCPToolError(w, code, rpc.ID, errCode(err), err.Error())
+				return
+			}
+			report := map[string]any{
+				"canonical_tool": call.Name, "status": "unavailable", "gpu_verified": false,
+				"capability_status": "unverified", "can_submit": false, "blocked_reason": "RECIPE_NOT_READY", "reason": "RECIPE_NOT_READY",
+				"source_media": params["source_media"], "candidate_recipe": "hmt-14s-v1",
+				"resolved_output": map[string]any{"width": 576, "height": 960, "frames": 336, "fps": 24, "audio_mode": params["audio_mode"]},
+			}
+			if projectID == s.MotionValidationProject && projectID != "" {
+				report["status"] = "validation_only"
+				report["can_submit"] = true
+				delete(report, "blocked_reason")
+				report["capability_status"] = "candidate"
+				report["resolved_recipe"] = "hmt-14s-v1"
+				delete(report, "reason")
+			}
+			writeMCPToolResult(w, http.StatusOK, rpc.ID, report, false)
 			return
 		}
 		idem, _ := call.Arguments["request_id"].(string)
@@ -652,6 +797,13 @@ func publicTask(t Task) map[string]any {
 		"task_id": t.TaskID, "app_id": t.AppID, "canonical_tool": t.Tool, "status": t.Status, "stage": t.Stage,
 		"request_id": t.IdempotencyKey, "project_id": t.ProjectID, "created_at": t.CreatedAt, "updated_at": t.UpdatedAt,
 	}
+	if t.Tool == "h3motion.transfer" {
+		out["version"] = t.Version
+		out["cancel_requested"] = t.CancelRequested
+		if t.CancelRequested && !t.Terminal() {
+			out["stage"] = "cancelling"
+		}
+	}
 	if t.Route != "" {
 		out["route"] = t.Route
 	}
@@ -662,6 +814,9 @@ func publicTask(t Task) map[string]any {
 	}
 	if len(t.StageOutputs) > 0 {
 		out["stage_outputs"] = t.StageOutputs
+		if comparison, ok := t.StageOutputs["comparison_artifact_id"].(string); ok && comparison != "" {
+			out["comparison_artifact_id"] = comparison
+		}
 	}
 	if t.ErrorCode != "" {
 		out["error_code"] = t.ErrorCode

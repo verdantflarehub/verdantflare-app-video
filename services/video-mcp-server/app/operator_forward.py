@@ -22,7 +22,10 @@ ENGINE_CLUSTER = "video-engine-cluster"
 LIPSYNC = "video-lipsync"
 CHARSWAP = "video-minimax-h3-character-swap"
 
+MOTION_TRANSFER = "video-minimax-h3-motion-transfer"
+
 OPERATORS: dict[str, dict[str, str]] = {
+    MOTION_TRANSFER: {"env": "H3_MOTION_TRANSFER_OPERATOR_MCP_URL", "status_tool": "h3motion.status", "prefix": "hmt-"},
     ENGINE_CLUSTER: {"env": "VIDEO_ENGINE_CLUSTER_MCP_URL", "status_tool": "videoh3.status", "prefix": "vec-"},
     LIPSYNC: {"env": "VIDEO_LIPSYNC_OPERATOR_MCP_URL", "status_tool": "videolipsync.status", "prefix": "vls-"},
     CHARSWAP: {"env": "H3_CHARSWAP_OPERATOR_MCP_URL", "status_tool": "h3charswap.status", "prefix": "hcs-"},
@@ -37,6 +40,7 @@ OPERATOR_FOR_SERVICE: dict[str, str] = {
     "depth": ENGINE_CLUSTER,
     "lipsync": LIPSYNC,
     "character_swap": CHARSWAP,
+    "motion_transfer": MOTION_TRANSFER,
 }
 
 # Legacy alias -> canonical operator tool.
@@ -48,6 +52,7 @@ CANONICAL_TOOLS: dict[str, str] = {
     "video.depth": "videoh3.depth",
     "video.lipsync": "videolipsync.sync",
     "video.character_swap": "h3charswap.swap",
+    "video.motion_transfer": "h3motion.transfer",
 }
 
 _client: httpx.Client | None = None
@@ -85,7 +90,7 @@ def call_tool(app_id: str, tool: str, arguments: dict, *, project_id: str, idemp
     request_id = (idempotency_key or "").strip() or uuid.uuid4().hex
     args = {k: v for k, v in arguments.items() if v is not None}
     args["project_id"] = project_id
-    if not tool.endswith(".status"):
+    if not tool.endswith((".status", ".preflight", ".result", ".preview")):
         args["request_id"] = request_id
     headers = {
         "Content-Type": "application/json",
@@ -156,18 +161,27 @@ def _shape(status_code: int, body: dict, *, canonical_tool: str, app_id: str, al
 def forward(alias: str, arguments: dict, *, project_id: str, idempotency_key: str | None = None) -> dict:
     """Forward one legacy tool call; the caller must have authorized the project already."""
     canonical = CANONICAL_TOOLS[alias]
-    app_id = ENGINE_CLUSTER if canonical.startswith("videoh3.") else LIPSYNC if canonical.startswith("videolipsync.") else CHARSWAP
+    namespace = canonical.split(".", 1)[0]
+    app_id = next(owner for owner, spec in OPERATORS.items() if spec["status_tool"] == f"{namespace}.status")
     status_code, body = call_tool(app_id, canonical, arguments, project_id=project_id, idempotency_key=idempotency_key)
     # video.generate / video.create stay hub tools; the per-engine names are D4 aliases.
     return _shape(status_code, body, canonical_tool=canonical, app_id=app_id,
-                  alias=alias not in {"video.generate", "video.create"})
+                  alias=alias not in {"video.generate", "video.create", "video.motion_transfer"})
 
 
-def status(task_id: str, *, project_id: str = "") -> dict:
+def motion_preflight(arguments: dict, *, project_id: str) -> dict:
+    tool = "h3motion.preflight"
+    status_code, body = call_tool(MOTION_TRANSFER, tool, arguments, project_id=project_id)
+    return _shape(status_code, body, canonical_tool=tool, app_id=MOTION_TRANSFER, alias=False)
+
+
+def status(task_id: str, *, project_id: str = "", action: str = "status") -> dict:
     app_id = operator_for_task(task_id)
     if app_id is None:
         raise KeyError(task_id)
     tool = OPERATORS[app_id]["status_tool"]
+    if app_id == MOTION_TRANSFER and action in {"result", "preview", "cancel"}:
+        tool = f"h3motion.{action}"
     status_code, body = call_tool(app_id, tool, {"task_id": task_id}, project_id=project_id)
     return _shape(status_code, body, canonical_tool=tool, app_id=app_id, alias=False)
 
@@ -177,10 +191,10 @@ def capabilities() -> dict:
     out: dict[str, dict] = {}
     for app_id in OPERATORS:
         configured = bool(operator_url(app_id))
-        tools = sorted({t for a, t in CANONICAL_TOOLS.items() if (
-            (app_id == ENGINE_CLUSTER and t.startswith("videoh3."))
-            or (app_id == LIPSYNC and t.startswith("videolipsync."))
-            or (app_id == CHARSWAP and t.startswith("h3charswap.")))})
+        namespace = OPERATORS[app_id]["status_tool"].split(".", 1)[0]
+        tools = sorted({tool for tool in CANONICAL_TOOLS.values() if tool.startswith(f"{namespace}.")})
+        if app_id == MOTION_TRANSFER:
+            tools = sorted([*tools, "h3motion.preflight", "h3motion.cancel", "h3motion.status", "h3motion.result", "h3motion.preview"])
         aliases = sorted(a for a, t in CANONICAL_TOOLS.items() if t in tools)
         out[app_id] = {"configured": configured, "tools": tools, "aliases": aliases,
                        "services": sorted(s for s, owner in OPERATOR_FOR_SERVICE.items() if owner == app_id)}

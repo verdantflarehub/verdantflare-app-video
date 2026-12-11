@@ -132,6 +132,19 @@ func (r *Runner) Execute(ctx context.Context, taskID string) {
 	if err != nil || task.Status != "queued" {
 		return
 	}
+	if task.Tool == "h3motion.transfer" {
+		claimed := false
+		task, err = r.Ledger.Update(taskID, func(t *operator.Task) {
+			if t.Status == "queued" && !t.CancelRequested && t.Stage == "" {
+				claimed = true
+				t.Stage = "starting"
+				t.Version++
+			}
+		})
+		if err != nil || !claimed {
+			return
+		}
+	}
 	if r.IsStopped != nil && r.IsStopped(ctx) {
 		r.finish(taskID, fail("APP_STOPPED", "application is stopped"))
 		return
@@ -146,6 +159,16 @@ func (r *Runner) Execute(ctx context.Context, taskID string) {
 
 func (r *Runner) finish(taskID string, err error) {
 	_, _ = r.Ledger.Update(taskID, func(t *operator.Task) {
+		if t.Tool == "h3motion.transfer" {
+			if t.Terminal() {
+				return
+			}
+			t.Version++
+			if t.CancelRequested && (err == nil || errors.Is(err, errMotionCancelled)) {
+				t.Status, t.Stage = "cancelled", "cancelled"
+				return
+			}
+		}
 		if err == nil {
 			t.Status, t.Stage = "succeeded", "completed"
 			return
@@ -206,69 +229,11 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 			}
 			return nil
 		}
-		finish := func() {
-			r.trace(taskID, "release:"+cur.LeaseID)
+		err := r.releaseStage(ctx, taskID, cur, w, targetIdent, settled, cachedProof, cachedEpoch)
+		if err == nil {
 			held = false
 		}
-		podUID := firstCode(targetIdent.PodUID, cur.PodUID)
-		cid := firstCode(targetIdent.ContainerID, cur.ContainerID)
-		bootID := firstCode(targetIdent.BootID, cur.BootID)
-		if podUID == "" {
-			_, err := r.Leases.Release(ctx, cur, lease.ReleaseRequest{ReclaimMode: "abort_unstarted"})
-			var schedulerErr *lease.Error
-			if errors.As(err, &schedulerErr) && (schedulerErr.Status == 400 || schedulerErr.Status == 409) {
-				_, err = r.Leases.Release(ctx, cur, lease.ReleaseRequest{WorkerSettled: true})
-			}
-			if w.Name != "" {
-				_ = r.reclaimWorkload(ctx, taskID, w.Name, nil)
-			}
-			if err != nil {
-				return fail("LEASE_RELEASE_FAILED", "%v", err)
-			}
-			finish()
-			return nil
-		}
-		proof, epoch := cachedProof, cachedEpoch
-		if proof == nil && w.Name != "" {
-			proof, epoch, _ = r.Engines.ReclaimProof(ctx, w, cur)
-		}
-		var releaseErr error
-		if proof != nil {
-			// Live reclaim modes verify the supervisor in a running container.
-			_, releaseErr = r.Leases.Release(ctx, cur, lease.ReleaseRequest{PodUID: podUID, ContainerID: cid, BootID: bootID, WorkerSettled: true, ReclaimMode: w.ReclaimMode, ReclaimProof: proof, GPUEpoch: epoch})
-			if releaseErr == nil {
-				finish()
-				if w.Name != "" {
-					_ = r.reclaimWorkload(ctx, taskID, w.Name, nil)
-				}
-				return nil
-			}
-		}
-		// Without live proof, retire the container and use tombstone verification.
-		if w.Name != "" {
-			if err := r.reclaimWorkload(ctx, taskID, w.Name, &cur); err == nil {
-				settled = true
-			}
-		}
-		if releaseErr != nil {
-			fresh, err := r.Leases.Get(ctx, cur.LeaseID)
-			if err != nil {
-				return fail("LEASE_RELEASE_FAILED", "%v; refresh: %v", releaseErr, err)
-			}
-			if fresh.LeaseID != cur.LeaseID || fresh.FencingToken != cur.FencingToken {
-				return fail("LEASE_RELEASE_FAILED", "lease ownership changed during release")
-			}
-			cur = fresh
-			if cur.State == "released" || cur.State == "expired" {
-				finish()
-				return nil
-			}
-		}
-		if _, err := r.Leases.Release(ctx, cur, lease.ReleaseRequest{PodUID: podUID, ContainerID: cid, BootID: bootID, WorkerSettled: settled, ReclaimMode: "container_exited"}); err != nil {
-			return fail("LEASE_RELEASE_FAILED", "%v", err)
-		}
-		finish()
-		return nil
+		return err
 	}
 	for i, st := range stages {
 		w := st.Workload
@@ -285,7 +250,9 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 			held = true
 			if ident, err = r.warm(ctx, taskID, w, &cur); err != nil {
 				r.mark(w.Name, -1)
-				_ = release(w, ident, false, nil, 0)
+				if releaseErr := release(w, ident, false, nil, 0); releaseErr != nil {
+					return releaseErr
+				}
 				return err
 			}
 			if crossCard(cur, ident) {
@@ -392,14 +359,46 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 			payload["source_artifact_id"] = prevArtifact
 		}
 		stageTask := fmt.Sprintf("%s-s%d", taskID, i+1)
-		_, _ = r.Ledger.Update(taskID, func(t *operator.Task) { t.Status = "running"; t.LeaseID = cur.LeaseID })
+		_, err = r.Ledger.Update(taskID, func(t *operator.Task) { t.Status = "running"; t.LeaseID = cur.LeaseID })
+		if err != nil {
+			r.mark(w.Name, -1)
+			if releaseErr := release(w, ident, false, nil, 0); releaseErr != nil {
+				return releaseErr
+			}
+			return err
+		}
 		res, err := r.runEngine(ctx, taskID, w, stageTask, payload, &cur, ident)
 		r.mark(w.Name, -1)
 		if err != nil {
-			_ = release(w, ident, res.WorkerSettled, nil, 0)
+			if releaseErr := release(w, ident, res.WorkerSettled, nil, 0); releaseErr != nil {
+				return releaseErr
+			}
 			return err
 		}
 		prevArtifact = res.ArtifactID
+		if w.StageID == "motion_transfer" {
+			// Commit both roles and success while the lease is still held.
+			// An ambiguous database commit is retried against the same row.
+			for {
+				err = r.commitMotionResult(taskID, res)
+				if err == nil || errors.Is(err, errMotionCancelled) {
+					break
+				}
+				var permanent *taskError
+				if errors.As(err, &permanent) || ctx.Err() != nil {
+					break
+				}
+				if hb, beatErr := r.Leases.Heartbeat(ctx, cur); beatErr == nil && hb.LeaseID != "" {
+					cur = hb
+				}
+				r.sleep(r.poll())
+			}
+			if releaseErr := release(w, ident, res.WorkerSettled, nil, 0); releaseErr != nil {
+				r.trace(taskID, "release-failed:"+cur.LeaseID)
+				return releaseErr
+			}
+			return err
+		}
 		_, _ = r.Ledger.Update(taskID, func(t *operator.Task) {
 			if t.StageOutputs == nil {
 				t.StageOutputs = map[string]any{}
@@ -411,6 +410,114 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 		prevIdent = ident
 	}
 	return release(prev, prevIdent, true, nil, 0)
+}
+
+func (r *Runner) commitMotionResult(taskID string, res engine.StageResult) error {
+	comparison, _ := res.Output["comparison_artifact_id"].(string)
+	outputHash, _ := res.Output["output_sha256"].(string)
+	comparisonHash, _ := res.Output["comparison_sha256"].(string)
+	if res.ArtifactID == "" || comparison == "" || comparison == res.ArtifactID || outputHash == "" || comparisonHash == "" {
+		return fail("ENGINE_FAILED", "incomplete motion artifact receipt")
+	}
+	task, err := r.Ledger.Update(taskID, func(t *operator.Task) {
+		if t.Terminal() || t.CancelRequested {
+			return
+		}
+		t.StageOutputs = map[string]any{"motion_transfer": res.ArtifactID, "comparison_artifact_id": comparison,
+			"output_sha256": outputHash, "comparison_sha256": comparisonHash}
+		t.OutputArtifact = res.ArtifactID
+		t.Status, t.Stage = "succeeded", "completed"
+		t.Version++
+	})
+	if err != nil {
+		return err
+	}
+	if task.CancelRequested {
+		return errMotionCancelled
+	}
+	if task.Status != "succeeded" || task.OutputArtifact != res.ArtifactID || task.StageOutputs["comparison_artifact_id"] != comparison || task.StageOutputs["output_sha256"] != outputHash || task.StageOutputs["comparison_sha256"] != comparisonHash {
+		return fail("ENGINE_FAILED", "persisted motion receipt conflicts with worker result")
+	}
+	return nil
+}
+
+func (r *Runner) releaseStage(ctx context.Context, taskID string, cur lease.Lease, w engine.Workload, targetIdent engine.Identity, settled bool, cachedProof map[string]any, cachedEpoch int64) error {
+	finish := func() {
+		_, _ = r.Ledger.Update(taskID, func(t *operator.Task) {
+			t.Trace = append(t.Trace, "release:"+cur.LeaseID)
+			if w.StageID == "motion_transfer" && t.LeaseID == cur.LeaseID && t.Terminal() {
+				t.LeaseID = ""
+			}
+		})
+	}
+	podUID := firstCode(targetIdent.PodUID, cur.PodUID)
+	cid := firstCode(targetIdent.ContainerID, cur.ContainerID)
+	bootID := firstCode(targetIdent.BootID, cur.BootID)
+	if podUID == "" {
+		// A failed warm may already have created a pod before target binding.
+		// Keep the motion reservation until Runtime confirms scale-to-zero.
+		if w.StageID == "motion_transfer" {
+			if err := r.reclaimWorkload(ctx, taskID, w.Name, &cur); err != nil {
+				return err
+			}
+		}
+		_, err := r.Leases.Release(ctx, cur, lease.ReleaseRequest{ReclaimMode: "abort_unstarted"})
+		var schedulerErr *lease.Error
+		if errors.As(err, &schedulerErr) && (schedulerErr.Status == 400 || schedulerErr.Status == 409) {
+			_, err = r.Leases.Release(ctx, cur, lease.ReleaseRequest{WorkerSettled: true})
+		}
+		if w.Name != "" && w.StageID != "motion_transfer" {
+			_ = r.reclaimWorkload(ctx, taskID, w.Name, nil)
+		}
+		if err != nil {
+			return fail("LEASE_RELEASE_FAILED", "%v", err)
+		}
+		finish()
+		return nil
+	}
+	proof, epoch := cachedProof, cachedEpoch
+	if proof == nil && w.Name != "" {
+		proof, epoch, _ = r.Engines.ReclaimProof(ctx, w, cur)
+	}
+	var releaseErr error
+	if proof != nil {
+		// Live reclaim modes verify the supervisor in a running container.
+		_, releaseErr = r.Leases.Release(ctx, cur, lease.ReleaseRequest{PodUID: podUID, ContainerID: cid, BootID: bootID, WorkerSettled: true, ReclaimMode: w.ReclaimMode, ReclaimProof: proof, GPUEpoch: epoch})
+		if releaseErr == nil {
+			finish()
+			if w.Name != "" {
+				_ = r.reclaimWorkload(ctx, taskID, w.Name, nil)
+			}
+			return nil
+		}
+	}
+	// Without live proof, retire the container and use tombstone verification.
+	if w.Name != "" {
+		if err := r.reclaimWorkload(ctx, taskID, w.Name, &cur); err == nil {
+			settled = true
+		} else if w.StageID == "motion_transfer" {
+			return err
+		}
+	}
+	if releaseErr != nil {
+		fresh, err := r.Leases.Get(ctx, cur.LeaseID)
+		if err != nil {
+			return fail("LEASE_RELEASE_FAILED", "%v; refresh: %v", releaseErr, err)
+		}
+		if fresh.LeaseID != cur.LeaseID || fresh.FencingToken != cur.FencingToken {
+			return fail("LEASE_RELEASE_FAILED", "lease ownership changed during release")
+		}
+		cur = fresh
+		if cur.State == "released" || cur.State == "expired" {
+			finish()
+			return nil
+		}
+	}
+	if _, err := r.Leases.Release(ctx, cur, lease.ReleaseRequest{PodUID: podUID, ContainerID: cid, BootID: bootID, WorkerSettled: settled, ReclaimMode: "container_exited"}); err != nil {
+		return fail("LEASE_RELEASE_FAILED", "%v", err)
+	}
+	finish()
+	return nil
 }
 
 func crossCard(l lease.Lease, ident engine.Identity) bool {
@@ -456,6 +563,9 @@ func (r *Runner) transitionWithProof(ctx context.Context, taskID string, prev en
 }
 
 func (r *Runner) acquire(ctx context.Context, taskID string, w engine.Workload, candidates []string) (lease.Lease, error) {
+	if err := r.checkMotionCancellation(taskID, w); err != nil {
+		return lease.Lease{}, err
+	}
 	if r.IsStopped != nil && r.IsStopped(ctx) {
 		return lease.Lease{}, fail("APP_STOPPED", "application is stopped")
 	}
@@ -466,9 +576,21 @@ func (r *Runner) acquire(ctx context.Context, taskID string, w engine.Workload, 
 		return l, fail(firstCode(lease.CodeOf(err), "GPU_SCHEDULER_UNAVAILABLE"), "%v", err)
 	}
 	deadline := r.now().Add(dur(r.QueueTimeout, 20*time.Minute))
+	if w.StageID == "motion_transfer" {
+		if _, err := r.Ledger.Update(taskID, func(t *operator.Task) { t.LeaseID = l.LeaseID }); err != nil {
+			_, releaseErr := r.Leases.Release(ctx, l, lease.ReleaseRequest{ReclaimMode: "abort_unstarted"})
+			return l, errors.Join(err, releaseErr)
+		}
+	}
 	for !l.Granted() {
 		if l.Terminal() {
 			return l, fail("GPU_LEASE_LOST", "lease %s ended in %s", l.LeaseID, l.State)
+		}
+		if err := r.checkMotionCancellation(taskID, w); err != nil {
+			if _, releaseErr := r.Leases.Release(ctx, l, lease.ReleaseRequest{ReclaimMode: "abort_unstarted"}); releaseErr != nil {
+				return l, fail("LEASE_RELEASE_FAILED", "%v", releaseErr)
+			}
+			return l, err
 		}
 		_, _ = r.Ledger.Update(taskID, func(t *operator.Task) { t.Status = "queued"; t.Stage = "waiting_gpu" })
 		if !r.now().Before(deadline) {
@@ -487,6 +609,9 @@ func (r *Runner) acquire(ctx context.Context, taskID string, w engine.Workload, 
 // warm switches routes inside an exclusive group, then warms via Runtime and
 // waits until the engine reports ready with a concrete identity.
 func (r *Runner) warm(ctx context.Context, taskID string, w engine.Workload, l *lease.Lease) (engine.Identity, error) {
+	if err := r.checkMotionCancellation(taskID, w); err != nil {
+		return engine.Identity{}, err
+	}
 	if err := r.switchRoute(ctx, taskID, w); err != nil {
 		return engine.Identity{}, err
 	}
@@ -505,7 +630,16 @@ func (r *Runner) warm(ctx context.Context, taskID string, w engine.Workload, l *
 	}
 	deadline := r.now().Add(dur(r.ReadyTimeout, 15*time.Minute))
 	for {
+		if err := r.checkMotionCancellation(taskID, w); err != nil {
+			return engine.Identity{}, err
+		}
 		ident, err := r.Engines.Health(ctx, w)
+		if err == nil && w.StageID == "motion_transfer" {
+			switch ident.ModelError {
+			case "MODEL_WEIGHTS_MISSING", "MODEL_DIGEST_MISMATCH", "RECIPE_NOT_READY":
+				return engine.Identity{}, fail(ident.ModelError, "worker rejected the mounted model recipe")
+			}
+		}
 		if err == nil && ident.Ready && ident.PodUID != "" {
 			return ident, nil
 		}
@@ -541,11 +675,37 @@ func (r *Runner) switchRoute(ctx context.Context, taskID string, w engine.Worklo
 	return nil
 }
 
+var errMotionCancelled = errors.New("motion task cancelled")
+
+func (r *Runner) checkMotionCancellation(taskID string, w engine.Workload) error {
+	if w.StageID != "motion_transfer" {
+		return nil
+	}
+	t, err := r.Ledger.Get("", taskID)
+	if err == nil && t.CancelRequested {
+		return errMotionCancelled
+	}
+	return err
+}
+
 func (r *Runner) runEngine(ctx context.Context, taskID string, w engine.Workload, stageTask string, payload map[string]any, l *lease.Lease, ident engine.Identity) (engine.StageResult, error) {
+	if w.StageID == "motion_transfer" {
+		task, err := r.Ledger.Get("", taskID)
+		if err != nil {
+			return engine.StageResult{WorkerSettled: true}, err
+		}
+		if task.CancelRequested {
+			return engine.StageResult{WorkerSettled: true}, errMotionCancelled
+		}
+	}
 	if err := r.Engines.Submit(ctx, w, stageTask, payload, l.GrantHeadersWithIdentity(r.AppID, taskID, ident.PodUID, ident.ContainerID, ident.BootID)); err != nil {
 		return engine.StageResult{WorkerSettled: true}, fail("RUNTIME_REJECTED", "%v", err)
 	}
 	r.trace(taskID, "submit:"+w.Name)
+	return r.pollEngine(ctx, taskID, w, stageTask, l)
+}
+
+func (r *Runner) pollEngine(ctx context.Context, taskID string, w engine.Workload, stageTask string, l *lease.Lease) (engine.StageResult, error) {
 	// Poll may synchronously download a large artifact. Serialize renewals and
 	// join the background worker before the caller transitions or releases l.
 	var leaseMu sync.Mutex
@@ -574,9 +734,33 @@ func (r *Runner) runEngine(ctx context.Context, taskID string, w engine.Workload
 		}()
 		defer func() { cancel(); <-done }()
 	}
+	task, err := r.Ledger.Get("", taskID)
+	if err != nil {
+		return engine.StageResult{}, err
+	}
 	deadline := r.now().Add(dur(r.StageTimeout, 2*time.Hour))
 	for {
-		res, err := r.Engines.Poll(ctx, w, stageTask)
+		if err := ctx.Err(); err != nil {
+			return engine.StageResult{}, err
+		}
+		if w.StageID == "motion_transfer" {
+			task, err := r.Ledger.Get("", taskID)
+			if err == nil && task.CancelRequested {
+				if canceller, ok := r.Engines.(interface {
+					Cancel(context.Context, engine.Workload, string) error
+				}); ok {
+					// Idempotent. Retry an unknown outcome while retaining the lease.
+					_ = canceller.Cancel(ctx, w, stageTask)
+				}
+			}
+		}
+		res, err := r.Engines.Poll(ctx, w, stageTask, task.ProjectID)
+		if w.StageID == "motion_transfer" && err == nil && (res.Status == "cancelled" || res.Status == "canceled") {
+			if res.WorkerSettled {
+				return res, errMotionCancelled
+			}
+			res.Status = "cancelling"
+		}
 		if err == nil && res.Terminal() {
 			if res.Status != "succeeded" {
 				return res, fail(firstCode(res.ErrorCode, "ENGINE_FAILED"), "%s ended %s", w.Name, res.Status)

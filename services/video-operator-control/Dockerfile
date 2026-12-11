@@ -9,7 +9,15 @@ COPY cmd ./cmd
 COPY internal ./internal
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/control ./cmd/${CMD}
 
-FROM gcr.io/distroless/static
+FROM python:3.12-slim-bookworm AS motion-control
+RUN python -m pip install --no-cache-dir av==19.0.2
+COPY --from=motion-media media.py probe.py /opt/probe/h3_motion_transfer/
+ENV PYTHONPATH=/opt/probe
+COPY --from=build /out/control /control
+EXPOSE 8080
+ENTRYPOINT ["/control"]
+
+FROM gcr.io/distroless/static AS control
 COPY --from=build /out/control /control
 EXPOSE 8080
 ENTRYPOINT ["/control"]

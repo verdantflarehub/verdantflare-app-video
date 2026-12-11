@@ -397,12 +397,14 @@ func (l *Ledger) InFlight() int {
 	return n
 }
 
-// RecoverOrphans fails tasks left unfinished by a previous control-plane
-// process: the runner that owned them (lease, warm, engine poll) is gone, so
-// they would otherwise stay queued/running forever. Returns the task ids.
-func (l *Ledger) RecoverOrphans(ctx context.Context) ([]string, error) {
+// PendingTaskIDs includes motion tasks with a committed result and pending lease cleanup.
+func (l *Ledger) PendingTaskIDs(ctx context.Context) ([]string, error) {
 	c, cancel := l.ctx(ctx)
-	rows, err := l.db.QueryContext(c, `SELECT task_id FROM `+l.table()+` WHERE status NOT IN `+terminalStatuses+` ORDER BY created_at`)
+	where := "status NOT IN " + terminalStatuses
+	if l.prefix == "hmt" {
+		where += " OR COALESCE(doc->>'leaseId', '') <> ''"
+	}
+	rows, err := l.db.QueryContext(c, `SELECT task_id FROM `+l.table()+` WHERE `+where+` ORDER BY created_at`)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -420,6 +422,14 @@ func (l *Ledger) RecoverOrphans(ctx context.Context) ([]string, error) {
 	err = rows.Err()
 	_ = rows.Close()
 	cancel()
+	if err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+func (l *Ledger) RecoverOrphans(ctx context.Context) ([]string, error) {
+	ids, err := l.PendingTaskIDs(ctx)
 	if err != nil {
 		return nil, err
 	}

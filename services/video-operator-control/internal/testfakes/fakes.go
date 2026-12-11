@@ -184,7 +184,7 @@ func (f *Engines) Payload(id string) map[string]any {
 	return f.seen[id]
 }
 
-func (f *Engines) Poll(_ context.Context, w engine.Workload, id string) (engine.StageResult, error) {
+func (f *Engines) Poll(_ context.Context, w engine.Workload, id, projectID string) (engine.StageResult, error) {
 	if f.Fail[w.Name] {
 		return engine.StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "runtime_rejected"}, nil
 	}

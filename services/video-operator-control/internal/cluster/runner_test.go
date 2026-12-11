@@ -2,12 +2,16 @@ package cluster_test
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/cluster"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/engine"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/lease"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/operator"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/profiles"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/testfakes"
@@ -307,5 +311,116 @@ func TestManualStartStopUsesLeaseAndReclaim(t *testing.T) {
 	}
 	if err := r.runner.Start(ctx, profiles.WorkloadLipSync); err == nil {
 		t.Fatal("workload outside scope must be refused")
+	}
+}
+
+type motionCancelEngine struct {
+	*testfakes.Engines
+	request       func()
+	polls         int
+	cancellations []string
+}
+
+func TestMissingMotionWeightsDuringWarm(t *testing.T) {
+	p := profiles.MotionTransferProfile()
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet || req.URL.Path != "/health" {
+			t.Errorf("unexpected worker request %s %s", req.Method, req.URL.Path)
+		}
+		_, _ = io.WriteString(w, `{"ready":false,"model_error":"MODEL_WEIGHTS_MISSING"}`)
+	}))
+	defer worker.Close()
+	p.Workloads[0].URL = worker.URL
+	r := newRig(p.AppID, p.Workloads, profiles.SingleStagePlanner(p.Workloads[0]), nil)
+	r.runner.Engines = &engine.HTTPClient{}
+	task, _, err := r.ledger.CreateOrReplay(operator.Task{Tool: "h3motion.transfer", ProjectID: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.runner.Execute(context.Background(), task.TaskID)
+	task, err = r.ledger.Get("", task.TaskID)
+	if err != nil || task.Status != "failed" || task.ErrorCode != "MODEL_WEIGHTS_MISSING" || len(r.leases.Held) != 0 || r.rt.Replicas[p.Workloads[0].Name] != 0 {
+		t.Fatal(task, err, r.j.Snapshot())
+	}
+	calls := r.j.Snapshot()
+	reclaimed := indexOf(calls, "runtime.reclaim:"+p.Workloads[0].Name)
+	released := indexOf(calls, "lease.release:")
+	if reclaimed < 0 || released <= reclaimed {
+		t.Fatalf("warm failure must retire the worker before releasing the reservation: %v", calls)
+	}
+}
+
+func TestResumeRunningMotionCancellationUsesOriginalStage(t *testing.T) {
+	p := profiles.MotionTransferProfile()
+	r := newRig(p.AppID, p.Workloads, profiles.SingleStagePlanner(p.Workloads[0]), nil)
+	task, _, err := r.ledger.CreateOrReplay(operator.Task{Tool: "h3motion.transfer", ProjectID: "prj"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.ledger.Update(task.TaskID, func(task *operator.Task) {
+		task.Status, task.LeaseID = "running", "original"
+		task.RequestCancellation()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.leases.Held = map[string]lease.Lease{"original": {LeaseID: "original", HolderTaskID: task.TaskID, StageID: "motion_transfer", State: "leased"}}
+	eng := &motionCancelEngine{Engines: r.eng, request: func() {}}
+	r.runner.Engines = eng
+	if err := r.runner.ResumeMotion(context.Background(), task.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.ledger.Get("", task.TaskID)
+	if err != nil || got.Status != "cancelled" || got.LeaseID != "" || len(eng.cancellations) != 3 {
+		t.Fatal(got, err, eng.cancellations)
+	}
+	for _, stage := range eng.cancellations {
+		if stage != task.TaskID+"-s1" {
+			t.Fatal(stage)
+		}
+	}
+	for _, entry := range r.j.Snapshot() {
+		if strings.Contains(entry, "submit") || strings.Contains(entry, "acquire") || strings.Contains(entry, "warm") {
+			t.Fatal(entry)
+		}
+	}
+}
+
+func (e *motionCancelEngine) Cancel(_ context.Context, _ engine.Workload, stage string) error {
+	e.cancellations = append(e.cancellations, stage)
+	return nil
+}
+
+func (e *motionCancelEngine) Poll(_ context.Context, _ engine.Workload, _ string, _ string) (engine.StageResult, error) {
+	e.polls++
+	if e.polls == 1 {
+		e.request()
+		return engine.StageResult{Status: "running"}, nil
+	}
+	return engine.StageResult{Status: "cancelled", WorkerSettled: e.polls >= 3}, nil
+}
+
+func TestMotionCancelWaitsForWorkerSettlement(t *testing.T) {
+	p := profiles.MotionTransferProfile()
+	r := newRig(p.AppID, p.Workloads, profiles.SingleStagePlanner(p.Workloads[0]), nil)
+	task, _, err := r.ledger.CreateOrReplay(operator.Task{Tool: "h3motion.transfer", OrganizationID: "org", ProjectID: "prj", Params: map[string]any{"source_artifact_id": "dance"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &motionCancelEngine{Engines: r.eng, request: func() {
+		if _, err := r.ledger.Update(task.TaskID, func(task *operator.Task) { task.RequestCancellation() }); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	r.runner.Engines = eng
+	r.runner.Execute(context.Background(), task.TaskID)
+	got, err := r.ledger.Get("org", task.TaskID)
+	if err != nil || got.Status != "cancelled" || !got.CancelRequested || eng.polls != 3 || len(eng.cancellations) != 2 {
+		t.Fatal(got, err, eng.polls, eng.cancellations)
+	}
+	for _, stage := range eng.cancellations {
+		if stage != task.TaskID+"-s1" {
+			t.Fatal(stage)
+		}
 	}
 }

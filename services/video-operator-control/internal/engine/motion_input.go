@@ -1,0 +1,67 @@
+package engine
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+var projectArtifactID = regexp.MustCompile("^art_[0-9a-f]{32}$")
+
+// VerifyInput reads the immutable ArtifactStore record and verifies its content
+// before a motion job can be admitted to the GPU queue.
+func (c *HTTPClient) VerifyInput(project, id, kind string) error {
+	_, err := c.VerifyInputDigest(project, id, kind)
+	return err
+}
+
+func (c *HTTPClient) VerifyInputDigest(project, id, kind string) (string, error) {
+	missing := errors.New("NOT_FOUND: input artifact unavailable in this project")
+	invalid := errors.New("INVALID_ARGUMENT: inconsistent input artifact")
+	if !projectArtifactID.MatchString(id) {
+		return "", errors.New("INVALID_ARGUMENT: invalid artifact ID")
+	}
+	dir := filepath.Join(c.artifactRoot(), "artifacts", id)
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		return "", missing
+	}
+	metaPath := filepath.Join(dir, "metadata.json")
+	info, err = os.Lstat(metaPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
+		return "", missing
+	}
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		return "", missing
+	}
+	var meta artifactMetadata
+	if json.Unmarshal(raw, &meta) != nil || meta.ArtifactID != id || meta.ProjectID != project {
+		return "", missing
+	}
+	if !strings.HasPrefix(meta.MediaType, kind+"/") || !filepath.IsLocal(meta.Filename) || filepath.Base(meta.Filename) != meta.Filename || meta.Filename == "metadata.json" || meta.Size <= 0 || meta.Size > 1<<30 {
+		return "", invalid
+	}
+	path := filepath.Join(dir, meta.Filename)
+	info, err = os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(meta.Size) {
+		return "", invalid
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", missing
+	}
+	defer f.Close()
+	digest := sha256.New()
+	n, err := io.Copy(digest, io.LimitReader(f, int64(meta.Size)+1))
+	if err != nil || n != int64(meta.Size) || hex.EncodeToString(digest.Sum(nil)) != meta.SHA256 {
+		return "", invalid
+	}
+	return meta.SHA256, nil
+}

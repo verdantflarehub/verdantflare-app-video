@@ -13,28 +13,43 @@ import (
 
 // Task is one card in the unified ledger shared by UI trial runs and MCP calls.
 type Task struct {
-	TaskID         string         `json:"taskId"`
-	AppID          string         `json:"appId"`
-	Tool           string         `json:"tool"`
-	Source         string         `json:"source"` // ui | mcp
-	UserID         string         `json:"userId"`
-	OrganizationID string         `json:"organizationId"`
-	ProjectID      string         `json:"projectId"`
-	IdempotencyKey string         `json:"idempotencyKey,omitempty"`
-	ParamsDigest   string         `json:"paramsDigest"`
-	Params         map[string]any `json:"params"`
-	Status         string         `json:"status"` // queued | warming | running | succeeded | failed | cancelled
-	Stage          string         `json:"stage,omitempty"`
-	Route          string         `json:"route,omitempty"`
-	InputArtifact  string         `json:"inputArtifactId,omitempty"`
-	OutputArtifact string         `json:"outputArtifactId,omitempty"`
-	StageOutputs   map[string]any `json:"stageOutputs,omitempty"`
-	LeaseID        string         `json:"leaseId,omitempty"`
-	Trace          []string       `json:"trace,omitempty"`
-	ErrorCode      string         `json:"errorCode,omitempty"`
-	ErrorMessage   string         `json:"errorMessage,omitempty"`
-	CreatedAt      string         `json:"createdAt"`
-	UpdatedAt      string         `json:"updatedAt"`
+	Version         uint64         `json:"version,omitempty"`
+	CancelRequested bool           `json:"cancel_requested,omitempty"`
+	TaskID          string         `json:"taskId"`
+	AppID           string         `json:"appId"`
+	Tool            string         `json:"tool"`
+	Source          string         `json:"source"` // ui | mcp
+	UserID          string         `json:"userId"`
+	OrganizationID  string         `json:"organizationId"`
+	ProjectID       string         `json:"projectId"`
+	IdempotencyKey  string         `json:"idempotencyKey,omitempty"`
+	ParamsDigest    string         `json:"paramsDigest"`
+	Params          map[string]any `json:"params"`
+	Status          string         `json:"status"` // queued | warming | running | succeeded | failed | cancelled
+	Stage           string         `json:"stage,omitempty"`
+	Route           string         `json:"route,omitempty"`
+	InputArtifact   string         `json:"inputArtifactId,omitempty"`
+	OutputArtifact  string         `json:"outputArtifactId,omitempty"`
+	StageOutputs    map[string]any `json:"stageOutputs,omitempty"`
+	LeaseID         string         `json:"leaseId,omitempty"`
+	Trace           []string       `json:"trace,omitempty"`
+	ErrorCode       string         `json:"errorCode,omitempty"`
+	ErrorMessage    string         `json:"errorMessage,omitempty"`
+	CreatedAt       string         `json:"createdAt"`
+	UpdatedAt       string         `json:"updatedAt"`
+}
+
+// RequestCancellation runs inside a ledger update, serialized with runner claims and completion.
+func (t *Task) RequestCancellation() {
+	if t.Terminal() || t.CancelRequested {
+		return
+	}
+	t.CancelRequested = true
+	t.Version++
+	if t.Status == "queued" && t.Stage == "" && t.LeaseID == "" {
+		t.Status = "cancelled"
+		t.Stage = "cancelled"
+	}
 }
 
 // Terminal reports whether the task finished.
