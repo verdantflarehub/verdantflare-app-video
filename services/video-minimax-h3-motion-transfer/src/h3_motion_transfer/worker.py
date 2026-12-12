@@ -29,7 +29,8 @@ def execute(request, work: Path, artifact_root: Path, models: Path, checkpoint: 
     guide = work / "guide.mp4"
     prepare_guide(source, guide)
     args, env = render_command(work, models, checkpoint, lora, inputs["character_image_artifact_id"],
-                               guide, inputs.get("environment_image_artifact_id"), request["prompt"], request["seed"])
+                               guide, inputs.get("environment_image_artifact_id"), request["prompt"], request["seed"],
+                               outfit=inputs.get("outfit_image_artifact_id"))
     log = work / "tela.log"
     (work / "tela-argv.json").write_text(json.dumps(args, ensure_ascii=False), encoding="utf-8")
     with log.open("xb") as stream:

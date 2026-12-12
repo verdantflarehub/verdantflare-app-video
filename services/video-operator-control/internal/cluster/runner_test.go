@@ -321,6 +321,31 @@ type motionCancelEngine struct {
 	cancellations []string
 }
 
+type queuedFirstLease struct{ *testfakes.Leases }
+
+func (q queuedFirstLease) Acquire(ctx context.Context, req lease.AcquireRequest) (lease.Lease, error) {
+	l, err := q.Leases.Acquire(ctx, req)
+	l.State = "queued"
+	return l, err
+}
+
+func TestMotionFailureAfterGPUWaitRecordsRenderStage(t *testing.T) {
+	p := profiles.MotionTransferProfile()
+	w := p.Workloads[0]
+	r := newRig(p.AppID, p.Workloads, profiles.SingleStagePlanner(w), nil)
+	r.runner.Leases = queuedFirstLease{r.leases}
+	r.eng.Fail = map[string]bool{w.Name: true}
+	task, _, err := r.ledger.CreateOrReplay(operator.Task{Tool: "h3motion.transfer", ProjectID: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.runner.Execute(context.Background(), task.TaskID)
+	task, err = r.ledger.Get("", task.TaskID)
+	if err != nil || task.Status != "failed" || task.Stage != w.StageID || count(r.j.Snapshot(), "engine.submit:") != 1 {
+		t.Fatal(task, err, r.j.Snapshot())
+	}
+}
+
 func TestMissingMotionWeightsDuringWarm(t *testing.T) {
 	p := profiles.MotionTransferProfile()
 	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {

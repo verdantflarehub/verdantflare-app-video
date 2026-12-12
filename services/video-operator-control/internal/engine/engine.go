@@ -327,9 +327,9 @@ func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload ma
 		}
 		admitted, _ := payload["input_sha256"].(map[string]any)
 		digests := map[string]string{}
-		for _, ref := range []struct{ field, kind string }{{"source_artifact_id", "video"}, {"character_image_artifact_id", "image"}, {"environment_image_artifact_id", "image"}} {
+		for _, ref := range []struct{ field, kind string }{{"source_artifact_id", "video"}, {"character_image_artifact_id", "image"}, {"outfit_image_artifact_id", "image"}, {"environment_image_artifact_id", "image"}} {
 			id := asStr(payload[ref.field])
-			if ref.field == "environment_image_artifact_id" && id == "" {
+			if (ref.field == "environment_image_artifact_id" || ref.field == "outfit_image_artifact_id") && id == "" {
 				continue
 			}
 			digest, err := c.VerifyInputDigest(proj, id, ref.kind)

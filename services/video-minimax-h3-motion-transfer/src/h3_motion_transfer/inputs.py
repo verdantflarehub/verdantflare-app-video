@@ -16,6 +16,8 @@ def resolve_inputs(root: Path, request):
     if not project:
         raise ValueError("missing project")
     roles = {"source_artifact_id": "video", "character_image_artifact_id": "image"}
+    if "outfit_image_artifact_id" in request:
+        roles["outfit_image_artifact_id"] = "image"
     if request["environment_mode"] == "reference_image":
         roles["environment_image_artifact_id"] = "image"
     elif request["environment_mode"] != "model_default" or "environment_image_artifact_id" in request:

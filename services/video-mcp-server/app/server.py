@@ -571,12 +571,14 @@ def video_motion_transfer(project_id: str, idempotency_key: str, source_artifact
                           character_image_artifact_id: str, prompt: str = "",
                           environment_mode: str = "model_default", environment_image_artifact_id: str | None = None,
                           audio_mode: str = "preserve_source", quality_preset: str = "standard",
-                          seed: int = 7) -> types.CallToolResult:
+                          seed: int = 7, outfit_image_artifact_id: str | None = None) -> types.CallToolResult:
     """Transfer the motion in a project video to the target character."""
     authorize(executor.client, project_id)
     arguments = {"source_artifact_id": source_artifact_id, "character_image_artifact_id": character_image_artifact_id,
                  "environment_mode": environment_mode, "prompt": prompt, "audio_mode": audio_mode,
                  "quality_preset": quality_preset, "seed": seed}
+    if outfit_image_artifact_id is not None:
+        arguments["outfit_image_artifact_id"] = outfit_image_artifact_id
     if environment_image_artifact_id is not None:
         arguments["environment_image_artifact_id"] = environment_image_artifact_id
     return _result(operator_forward.forward("video.motion_transfer", arguments, project_id=project_id,
@@ -986,7 +988,8 @@ def video_preflight(project_id: str, prompt: str = "",
                     guidance_scale: float = 1.5,
                     audio_mix_mode: str = "driver_wav", operation: str | None = None,
                     environment_mode: str = "model_default", environment_image_artifact_id: str | None = None,
-                    audio_mode: str = "preserve_source", quality_preset: str = "standard") -> types.CallToolResult:
+                    audio_mode: str = "preserve_source", quality_preset: str = "standard",
+                    outfit_image_artifact_id: str | None = None) -> types.CallToolResult:
     """Validate exact media and parameters and read the selected channel's real pricing and admission."""
     if "motion_transfer" in (operation, route, mode):
         authorize(executor.client, project_id)
@@ -995,6 +998,7 @@ def video_preflight(project_id: str, prompt: str = "",
         return _result(operator_forward.motion_preflight({
             "source_artifact_id": source_artifact_id, "character_image_artifact_id": character_image_artifact_id,
             "environment_mode": environment_mode, "environment_image_artifact_id": environment_image_artifact_id,
+            "outfit_image_artifact_id": outfit_image_artifact_id,
             "audio_mode": audio_mode, "quality_preset": quality_preset, "prompt": prompt, "seed": seed,
         }, project_id=project_id))
     if image_guides is not None and (

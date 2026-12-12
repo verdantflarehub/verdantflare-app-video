@@ -18,9 +18,9 @@ func MotionTransferProfile() operator.Profile {
 			ConsumerKind: "video.motion_transfer", ReclaimMode: "epoch_unload", Endpoint: "motion-transfer",
 			URL: env("VIDEO_MOTION_TRANSFER_RUNTIME_URL", svc(MotionTransferAppID)), IdleScaleToZero: true, IdleSeconds: 600}},
 		Tools: []operator.ToolSpec{{Name: "h3motion.transfer", Description: "Transfer motion from a project video to a target character.",
-			InputKinds: map[string]string{"source_artifact_id": "video", "character_image_artifact_id": "image", "environment_image_artifact_id": "image"},
+			InputKinds: map[string]string{"source_artifact_id": "video", "character_image_artifact_id": "image", "outfit_image_artifact_id": "image", "environment_image_artifact_id": "image"},
 			InputSchema: schema(map[string]any{
-				"source_artifact_id": text, "character_image_artifact_id": text, "environment_image_artifact_id": text,
+				"source_artifact_id": text, "character_image_artifact_id": text, "outfit_image_artifact_id": text, "environment_image_artifact_id": text,
 				"prompt": text, "environment_mode": map[string]any{"type": "string", "enum": []string{"model_default", "reference_image"}},
 				"quality_preset": map[string]any{"type": "string", "enum": []string{"draft", "standard"}},
 				"audio_mode":     map[string]any{"type": "string", "enum": []string{"preserve_source", "mute"}},
@@ -69,6 +69,13 @@ func normalizeMotionTransfer(a map[string]any) (map[string]any, string, error) {
 	}
 	params := map[string]any{"source_artifact_id": src, "character_image_artifact_id": img, "environment_mode": mode,
 		"audio_mode": audio, "quality_preset": quality, "seed": seed, "prompt": prompt}
+	if _, ok := a["outfit_image_artifact_id"]; ok {
+		outfit, err := artifact(a, "outfit_image_artifact_id")
+		if err != nil {
+			return nil, "", err
+		}
+		params["outfit_image_artifact_id"] = outfit
+	}
 	if mode == "reference_image" {
 		background, err := artifact(a, "environment_image_artifact_id")
 		if err != nil {

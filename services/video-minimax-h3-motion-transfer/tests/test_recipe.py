@@ -27,3 +27,20 @@ class MotionRecipeTests(unittest.TestCase):
             self.assertEqual(args[args.index("--window-frames") + 1], "345")
             refs = [args[i + 1] for i, flag in enumerate(args) if flag == "--ref"]
             self.assertEqual(refs, [str(character) + ":0.92mp", str(scene) + ":0.92mp", str(guide)])
+
+            outfit = root / "outfit.png"
+            for supplied_scene in (None, scene):
+                job = root / ("source-room" if supplied_scene is None else "scene-reference")
+                job.mkdir()
+                argv, _ = recipe.render_command(job, models, checkpoint, lora, character, guide,
+                                                supplied_scene, "", 7, outfit=outfit)
+                prompt = (job / "prompt.txt").read_text(encoding="utf-8")
+                self.assertIn("face and hair fully_preserved from <Picture 1>", prompt)
+                self.assertIn("build, proportions, clothing silhouette, sleeve length, fabric pattern "
+                              "and shoes fully_preserved from <Picture 2>", prompt)
+                scene_instruction = ("lighting from <Video 1>" if supplied_scene is None else
+                                     "Use <Picture 3> for the setting and lighting")
+                self.assertIn(scene_instruction, prompt)
+                ordered = [argv[i + 1] for i, flag in enumerate(argv) if flag == "--ref"]
+                images = [character, outfit] if supplied_scene is None else [character, outfit, scene]
+                self.assertEqual(ordered, [str(p) + ":0.92mp" for p in images] + [str(guide)])

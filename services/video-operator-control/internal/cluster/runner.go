@@ -362,7 +362,11 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 			payload["source_artifact_id"] = prevArtifact
 		}
 		stageTask := fmt.Sprintf("%s-s%d", taskID, i+1)
-		_, err = r.Ledger.Update(taskID, func(t *operator.Task) { t.Status = "running"; t.LeaseID = cur.LeaseID })
+		_, err = r.Ledger.Update(taskID, func(t *operator.Task) {
+			t.Status = "running"
+			t.Stage = w.StageID
+			t.LeaseID = cur.LeaseID
+		})
 		if err != nil {
 			r.mark(w.Name, -1)
 			if releaseErr := release(w, ident, false, nil, 0); releaseErr != nil {
@@ -766,6 +770,9 @@ func (r *Runner) pollEngine(ctx context.Context, taskID string, w engine.Workloa
 		}
 		if err == nil && res.Terminal() {
 			if res.Status != "succeeded" {
+				if w.StageID == "motion_transfer" && res.ErrorCode == "RECIPE_UNAVAILABLE" {
+					return res, fail(res.ErrorCode, "Tela render log did not confirm both a single inference window and the expected output path")
+				}
 				return res, fail(firstCode(res.ErrorCode, "ENGINE_FAILED"), "%s ended %s", w.Name, res.Status)
 			}
 			return res, nil
