@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -173,6 +174,54 @@ def motion_preflight(arguments: dict, *, project_id: str) -> dict:
     tool = "h3motion.preflight"
     status_code, body = call_tool(MOTION_TRANSFER, tool, arguments, project_id=project_id)
     return _shape(status_code, body, canonical_tool=tool, app_id=MOTION_TRANSFER, alias=False)
+
+
+def h3_preflight_admission(*, project_id: str) -> dict:
+    """Read the owning control plane's stop gate without warming a GPU worker.
+
+    A scaled-to-zero worker is expected between operator tasks. The operator,
+    not this preflight, owns the lease/warm/submit/reclaim sequence.
+    """
+    url = operator_url(ENGINE_CLUSTER)
+    if not url:
+        raise RuntimeError("operator_not_configured")
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/")
+    profile_path = path.removesuffix("/mcp") + "/api/v1/profile"
+    profile_url = urlunsplit((parts.scheme, parts.netloc, profile_path, "", ""))
+    caller = _caller()
+    headers = {
+        "X-User-Id": str(caller.get("user_id") or ""),
+        "X-Organization-Id": str(caller.get("organization_id") or ""),
+        "X-Project-Id": project_id,
+    }
+
+    def failed(code: str, message: str, retryable: bool = False) -> dict:
+        return {"status": "failed", "operator_app_id": ENGINE_CLUSTER,
+                "error": {"code": code, "message": message, "retryable": retryable}}
+
+    client = _client or httpx.Client(timeout=30, trust_env=False)
+    try:
+        response = client.get(profile_url, headers=headers, follow_redirects=False)
+        if response.status_code != 200:
+            # Do not expose arbitrary upstream bodies or accept a redirect to
+            # another service. In particular, a live worker cannot override an
+            # unavailable or unauthorized owning control plane.
+            code = "PERMISSION_DENIED" if response.status_code in (401, 403) else "operator_unavailable"
+            return failed(code, "H3 operator admission could not be verified.", response.status_code >= 500)
+        profile = response.json()
+    except (httpx.HTTPError, ValueError):
+        return failed("operator_unavailable", "H3 operator admission could not be verified.", True)
+    finally:
+        if _client is None:
+            client.close()
+    if (not isinstance(profile, dict) or profile.get("appId") != ENGINE_CLUSTER
+            or type(profile.get("stopped")) is not bool):
+        return failed("operator_unavailable", "H3 operator returned an invalid admission response.", True)
+    if profile["stopped"]:
+        return failed("APP_STOPPED", "APP_STOPPED: video-engine-cluster application is stopped")
+    return {"operator_app_id": ENGINE_CLUSTER, "runtime_readiness": "operator_managed",
+            "wake_on_task": True, "runtime_verified": False}
 
 
 def status(task_id: str, *, project_id: str = "", action: str = "status") -> dict:

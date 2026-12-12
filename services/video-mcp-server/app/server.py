@@ -1134,35 +1134,50 @@ def video_preflight(project_id: str, prompt: str = "",
         raise ValueError("video.preflight currently supports h3-fasth3 and h3-singularity")
     if mode not in {None, "reference_to_video"} or resolution is not None:
         raise ValueError("unsupported_parameter")
-    url, headers, _, _ = executor.runtime(selected)
+    operator_managed = bool(operator_forward.operator_url(operator_forward.ENGINE_CLUSTER))
+    runtime_admission = {}
+    if operator_managed:
+        authorize(executor.client, project_id)
+        # These options still belong to the legacy direct-runtime path. The
+        # migrated generate tool must not silently discard a validated option.
+        if audio_guidance is not None or image_guides is not None:
+            raise ValueError("capability_not_supported")
     expected_profile = route_quality_profile(selected)
     effective_profile = quality_profile if quality_profile is not None else expected_profile
     request, digest = executor._normalize(require_project_id(project_id), model or "minimax-h3-ref2va", prompt,
         duration_seconds, aspect_ratio or "16:9", references, selected, effective_profile, audio_guidance, image_guidance,
         image_guides=image_guides)
-    try:
-        response = executor.client.get(f"{url}/health", headers=headers, timeout=10)
-        if response.status_code != 200:
+    if operator_managed:
+        runtime_admission = operator_forward.h3_preflight_admission(project_id=project_id)
+        if "error" in runtime_admission:
+            result = _result(runtime_admission)
+            result.is_error = True
+            return result
+    else:
+        url, headers, _, _ = executor.runtime(selected)
+        try:
+            response = executor.client.get(f"{url}/health", headers=headers, timeout=10)
+            if response.status_code != 200:
+                raise ValueError("runtime_not_ready")
+            health = response.json()
+        except (httpx.HTTPError, json.JSONDecodeError) as exc:
+            raise ValueError("runtime_not_ready") from exc
+        if not isinstance(health, dict) or health.get("ready") is not True:
             raise ValueError("runtime_not_ready")
-        health = response.json()
-    except (httpx.HTTPError, json.JSONDecodeError) as exc:
-        raise ValueError("runtime_not_ready") from exc
-    if not isinstance(health, dict) or health.get("ready") is not True:
-        raise ValueError("runtime_not_ready")
-    if "default_quality_profile" in health and health.get("default_quality_profile") != expected_profile:
-        raise ValueError("runtime_not_ready")
-    caps = health.get("capabilities") or {}
-    if isinstance(caps.get("quality_profiles"), list) and effective_profile not in caps["quality_profiles"]:
-        raise ValueError("quality_profile_not_available")
-    if audio_guidance == "timeline" and not runtime_supports_timeline(health):
-        raise ValueError("timeline_audio_not_supported_or_not_ready")
-    if image_guidance == "first_frame" and not runtime_supports_first_frame(health):
-        raise ValueError("first_frame_not_supported_or_not_ready")
-    if image_guides is not None and not supports_image_guides(health):
-        raise ValueError("image_guides_not_supported_or_not_ready")
+        if "default_quality_profile" in health and health.get("default_quality_profile") != expected_profile:
+            raise ValueError("runtime_not_ready")
+        caps = health.get("capabilities") or {}
+        if isinstance(caps.get("quality_profiles"), list) and effective_profile not in caps["quality_profiles"]:
+            raise ValueError("quality_profile_not_available")
+        if audio_guidance == "timeline" and not runtime_supports_timeline(health):
+            raise ValueError("timeline_audio_not_supported_or_not_ready")
+        if image_guidance == "first_frame" and not runtime_supports_first_frame(health):
+            raise ValueError("first_frame_not_supported_or_not_ready")
+        if image_guides is not None and not supports_image_guides(health):
+            raise ValueError("image_guides_not_supported_or_not_ready")
     if norm_post is not None:
         authorize(executor.client, project_id)
-    request, digest = executor.delivery.prepare(request, digest, postprocess)
+    request, digest = executor.delivery.prepare(request, digest, postprocess, check=not operator_managed)
     delivery_output = None
     if norm_post is not None:
         delivery_output = dict(request["resolved_output"])
@@ -1184,6 +1199,7 @@ def video_preflight(project_id: str, prompt: str = "",
         if "interpolate" in norm_post:
             delivery_output.update({"fps": 48, "frames": int(delivery_output["frames"]) * 2})
     return _result({"status": "validated", "gpu_verified": False, "input_digest": digest,
+                    **runtime_admission,
                     "delivery_output": delivery_output, "postprocess": norm_post,
                     "resolved_output": request["resolved_output"], "reference_mapping": request["reference_mapping"],
                     "reference_media": request["reference_media"], "prompt": request["prompt"],
