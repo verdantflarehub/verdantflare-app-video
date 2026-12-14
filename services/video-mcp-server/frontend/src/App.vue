@@ -564,10 +564,6 @@ async function collectDetailResult() {
 }
 
 function openReferenceImagePreview(url: string, title: string) {
-  if (isWujie && appSDK?.media?.preview) {
-    void appSDK.media.preview({ items: [{ type: 'image', src: url, title }], initialIndex: 0 })
-    return
-  }
   previewModalImage.value = { url, title }
 }
 

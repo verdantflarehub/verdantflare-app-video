@@ -7,7 +7,9 @@ export interface StudioAppRequestInput {
 export interface StudioAppResponse<T = unknown> {
   status: number
   headers?: Record<string, string>
-  json: T
+  requestId?: string
+  data?: T
+  json?: T
 }
 
 export interface StudioAppSDK {
@@ -35,7 +37,7 @@ export interface StudioAppSDK {
     call?: <T = unknown>(cap: string, payload?: unknown) => Promise<T>
   }
   media?: {
-    preview?: (input: { items: Array<{ type: 'image' | 'video'; src: string; title?: string }>; initialIndex?: number }) => Promise<unknown> | void
+    preview?: (input: { bytes: ArrayBuffer; mime: string; title: string; gallery?: { id: string; index: number; count: number } }) => Promise<unknown> | void
   }
 }
 
@@ -127,8 +129,9 @@ export async function apiRequest<T = unknown>(opts: {
       ...(opts.body !== undefined ? { body: opts.body } : {}),
     })
     const status = Number(res?.status ?? 500)
+    const bodyPayload = res?.data !== undefined ? res.data : res?.json
     if (status < 200 || status >= 300) {
-      const payload = (res?.json ?? {}) as Record<string, unknown>
+      const payload = (bodyPayload ?? {}) as Record<string, unknown>
       const code = typeof payload.code === 'string' ? payload.code : undefined
       const msg =
         status === 401
@@ -138,7 +141,7 @@ export async function apiRequest<T = unknown>(opts: {
             : `请求失败（${status}）`
       throw new ApiHttpError(status, msg, code)
     }
-    return res.json
+    return bodyPayload as T
   }
 
   const base = opts.base ?? ''
