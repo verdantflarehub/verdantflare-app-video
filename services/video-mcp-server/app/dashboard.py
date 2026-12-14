@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
+import hashlib
 import json
 import logging
+import math
 import os
 import subprocess
 import tempfile
@@ -12,6 +15,7 @@ import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -23,17 +27,147 @@ from starlette.concurrency import run_in_threadpool
 from .artifacts import ArtifactError, ArtifactNotFound
 from .channel_errors import ChannelError
 from .content_rating import ContentRatingError, ContentRatingStore, include_nsfw_from_headers
+from .delivery import CALLER, authorize as delivery_authorize
 from .executor import ExecutionError
 from .resources import Resources
 from .tasks import TaskConflict, TaskNotFound, TaskRecord, TaskStore
 from .collection import public_collection
-from . import titles
+from . import __version__, titles
 from .project_labels import project_options
 
 _PACKAGE_FRONTEND = Path(__file__).parent.parent / "frontend"
 _WORKSPACE_FRONTEND = Path.cwd() / "services" / "video-mcp-server" / "frontend"
 STATIC = _WORKSPACE_FRONTEND if (_WORKSPACE_FRONTEND / "dist").is_dir() else _PACKAGE_FRONTEND
 DIST = STATIC / "dist"
+
+_DASHBOARD_MEDIA_CHUNK_BYTES = 1536 * 1024
+_WUJIE_ALLOWED_ASSET_MIMES: dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+}
+
+
+def _canonical_json_bytes(payload: object) -> bytes:
+    return (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def _normalize_wujie_asset_bytes(rel_path: str, raw: bytes) -> bytes:
+    data = raw.replace(b"\r\n", b"\n")
+    if rel_path == "index.html":
+        data = data.replace(b'"/dashboard/frontend/assets/', b'"./assets/')
+        data = data.replace(b"'/dashboard/frontend/assets/", b"'./assets/")
+    return data
+
+
+def build_wujie_dashboard_bundle(
+    app_version: str | None = None,
+    dist_dir: Path | None = None,
+) -> dict[str, Any]:
+    version = (app_version or __version__).strip() or "0.17.132"
+    target_dist = (dist_dir or DIST).resolve()
+    asset_bytes: dict[str, bytes] = {}
+    if (target_dist / "index.html").is_file():
+        for file_path in sorted(target_dist.rglob("*")):
+            if not file_path.is_file():
+                continue
+            if file_path.suffix.lower() not in _WUJIE_ALLOWED_ASSET_MIMES:
+                continue
+            rel = file_path.relative_to(target_dist).as_posix()
+            asset_bytes[rel] = _normalize_wujie_asset_bytes(rel, file_path.read_bytes())
+    else:
+        fallback_html = (STATIC / "dashboard.html").read_bytes().replace(b"\r\n", b"\n")
+        asset_bytes["index.html"] = fallback_html
+
+    files_digests = {
+        rel: hashlib.sha256(content).hexdigest()
+        for rel, content in sorted(asset_bytes.items())
+    }
+    index_obj = {
+        "schemaVersion": 1,
+        "files": files_digests,
+    }
+    index_bytes = _canonical_json_bytes(index_obj)
+    artifact_digest = "sha256:" + hashlib.sha256(index_bytes).hexdigest()
+
+    declaration_obj = {
+        "schemaVersion": 1,
+        "appId": "video-mcp",
+        "appVersion": version,
+        "dashboard": {
+            "entryRef": "dashboard/index.html",
+            "artifactDigest": artifact_digest,
+            "adapter": "wujie",
+            "sdkMajor": 1,
+            "minimumSdkVersion": "1.1.0",
+            "requiredCapabilities": [
+                "app.request",
+                "navigation.request",
+            ],
+            "optionalCapabilities": [
+                "navigation.openApp",
+            ],
+            "appApiPolicyRef": "video-mcp-dashboard-v1",
+            "keepAlive": True,
+        },
+    }
+    declaration_bytes = _canonical_json_bytes(declaration_obj)
+    declaration_digest = "sha256:" + hashlib.sha256(declaration_bytes).hexdigest()
+    return {
+        "declaration": declaration_obj,
+        "declaration_bytes": declaration_bytes,
+        "declaration_digest": declaration_digest,
+        "index": index_obj,
+        "index_bytes": index_bytes,
+        "artifact_digest": artifact_digest,
+        "assets": asset_bytes,
+    }
+
+
+def _record_organization_id(record: TaskRecord) -> str:
+    if isinstance(record.authority, dict):
+        org = str(record.authority.get("organization_id") or "").strip()
+        if org:
+            return org
+    if isinstance(record.request, dict):
+        org = str(record.request.get("organization_id") or "").strip()
+        if org:
+            return org
+        ch_auth = record.request.get("channel_authority")
+        if isinstance(ch_auth, dict):
+            org = str(ch_auth.get("organization_id") or "").strip()
+            if org:
+                return org
+    if isinstance(record.provider_state, dict):
+        org = str(record.provider_state.get("organization_id") or "").strip()
+        if org:
+            return org
+    return ""
+
+
+def _is_studio_proxied(request: Request | None) -> bool:
+    if request is None:
+        return False
+    return any(
+        bool(request.headers.get(h, "").strip())
+        for h in ("X-Organization-Id", "X-Station-Id", "X-User-Id")
+    )
+
+
+def _error_response(
+    request: Request | None,
+    error_value: object,
+    status_code: int,
+    *,
+    code: str,
+    always_include_code: bool = False,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    payload: dict[str, object] = {"error": error_value}
+    if always_include_code or _is_studio_proxied(request):
+        payload["code"] = code
+    return JSONResponse(payload, status_code=status_code, headers=headers)
 
 
 class Reference(BaseModel):
@@ -491,35 +625,77 @@ class Dashboard:
             return task_rec, False
         return None, False
 
+    def _authorize_record_for_caller(self, record: TaskRecord, *, require_write: bool = False) -> None:
+        caller = CALLER.get() or {}
+        caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
+        caller_user = str(caller.get("user_id") or "").strip() if isinstance(caller, dict) else ""
+        rec_org = _record_organization_id(record)
+        if caller_org and rec_org and caller_org != rec_org:
+            raise PermissionError("organization_mismatch")
+        if record.service in {"higgsfield", "google-flow"}:
+            self.member_adapter(record).authorize_record(record)
+            return
+        if record.service == "fal":
+            self.executor.fal.authorize_record(record)
+            return
+        if record.service == "comfyui":
+            if CALLER.get() is not None and (caller_org or os.getenv("VIDEO_PROJECT_SERVICE_URL", "").strip()):
+                self.executor.comfyui.authorize_record(record, require_write=require_write)
+            return
+        if (
+            caller_org
+            and caller_user
+            and os.environ.get("VIDEO_PROJECT_SERVICE_URL", "").strip()
+            and os.environ.get("VIDEO_PROJECT_SERVICE_TOKEN", "").strip()
+        ):
+            delivery_authorize(self.executor.client, record.project_id, require_write=require_write)
+
     def _filter_authorized_records(self, records):
+        caller = CALLER.get() or {}
+        caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
+        caller_user = str(caller.get("user_id") or "").strip() if isinstance(caller, dict) else ""
+        project_auth_configured = bool(
+            caller_org
+            and caller_user
+            and os.environ.get("VIDEO_PROJECT_SERVICE_URL", "").strip()
+            and os.environ.get("VIDEO_PROJECT_SERVICE_TOKEN", "").strip()
+        )
         # Deduplicate authorization checks by (service, project_id, org_id, gateway_flag)
         # so N records in the same project perform 1 RPC instead of N serial RPCs.
         auth_groups: dict[tuple, TaskRecord] = {}
         record_keys: list[tuple[TaskRecord, tuple | None]] = []
         for record in records:
+            rec_org = _record_organization_id(record)
+            if caller_org and rec_org and caller_org != rec_org:
+                continue
             if record.service in {"higgsfield", "google-flow"}:
-                org_id = (record.authority or {}).get("organization_id") if isinstance(record.authority, dict) else None
+                org_id = (record.authority or {}).get("organization_id") if isinstance(record.authority, dict) else rec_org or None
                 key = (record.service, record.project_id, org_id)
                 auth_groups.setdefault(key, record)
                 record_keys.append((record, key))
             elif record.service == "fal":
-                org_id = record.request.get("organization_id")
+                org_id = record.request.get("organization_id") or rec_org or None
                 is_gw = bool(self.executor.fal._gateway_record(record))
                 key = ("fal", record.project_id, org_id, is_gw)
+                auth_groups.setdefault(key, record)
+                record_keys.append((record, key))
+            elif record.service == "comfyui" and caller_org:
+                key = ("comfyui", record.project_id, rec_org or None)
+                auth_groups.setdefault(key, record)
+                record_keys.append((record, key))
+            elif project_auth_configured:
+                key = ("project", record.project_id, caller_org)
                 auth_groups.setdefault(key, record)
                 record_keys.append((record, key))
             else:
                 record_keys.append((record, None))
 
         if not auth_groups:
-            return records
+            return [record for record, _ in record_keys]
 
         def _check_one(rep: TaskRecord) -> bool:
             try:
-                if rep.service in {"higgsfield", "google-flow"}:
-                    self.member_adapter(rep).authorize_record(rep)
-                elif rep.service == "fal":
-                    self.executor.fal.authorize_record(rep)
+                self._authorize_record_for_caller(rep, require_write=False)
                 return True
             except (PermissionError, ValueError, httpx.HTTPError, ExecutionError):
                 return False
@@ -572,7 +748,7 @@ class Dashboard:
                 if cached is not None and (cached[0], cached[1]) == key:
                     records.append(cached[2])
                     continue
-                parsed = TaskRecord.model_validate_json(path.read_text())
+                parsed = TaskRecord.model_validate_json(path.read_text(encoding="utf-8"))
                 with self._records_cache_lock:
                     self._records_cache[path] = (st.st_mtime_ns, st.st_size, parsed)
                 records.append(parsed)
@@ -723,10 +899,10 @@ class Dashboard:
                 logging.getLogger(__name__).warning("Dashboard status synchronization failed")
             await asyncio.sleep(2)
 
-    def snapshot(self, request):
+    def snapshot(self, request, params_override: dict[str, Any] | None = None):
         tasks_store, _, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers)
-        query = request.query_params
+        query = params_override if params_override is not None else request.query_params
         page = max(1, int(query.get("page", "1")))
         size = max(1, min(100, int(query.get("page_size", "24"))))
         records = self.records(tasks_store)
@@ -748,11 +924,11 @@ class Dashboard:
         project_labels = {item["id"]: item["label"] for item in options}
         channels = [{"id": c, "label": channel_label(c)} for c in sorted({task_channel(r) for r in records})]
 
-        channel_filter = query.get("channel", "all")
-        project_filter = query.get("project_id", "all")
-        service_filter = query.get("service", "all")
-        search = query.get("q", "").casefold()
-        status_filter = query.get("status", "all")
+        channel_filter = str(query.get("channel", "all") or "all")
+        project_filter = str(query.get("project_id", "all") or "all")
+        service_filter = str(query.get("service", "all") or "all")
+        search = str(query.get("q", "") or "").casefold()
+        status_filter = str(query.get("status", "all") or "all")
 
         # Filter records before building full public payloads; only batch-load titles early when searching.
         filtered = records
@@ -826,27 +1002,50 @@ class Dashboard:
                 "services": dict(self.services), "grok_capability": self.executor.grok.capability(),
                 "synced_at": self.synced_at, "sync_errors": self.sync_errors}
 
-    def list_tasks_api(self, request):
+    def list_tasks_api(self, request, params_override: dict[str, Any] | None = None):
         tasks_store, _, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers)
-        query = request.query_params
+        query = params_override if params_override is not None else request.query_params
         project_id = query.get("project_id")
         service = query.get("service")
         route = query.get("route")
         status = query.get("status")
         limit = max(1, min(200, int(query.get("limit", "50"))))
         offset = max(0, int(query.get("offset", "0")))
-        records, total = tasks_store.list_tasks(
-            project_id=project_id,
-            service=service,
-            route=route,
-            status=status,
-            limit=limit,
-            offset=offset,
-            include_nsfw=include_nsfw,
-            ratings_store=ratings_store,
-        )
-        by_version, by_task = ratings_store.load_all_ratings()
+        caller = CALLER.get() or {}
+        caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
+        if caller_org:
+            all_records = self._filter_authorized_records(self.records(tasks_store))
+            by_version, by_task = ratings_store.load_all_ratings()
+            filtered_recs: list[TaskRecord] = []
+            for rec in all_records:
+                _, is_nsfw = self._match_record_rating(rec, tasks_store, by_version, by_task)
+                if not include_nsfw and is_nsfw:
+                    continue
+                if project_id and rec.project_id != project_id:
+                    continue
+                if service and rec.service != service:
+                    continue
+                rec_route = rec.request.get("route") or rec.runtime_route or rec.service
+                if route and rec_route != route:
+                    continue
+                if status and rec.status != status:
+                    continue
+                filtered_recs.append(rec)
+            total = len(filtered_recs)
+            records = filtered_recs[offset : offset + limit]
+        else:
+            records, total = tasks_store.list_tasks(
+                project_id=project_id,
+                service=service,
+                route=route,
+                status=status,
+                limit=limit,
+                offset=offset,
+                include_nsfw=include_nsfw,
+                ratings_store=ratings_store,
+            )
+            by_version, by_task = ratings_store.load_all_ratings()
         page_titles = titles.project_batch(tasks_store, records)
         label_catalog = self._get_label_catalog()
         items = [
@@ -873,6 +1072,22 @@ class Dashboard:
         tasks_store, _, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers)
         project_id = request.query_params.get("project_id")
+        caller = CALLER.get() or {}
+        caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
+        if caller_org:
+            authorized = self._filter_authorized_records(self.records(tasks_store))
+            by_version, by_task = ratings_store.load_all_ratings()
+            by_status: dict[str, int] = {}
+            total_count = 0
+            for rec in authorized:
+                if project_id and rec.project_id != project_id:
+                    continue
+                _, is_nsfw = self._match_record_rating(rec, tasks_store, by_version, by_task)
+                if not include_nsfw and is_nsfw:
+                    continue
+                total_count += 1
+                by_status[rec.status] = by_status.get(rec.status, 0) + 1
+            return {"total": total_count, "by_status": by_status}
         return tasks_store.get_stats(
             project_id=project_id,
             include_nsfw=include_nsfw,
@@ -885,10 +1100,7 @@ class Dashboard:
         record = tasks_store.get(task_id)
         if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
-        if record.service in {"higgsfield", "google-flow"}:
-            self.member_adapter(record).authorize_record(record)
-        if record.service == "fal":
-            self.executor.fal.authorize_record(record)
+        self._authorize_record_for_caller(record, require_write=False)
         value = self._public_task(record, tasks_store)
         value["task_id"] = record.video_task_id
         value.update(tasks_store.record_ui_fields(record, ratings_store, can_write=True))
@@ -924,45 +1136,66 @@ class Dashboard:
     def member_adapter(self, record):
         return self.executor.google_flow if record.service == "google-flow" else self.executor.higgsfield
 
-    def thumbnail(self, task_id, request=None):
+    def _resolve_thumbnail_file(
+        self,
+        task_id: str,
+        request: Request | None = None,
+        *,
+        always_include_code: bool = False,
+    ) -> tuple[Path | None, str, dict[str, str], JSONResponse | None]:
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers) if request is not None else False
         record = tasks_store.get(task_id)
         if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
-        if record.service in {"higgsfield", "google-flow"}:
-            self.member_adapter(record).authorize_record(record)
-        if record.service == "fal":
-            self.executor.fal.authorize_record(record)
+        self._authorize_record_for_caller(record, require_write=False)
         if record.status != "succeeded":
-            return JSONResponse({"error": "preview_unavailable"}, status_code=404)
+            return None, "", {}, _error_response(
+                request, "preview_unavailable", 404, code="PREVIEW_UNAVAILABLE", always_include_code=always_include_code
+            )
         native = record.service in {"higgsfield", "google-flow"}
         artifact_id = (record.delivery or {}).get("final_artifact_id") or record.artifact_id
         if native:
             digest = (record.media or {}).get("sha256")
             if not digest:
-                return JSONResponse({"error": "preview_unavailable"}, status_code=404)
+                return None, "", {}, _error_response(
+                    request, "preview_unavailable", 404, code="PREVIEW_UNAVAILABLE", always_include_code=always_include_code
+                )
             try:
                 source_path = self.member_adapter(record).content_path(record)
             except (ArtifactNotFound, FileNotFoundError):
-                return JSONResponse({"error": "preview_unavailable"}, status_code=404)
+                return None, "", {}, _error_response(
+                    request, "preview_unavailable", 404, code="PREVIEW_UNAVAILABLE", always_include_code=always_include_code
+                )
             except (ExecutionError, ArtifactError, OSError, ValueError):
-                return JSONResponse({"error": "preview_extraction_failed"}, status_code=422)
+                return None, "", {}, _error_response(
+                    request, "preview_extraction_failed", 422, code="PREVIEW_EXTRACTION_FAILED", always_include_code=always_include_code
+                )
         else:
             if not artifact_id:
-                return JSONResponse({"error": "preview_unavailable"}, status_code=404)
+                return None, "", {}, _error_response(
+                    request, "preview_unavailable", 404, code="PREVIEW_UNAVAILABLE", always_include_code=always_include_code
+                )
             try:
                 artifact = artifacts_store.get(artifact_id, record.project_id)
                 if not (artifact.media_type or "").startswith("video/"):
-                    return JSONResponse({"error": "preview_unavailable"}, status_code=404)
+                    return None, "", {}, _error_response(
+                        request, "preview_unavailable", 404, code="PREVIEW_UNAVAILABLE", always_include_code=always_include_code
+                    )
                 source_path = artifacts_store.content_path(artifact)
                 digest = artifact.sha256
             except (ArtifactNotFound, FileNotFoundError):
-                return JSONResponse({"error": "preview_unavailable"}, status_code=404)
+                return None, "", {}, _error_response(
+                    request, "preview_unavailable", 404, code="PREVIEW_UNAVAILABLE", always_include_code=always_include_code
+                )
             except (ArtifactError, OSError, ValueError):
-                return JSONResponse({"error": "preview_extraction_failed"}, status_code=422)
+                return None, "", {}, _error_response(
+                    request, "preview_extraction_failed", 422, code="PREVIEW_EXTRACTION_FAILED", always_include_code=always_include_code
+                )
         if not Path(source_path).is_file():
-            return JSONResponse({"error": "preview_unavailable"}, status_code=404)
+            return None, "", {}, _error_response(
+                request, "preview_unavailable", 404, code="PREVIEW_UNAVAILABLE", always_include_code=always_include_code
+            )
         directory = artifacts_store.root / "previews"
         output = directory / f"{digest}.jpg"
         etag = f'"{digest}-v1"'
@@ -970,11 +1203,8 @@ class Dashboard:
             "Cache-Control": "private, max-age=2592000, immutable",
             "ETag": etag,
         }
-        # Lock-free fast path on disk cache hit.
         if _is_valid_jpeg(output):
-            if request is not None and _etag_matches(request.headers.get("if-none-match"), etag):
-                return Response(status_code=304, headers=cache_headers)
-            return FileResponse(output, media_type="image/jpeg", headers=cache_headers)
+            return output, etag, cache_headers, None
 
         directory.mkdir(parents=True, exist_ok=True)
         with self._get_thumb_lock(digest):
@@ -1001,13 +1231,164 @@ class Dashboard:
                         temp_path = None
                 except (subprocess.SubprocessError, OSError, ValueError):
                     output.unlink(missing_ok=True)
-                    return JSONResponse({"error": "preview_extraction_failed"}, status_code=422)
+                    return None, "", {}, _error_response(
+                        request, "preview_extraction_failed", 422, code="PREVIEW_EXTRACTION_FAILED", always_include_code=always_include_code
+                    )
                 finally:
                     if temp_path is not None:
                         temp_path.unlink(missing_ok=True)
+        return output, etag, cache_headers, None
+
+    def thumbnail(self, task_id, request=None):
+        output, etag, cache_headers, err = self._resolve_thumbnail_file(
+            task_id, request, always_include_code=False
+        )
+        if err is not None:
+            return err
+        assert output is not None
         if request is not None and _etag_matches(request.headers.get("if-none-match"), etag):
             return Response(status_code=304, headers=cache_headers)
         return FileResponse(output, media_type="image/jpeg", headers=cache_headers)
+
+    def thumbnail_json(self, task_id: str, request: Request) -> JSONResponse:
+        output, etag, _, err = self._resolve_thumbnail_file(
+            task_id, request, always_include_code=True
+        )
+        if err is not None:
+            return err
+        assert output is not None
+        raw = output.read_bytes()
+        return JSONResponse(
+            {
+                "video_task_id": task_id,
+                "media_type": "image/jpeg",
+                "etag": etag,
+                "size": len(raw),
+                "data_b64": base64.b64encode(raw).decode("ascii"),
+            },
+            headers={"Cache-Control": "private, max-age=300"},
+        )
+
+    @staticmethod
+    def _read_media_chunk(path: Path, chunk_index: int) -> tuple[bytes, int, int] | None:
+        total_size = path.stat().st_size
+        total_chunks = max(1, math.ceil(total_size / _DASHBOARD_MEDIA_CHUNK_BYTES))
+        if chunk_index < 0 or chunk_index >= total_chunks:
+            return None
+        offset = chunk_index * _DASHBOARD_MEDIA_CHUNK_BYTES
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            chunk = handle.read(_DASHBOARD_MEDIA_CHUNK_BYTES)
+        return chunk, total_size, total_chunks
+
+    def video_chunk_json(self, task_id: str, chunk_index: int, request: Request) -> JSONResponse:
+        tasks_store, artifacts_store, ratings_store = self._stores(request)
+        include_nsfw = include_nsfw_from_headers(request.headers)
+        record = tasks_store.get(task_id)
+        if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
+            raise TaskNotFound(f"NOT_FOUND: {task_id}")
+        self._authorize_record_for_caller(record, require_write=False)
+        if record.status != "succeeded":
+            return _error_response(
+                request, "media_unavailable", 404, code="MEDIA_UNAVAILABLE", always_include_code=True
+            )
+        artifact_id = (record.delivery or {}).get("final_artifact_id") or record.artifact_id
+        if artifact_id:
+            artifact = artifacts_store.get(artifact_id, record.project_id)
+            source_path = Path(artifacts_store.content_path(artifact))
+            media_type = artifact.media_type or "video/mp4"
+            digest = artifact.sha256
+        elif record.service in {"higgsfield", "google-flow"}:
+            source_path = Path(self.member_adapter(record).content_path(record))
+            media_type = "video/mp4"
+            digest = str((record.media or {}).get("sha256") or "")
+        else:
+            return _error_response(
+                request, "media_unavailable", 404, code="MEDIA_UNAVAILABLE", always_include_code=True
+            )
+        if not source_path.is_file():
+            return _error_response(
+                request, "media_unavailable", 404, code="MEDIA_UNAVAILABLE", always_include_code=True
+            )
+        sliced = self._read_media_chunk(source_path, chunk_index)
+        if sliced is None:
+            return _error_response(
+                request, "chunk_out_of_range", 400, code="CHUNK_OUT_OF_RANGE", always_include_code=True
+            )
+        chunk_bytes, total_size, total_chunks = sliced
+        return JSONResponse(
+            {
+                "video_task_id": task_id,
+                "media_type": media_type,
+                "sha256": digest,
+                "size": total_size,
+                "chunk_index": chunk_index,
+                "total_chunks": total_chunks,
+                "data_b64": base64.b64encode(chunk_bytes).decode("ascii"),
+            },
+            headers={"Cache-Control": "private, max-age=300"},
+        )
+
+    def _find_owning_task_for_artifact(self, tasks_store: TaskStore, artifact_id: str) -> TaskRecord | None:
+        direct = tasks_store.find_by_artifact_or_task(artifact_id)
+        if direct is not None:
+            return direct
+        for rec in self.records(tasks_store):
+            req = rec.request or {}
+            if artifact_id in {
+                req.get("source_video_artifact_id"),
+                req.get("audio_artifact_id"),
+                req.get("character_image_artifact_id"),
+                req.get("source_artifact_id"),
+            }:
+                return rec
+            refs = req.get("references")
+            if isinstance(refs, dict):
+                for items in refs.values():
+                    if isinstance(items, list) and any(
+                        isinstance(it, dict) and it.get("artifact_id") == artifact_id for it in items
+                    ):
+                        return rec
+        return None
+
+    def artifact_chunk_json(self, artifact_id: str, chunk_index: int, request: Request) -> JSONResponse:
+        tasks_store, artifacts_store, ratings_store = self._stores(request)
+        include_nsfw = include_nsfw_from_headers(request.headers)
+        owner = self._find_owning_task_for_artifact(tasks_store, artifact_id)
+        caller = CALLER.get() or {}
+        caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
+        if owner is not None:
+            if not include_nsfw and tasks_store.is_record_nsfw(owner, ratings_store):
+                raise ArtifactNotFound(f"NOT_FOUND: {artifact_id}")
+            self._authorize_record_for_caller(owner, require_write=False)
+            artifact = artifacts_store.get(artifact_id, owner.project_id)
+        else:
+            if caller_org:
+                raise ArtifactNotFound(f"NOT_FOUND: {artifact_id}")
+            if not include_nsfw and ratings_store.is_nsfw(artifact_id):
+                raise ArtifactNotFound(f"NOT_FOUND: {artifact_id}")
+            artifact = artifacts_store.get(artifact_id)
+        source_path = Path(artifacts_store.content_path(artifact))
+        if not source_path.is_file():
+            raise ArtifactNotFound(f"NOT_FOUND: {artifact_id}")
+        sliced = self._read_media_chunk(source_path, chunk_index)
+        if sliced is None:
+            return _error_response(
+                request, "chunk_out_of_range", 400, code="CHUNK_OUT_OF_RANGE", always_include_code=True
+            )
+        chunk_bytes, total_size, total_chunks = sliced
+        return JSONResponse(
+            {
+                "artifact_id": artifact.artifact_id,
+                "media_type": artifact.media_type or "application/octet-stream",
+                "sha256": artifact.sha256,
+                "size": total_size,
+                "chunk_index": chunk_index,
+                "total_chunks": total_chunks,
+                "data_b64": base64.b64encode(chunk_bytes).decode("ascii"),
+            },
+            headers={"Cache-Control": "private, max-age=300"},
+        )
 
     def prewarm_thumbnail(self, task_id: str, request: Request | None = None) -> None:
         try:
@@ -1109,16 +1490,16 @@ class Dashboard:
             try:
                 body = json.loads(raw)
             except Exception:
-                return JSONResponse({"error": "invalid_json"}, status_code=400)
+                return _error_response(request, "invalid_json", 400, code="INVALID_JSON")
             if not isinstance(body, dict):
-                return JSONResponse({"error": "invalid_json"}, status_code=400)
+                return _error_response(request, "invalid_json", 400, code="INVALID_JSON")
         else:
             body = {}
         clean_unknown = bool(body.get("clean_unknown", True))
         clean_failed = bool(body.get("clean_failed", False))
         clean_cancelled = bool(body.get("clean_cancelled", False))
         if not clean_unknown and not clean_failed and not clean_cancelled:
-            return JSONResponse({"error": "empty_cleanup_selection"}, status_code=400)
+            return _error_response(request, "empty_cleanup_selection", 400, code="EMPTY_CLEANUP_SELECTION")
         result = await run_in_threadpool(
             lambda: self.cleanup_tasks(
                 request,
@@ -1130,30 +1511,66 @@ class Dashboard:
         return JSONResponse(result)
 
     async def endpoint(self, request: Request):
+        wujie_json_route = False
         try:
             action = request.url.path
             if action.startswith("/video/"):
                 action = action[len("/video"):]
+            wujie_json_route = (
+                action in {"/api/dashboard/query", "/api/tasks/query"}
+                or action.endswith("/thumbnail-json")
+                or "/video-chunk/" in action
+                or ("/api/artifacts/" in action and "/chunk/" in action)
+            )
             if action == "/api/model-catalog":
                 value = self.executor.catalog_view()
             elif action == "/api/capabilities":
                 value = self.executor.capabilities()
-            elif action == "/api/dashboard":
+            elif action == "/api/dashboard" and request.method == "GET":
                 value = await run_in_threadpool(self.snapshot, request)
+            elif action == "/api/dashboard/query" and request.method == "POST":
+                raw = await request.body()
+                if len(raw) > 65536:
+                    return _error_response(request, "request_too_large", 413, code="REQUEST_TOO_LARGE", always_include_code=True)
+                params_body = json.loads(raw) if raw else {}
+                if not isinstance(params_body, dict):
+                    raise ValueError("invalid query payload")
+                value = await run_in_threadpool(self.snapshot, request, params_body)
             elif action == "/api/tasks/stats":
                 value = await run_in_threadpool(self.task_stats_api, request)
             elif action == "/api/tasks" and request.method == "GET":
                 value = await run_in_threadpool(self.list_tasks_api, request)
+            elif action == "/api/tasks/query" and request.method == "POST":
+                raw = await request.body()
+                if len(raw) > 65536:
+                    return _error_response(request, "request_too_large", 413, code="REQUEST_TOO_LARGE", always_include_code=True)
+                params_body = json.loads(raw) if raw else {}
+                if not isinstance(params_body, dict):
+                    raise ValueError("invalid query payload")
+                value = await run_in_threadpool(self.list_tasks_api, request, params_body)
+            elif action.endswith("/thumbnail-json"):
+                return await run_in_threadpool(self.thumbnail_json, request.path_params["task_id"], request)
             elif action.endswith("/thumbnail"):
                 return await run_in_threadpool(self.thumbnail, request.path_params["task_id"], request)
+            elif "/video-chunk/" in action and request.method == "GET":
+                chunk_idx = int(request.path_params["chunk_index"])
+                return await run_in_threadpool(
+                    self.video_chunk_json, request.path_params["task_id"], chunk_idx, request
+                )
+            elif "/api/artifacts/" in action and "/chunk/" in action and request.method == "GET":
+                chunk_idx = int(request.path_params["chunk_index"])
+                return await run_in_threadpool(
+                    self.artifact_chunk_json, request.path_params["artifact_id"], chunk_idx, request
+                )
             elif action.endswith("/content"):
                 tasks_store, _, ratings_store = self._stores(request)
                 include_nsfw = include_nsfw_from_headers(request.headers)
                 record = tasks_store.get(request.path_params["task_id"])
                 if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
-                    return JSONResponse({"error": "not_found"}, status_code=404)
+                    return _error_response(request, "not_found", 404, code="NOT_FOUND")
+                self._authorize_record_for_caller(record, require_write=False)
                 if record.service not in {"higgsfield", "google-flow"}:
-                    return JSONResponse({"error": "not_found"}, status_code=404)
+                    return _error_response(request, "not_found", 404, code="NOT_FOUND")
                 path = await run_in_threadpool(self.member_adapter(record).content_path, record)
                 digest = (record.media or {}).get("sha256") or record.video_task_id
                 etag = f'"{digest}"'
@@ -1176,11 +1593,13 @@ class Dashboard:
                 def _delete():
                     tasks_store, _, _ = self._stores(request)
                     rec = tasks_store.get(task_id)
+                    self._authorize_record_for_caller(rec, require_write=True)
                     if rec.service == "comfyui" and rec.status not in {"succeeded", "failed", "cancelled"}:
                         settled = self.executor.comfyui.cancel(rec) if tasks_store is self.executor.tasks else rec
                         if settled.status not in {"succeeded", "failed", "cancelled"}:
                             return {
                                 "_conflict_pending": True,
+                                "code": "TASK_CANCEL_PENDING",
                                 "error": "task_cancel_pending",
                                 "status": settled.status,
                                 "stage": settled.runtime_stage,
@@ -1189,6 +1608,8 @@ class Dashboard:
                     return tasks_store.delete_task(task_id)
                 value = await run_in_threadpool(_delete)
                 if isinstance(value, dict) and value.pop("_conflict_pending", False):
+                    if not _is_studio_proxied(request):
+                        value.pop("code", None)
                     return JSONResponse(value, status_code=409)
             elif action.endswith("/result"):
                 def result():
@@ -1197,15 +1618,7 @@ class Dashboard:
                     record = tasks_store.get(request.path_params["task_id"])
                     if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
                         raise TaskNotFound(f"NOT_FOUND: {request.path_params['task_id']}")
-                    if record.service == "comfyui":
-                        import os
-                        from .delivery import CALLER
-                        if CALLER.get() is not None or os.getenv("VIDEO_PROJECT_SERVICE_URL", "").strip():
-                            self.executor.comfyui.authorize_record(record, require_write=False)
-                    if record.service in {"higgsfield", "google-flow"}:
-                        self.member_adapter(record).authorize_record(record)
-                    if record.service == "fal":
-                        self.executor.fal.authorize_record(record)
+                    self._authorize_record_for_caller(record, require_write=False)
                     self.executor.result(request.path_params["task_id"])
                     self.prewarm_thumbnail(request.path_params["task_id"], request)
                     return self.detail(request.path_params["task_id"], request)
@@ -1215,11 +1628,17 @@ class Dashboard:
                 async for chunk in request.stream():
                     body.extend(chunk)
                     if len(body) > 65536:
-                        return JSONResponse({"error": "request_too_large"}, status_code=413)
+                        return _error_response(request, "request_too_large", 413, code="REQUEST_TOO_LARGE")
                 if action.endswith('/title'):
                     inputs = TitleUpdate.model_validate_json(body)
                     task_id = request.path_params['task_id']
+                    def _authorize_title():
+                        tasks_store, _, _ = self._stores(request)
+                        record = tasks_store.get(task_id)
+                        self._authorize_record_for_caller(record, require_write=True)
+                        return tasks_store, record
                     if inputs.expected_title_revision is not None:
+                        await run_in_threadpool(_authorize_title)
                         naming = await run_in_threadpool(
                             titles.rename,
                             self.executor,
@@ -1229,8 +1648,7 @@ class Dashboard:
                         )
                     else:
                         def _rename_simple():
-                            tasks_store, _, _ = self._stores(request)
-                            record = tasks_store.get(task_id)
+                            tasks_store, record = _authorize_title()
                             current = titles.project(tasks_store, record)
                             return titles.update(tasks_store, record, inputs.title, current["title_revision"])
                         naming = await run_in_threadpool(_rename_simple)
@@ -1250,6 +1668,7 @@ class Dashboard:
                     def _update_rating():
                         tasks_store, _, ratings_store = self._stores(request)
                         record = tasks_store.get(task_id)
+                        self._authorize_record_for_caller(record, require_write=True)
                         vids = tasks_store.task_version_ids(record)
                         target_vids = vids if vids else [record.video_task_id]
                         for vid in target_vids:
@@ -1297,46 +1716,105 @@ class Dashboard:
                                "h3-fasth3" if effective_route == "h3-fasth3" else
                                "h3-singularity" if effective_route == "h3-singularity" else "h3")
                     if service not in {"comfyui", "h3", "h3-sol", "h3-fasth3", "h3-singularity", "fal", "grok", "google", "google-flow", "higgsfield"}:
-                        return JSONResponse({"error": "service_not_connected"}, status_code=409)
+                        return _error_response(request, "service_not_connected", 409, code="SERVICE_NOT_CONNECTED")
                     if service == "comfyui" and not self.executor.comfyui.configured():
-                        return JSONResponse({"error": "service_not_connected"}, status_code=409)
+                        return _error_response(request, "service_not_connected", 409, code="SERVICE_NOT_CONNECTED")
                     if service == "fal" and not self.executor.fal.connected():
-                        return JSONResponse({"error": "service_not_connected"}, status_code=409)
+                        return _error_response(request, "service_not_connected", 409, code="SERVICE_NOT_CONNECTED")
                     if service == "h3-sol":
                         selected_route = effective_route
                         route_config = self.executor.runtime_routes.get(selected_route)
                         route_requires_token = route_config is not None and route_config["requires_token"]
                         if (route_config is None and not (self.executor.sol_url and self.executor.sol_token)) or (route_requires_token and not self.executor.sol_token):
-                            return JSONResponse({"error": "service_not_connected"}, status_code=409)
+                            return _error_response(request, "service_not_connected", 409, code="SERVICE_NOT_CONNECTED")
                     if service == "h3-fasth3":
                         if (effective_route not in self.executor.runtime_routes and effective_route != self.executor.runtime_route) or not self.executor.fasth3_token:
-                            return JSONResponse({"error": "service_not_connected"}, status_code=409)
+                            return _error_response(request, "service_not_connected", 409, code="SERVICE_NOT_CONNECTED")
                     if service == "h3-singularity":
                         if (effective_route not in self.executor.runtime_routes and effective_route != self.executor.runtime_route) or not self.executor.singularity_token:
-                            return JSONResponse({"error": "service_not_connected"}, status_code=409)
+                            return _error_response(request, "service_not_connected", 409, code="SERVICE_NOT_CONNECTED")
                     kwargs = inputs.model_dump(exclude={"model"})
                     kwargs["route"] = effective_route
                     record, naming = await run_in_threadpool(titles.create, self.executor, model=inputs.model, **kwargs)
+                    caller = CALLER.get() or {}
+                    caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
+                    caller_user = str(caller.get("user_id") or "").strip() if isinstance(caller, dict) else ""
+                    if caller_org and not record.authority:
+                        record = await run_in_threadpool(
+                            self.executor.tasks.update,
+                            record,
+                            authority={"organization_id": caller_org, **({"user_id": caller_user} if caller_user else {})},
+                        )
                     value = {**self._public_task(record, self.executor.tasks), **naming}
             return JSONResponse(value, headers={"Cache-Control": "no-store"})
         except ChannelError as error:
             status = error.http_status if type(error.http_status) is int and 400 <= error.http_status <= 599 else 400
-            return JSONResponse({"error": error.public()}, status_code=status, headers={"Cache-Control": "no-store"})
+            return _error_response(
+                request,
+                error.public(),
+                status,
+                code="CHANNEL_ERROR",
+                always_include_code=wujie_json_route,
+                headers={"Cache-Control": "no-store"},
+            )
         except (TaskNotFound, ArtifactNotFound):
-            return JSONResponse({"error": "not_found"}, status_code=404)
+            return _error_response(request, "not_found", 404, code="NOT_FOUND", always_include_code=wujie_json_route)
         except PermissionError:
-            return JSONResponse({"error": "permission_denied"}, status_code=403)
+            return _error_response(request, "permission_denied", 403, code="PERMISSION_DENIED", always_include_code=wujie_json_route)
         except titles.TitleConflict:
-            return JSONResponse({"error": "title_conflict"}, status_code=409)
+            return _error_response(request, "title_conflict", 409, code="TITLE_CONFLICT", always_include_code=wujie_json_route)
         except TaskConflict:
-            return JSONResponse({"error": "idempotency_conflict"}, status_code=409)
+            return _error_response(request, "idempotency_conflict", 409, code="IDEMPOTENCY_CONFLICT", always_include_code=wujie_json_route)
         except (ValidationError, ValueError, KeyError, TypeError, ContentRatingError):
-            return JSONResponse({"error": "invalid_request"}, status_code=400)
+            return _error_response(request, "invalid_request", 400, code="INVALID_REQUEST", always_include_code=wujie_json_route)
         except (ExecutionError, ArtifactError, httpx.HTTPError):
-            return JSONResponse({"error": "upstream_operation_failed"}, status_code=502)
+            return _error_response(request, "upstream_operation_failed", 502, code="UPSTREAM_OPERATION_FAILED", always_include_code=wujie_json_route)
         except Exception:
             logging.getLogger(__name__).warning("Dashboard operation failed")
-            return JSONResponse({"error": "operation_failed"}, status_code=500)
+            return _error_response(request, "operation_failed", 500, code="OPERATION_FAILED", always_include_code=wujie_json_route)
+
+    async def internal_dashboard_declaration(self, request: Request) -> Response:
+        bundle = await run_in_threadpool(build_wujie_dashboard_bundle)
+        return Response(
+            content=bundle["declaration_bytes"],
+            media_type="application/json",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    async def internal_dashboard_index(self, request: Request) -> Response:
+        bundle = await run_in_threadpool(build_wujie_dashboard_bundle)
+        return Response(
+            content=bundle["index_bytes"],
+            media_type="application/json",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    async def internal_dashboard_asset(self, request: Request) -> Response:
+        raw_rel = str(request.path_params.get("asset_path") or "").strip().lstrip("/")
+        if not raw_rel or "\\" in raw_rel or ".." in raw_rel.split("/"):
+            return JSONResponse(
+                {"code": "ASSET_NOT_FOUND", "error": "asset_not_found"},
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
+        bundle = await run_in_threadpool(build_wujie_dashboard_bundle)
+        content = bundle["assets"].get(raw_rel)
+        if content is None:
+            return JSONResponse(
+                {"code": "ASSET_NOT_FOUND", "error": "asset_not_found"},
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
+        ext = Path(raw_rel).suffix.lower()
+        media_type = _WUJIE_ALLOWED_ASSET_MIMES.get(ext, "application/octet-stream")
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={
+                "Cache-Control": "private, max-age=300",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     def routes(self):
         from .member_dashboard import MemberDashboard
@@ -1363,15 +1841,26 @@ class Dashboard:
                     return FileResponse(candidate, headers={"Cache-Control": "no-cache"})
             return JSONResponse({"error": "not_found"}, status_code=404)
 
-        return [*self.resources.routes(), *members.routes(), Route("/dashboard", shell), Route("/dashboard/", shell),
+        return [*self.resources.routes(), *members.routes(),
+                Route("/internal/dashboard/declaration", self.internal_dashboard_declaration, methods=["GET"]),
+                Route("/video/internal/dashboard/declaration", self.internal_dashboard_declaration, methods=["GET"]),
+                Route("/internal/dashboard/index", self.internal_dashboard_index, methods=["GET"]),
+                Route("/video/internal/dashboard/index", self.internal_dashboard_index, methods=["GET"]),
+                Route("/internal/dashboard/assets/{asset_path:path}", self.internal_dashboard_asset, methods=["GET"]),
+                Route("/video/internal/dashboard/assets/{asset_path:path}", self.internal_dashboard_asset, methods=["GET"]),
+                Route("/dashboard", shell), Route("/dashboard/", shell),
                 Route("/dashboard/frontend/{name:path}", asset),
                 Route("/dashboard/static/{name:path}", asset),
                 Route("/dashboard/tasks/{task_id:str}", task_shell),
                 Route("/api/dashboard", self.endpoint), Route("/video/api/dashboard", self.endpoint),
+                Route("/api/dashboard/query", self.endpoint, methods=["POST"]),
+                Route("/video/api/dashboard/query", self.endpoint, methods=["POST"]),
                 Route("/api/capabilities", self.endpoint), Route("/video/api/capabilities", self.endpoint),
                 Route("/api/model-catalog", self.endpoint), Route("/video/api/model-catalog", self.endpoint),
                 Route("/api/tasks", self.endpoint, methods=["GET", "POST"]),
                 Route("/video/api/tasks", self.endpoint, methods=["GET", "POST"]),
+                Route("/api/tasks/query", self.endpoint, methods=["POST"]),
+                Route("/video/api/tasks/query", self.endpoint, methods=["POST"]),
                 Route("/api/tasks/stats", self.endpoint, methods=["GET"]),
                 Route("/video/api/tasks/stats", self.endpoint, methods=["GET"]),
                 Route("/api/tasks/cleanup", self.endpoint, methods=["POST"]),
@@ -1384,10 +1873,17 @@ class Dashboard:
                 Route("/video/api/tasks/{task_id:str}/content-rating", self.endpoint, methods=["POST"]),
                 Route("/api/tasks/{task_id:str}/thumbnail", self.endpoint),
                 Route("/video/api/tasks/{task_id:str}/thumbnail", self.endpoint),
+                Route("/api/tasks/{task_id:str}/thumbnail-json", self.endpoint, methods=["GET"]),
+                Route("/video/api/tasks/{task_id:str}/thumbnail-json", self.endpoint, methods=["GET"]),
+                Route("/api/tasks/{task_id:str}/video-chunk/{chunk_index:str}", self.endpoint, methods=["GET"]),
+                Route("/video/api/tasks/{task_id:str}/video-chunk/{chunk_index:str}", self.endpoint, methods=["GET"]),
                 Route("/api/tasks/{task_id:str}/content", self.endpoint),
                 Route("/video/api/tasks/{task_id:str}/content", self.endpoint),
                 Route("/api/tasks/{task_id:str}/result", self.endpoint, methods=["POST"]),
                 Route("/video/api/tasks/{task_id:str}/result", self.endpoint, methods=["POST"]),
                 Route("/api/tasks/{task_id:str}/title", self.endpoint, methods=["POST"]),
                 Route("/video/api/tasks/{task_id:str}/title", self.endpoint, methods=["POST"]),
-                Route("/api/artifacts/import", self.endpoint, methods=["POST"])]
+                Route("/api/artifacts/{artifact_id:str}/chunk/{chunk_index:str}", self.endpoint, methods=["GET"]),
+                Route("/video/api/artifacts/{artifact_id:str}/chunk/{chunk_index:str}", self.endpoint, methods=["GET"]),
+                Route("/api/artifacts/import", self.endpoint, methods=["POST"]),
+                Route("/video/api/artifacts/import", self.endpoint, methods=["POST"])]

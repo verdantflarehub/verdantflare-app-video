@@ -1650,7 +1650,7 @@ async def artifact_content(request: Request) -> Response:
             headers=cache_headers,
         )
     except (ValueError, ArtifactNotFound):
-        return JSONResponse({"error": "artifact_not_found"}, status_code=404)
+        return JSONResponse({"code": "ARTIFACT_NOT_FOUND", "error": "artifact_not_found"}, status_code=404)
 
 
 async def internal_clear_rating(request: Request) -> JSONResponse:
@@ -1681,7 +1681,7 @@ async def internal_clear_rating(request: Request) -> JSONResponse:
         )
         return JSONResponse(res)
     except TaskNotFound:
-        return JSONResponse({"error": "not_found"}, status_code=404)
+        return JSONResponse({"code": "NOT_FOUND", "error": "not_found"}, status_code=404)
     except ContentRatingError as e:
         return JSONResponse({"error": str(e), "code": e.code}, status_code=400)
 
@@ -1714,9 +1714,18 @@ async def internal_mark_rating(request: Request) -> JSONResponse:
         )
         return JSONResponse(res)
     except TaskNotFound:
-        return JSONResponse({"error": "not_found"}, status_code=404)
+        return JSONResponse({"code": "NOT_FOUND", "error": "not_found"}, status_code=404)
     except ContentRatingError as e:
         return JSONResponse({"error": str(e), "code": e.code}, status_code=400)
+
+
+def expected_video_bearer_tokens() -> list[str]:
+    tokens: list[str] = []
+    for env_key in ("STUDIO_APP_VIDEO_MCP_TOKEN", "VIDEO_MCP_BEARER_TOKEN"):
+        val = os.environ.get(env_key, "").strip()
+        if val and val not in tokens:
+            tokens.append(val)
+    return tokens
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
@@ -1731,14 +1740,22 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             response.headers["X-Content-Type-Options"] = "nosniff"
             response.headers["Referrer-Policy"] = "no-referrer"
             return response
-        token = os.environ.get("VIDEO_MCP_BEARER_TOKEN", "").strip()
-        if norm_path.startswith(("/api/", "/internal/")) and not token:
-            return JSONResponse({"error": "authentication_not_configured"}, status_code=503)
-        if token and not hmac.compare_digest(request.headers.get("authorization", ""), f"Bearer {token}"):
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
-        caller = {'user_id': request.headers.get('X-User-Id', ''),
-                  'organization_id': request.headers.get('X-Organization-Id', '')}
-        context_token = CALLER.set(caller if token else None)
+        tokens = expected_video_bearer_tokens()
+        if norm_path.startswith(("/api/", "/internal/")) and not tokens:
+            return JSONResponse({"code": "AUTHENTICATION_NOT_CONFIGURED", "error": "authentication_not_configured"}, status_code=503)
+        if tokens:
+            auth_values = request.headers.getlist("authorization")
+            if len(auth_values) != 1:
+                return JSONResponse({"code": "UNAUTHORIZED", "error": "unauthorized"}, status_code=401)
+            presented = auth_values[0]
+            if not any(hmac.compare_digest(presented, f"Bearer {tok}") for tok in tokens):
+                return JSONResponse({"code": "UNAUTHORIZED", "error": "unauthorized"}, status_code=401)
+        caller = {
+            'user_id': request.headers.get('X-User-Id', ''),
+            'organization_id': request.headers.get('X-Organization-Id', ''),
+            'station_id': request.headers.get('X-Station-Id', ''),
+        }
+        context_token = CALLER.set(caller if tokens else None)
         try:
             response = await call_next(request)
         finally:

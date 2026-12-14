@@ -284,4 +284,120 @@ test('local H3-Regenerate-2K card renders VSR2VA capability badge, 2K output pil
   assert.doesNotMatch(html, /<strong>V2V<\/strong>/);
   assert.match(html, /aria-label="输出规格胶囊"><span>2K<\/span><span>4S-15S<\/span>/);
   assert.match(html, /执行适配已就绪/);
+  assert.match(html, /data-open-operator="video-engine-cluster"[^>]*>打开算子 ↗<\/button>/);
+});
+
+test('local operator cards render exact 4 operator targets while cloud and unsplit local cards never render operator buttons', () => {
+  const calls = [];
+  let clickHandler = null;
+  const context = vm.createContext({
+    URL,
+    $wujie: {
+      props: {
+        appSDK: {
+          capabilities: {
+            call: async (cap, payload) => {
+              calls.push({ cap, payload });
+              return { ok: true };
+            },
+          },
+        },
+      },
+    },
+  });
+  vm.runInContext(readFileSync(new URL('../frontend/model-catalog.js', import.meta.url), 'utf8'), context);
+  const nodes = {};
+  const root = {
+    innerHTML: '',
+    addEventListener(type, fn) { if (type === 'click') clickHandler = fn; },
+    removeEventListener() {},
+    querySelectorAll: () => [],
+    querySelector: selector => nodes[selector] ??= {},
+  };
+  const view = new context.VideoCatalogView(root, async () => ({}));
+  const mkModel = (id, model_id, display_name, business_type = 'video_generation') => ({
+    id,
+    model_id,
+    display_name,
+    business_type,
+    description: display_name,
+    identity_review: 'approved',
+    billing_modes: ['local_resources'],
+    upstream_model_id: model_id,
+    execution_status: 'ready',
+    supplier_profiles: [],
+    team_profiles: [],
+  });
+  const localModels = [
+    mkModel('local-h3', 'minimax-h3', 'MiniMax H3'),
+    mkModel('local-h3-regenerate-2k-ic', 'open-h3-regenerate-2k-ic', 'H3-Regenerate-2K', 'video_upscale'),
+    mkModel('local-rife', 'rife', 'RIFE', 'frame_interpolation'),
+    mkModel('local-depth-anything', 'video-depth-anything', 'Video Depth Anything', 'depth_estimation'),
+    mkModel('local-latentsync-1-6', 'latentsync-1.6', 'LatentSync 1.6', 'video_editing'),
+    mkModel('local-h3-character-swap', 'h3-character-swap', 'MiniMax H3 Character Swap', 'video_editing'),
+    mkModel('local-h3-motion-transfer', 'h3-motion-transfer', 'MiniMax H3 Motion Transfer', 'motion_control'),
+    mkModel('local-seedvr2', 'seedvr2', 'SeedVR2', 'video_upscale'),
+    mkModel('local-h3-latent-upscaler', 'h3-latent-upscaler', 'H3 Latent Upscaler', 'video_processing'),
+    mkModel('comfyui:wan22', 'comfyui:wan22', 'ComfyUI Wan 2.2'),
+  ];
+  const cloudModels = [
+    mkModel('h3', 'minimax-h3', 'MiniMax H3'),
+    mkModel('seedance', 'seedance-2.5', 'Seedance 2.5'),
+  ];
+  view.set({
+    state: 'ready',
+    snapshot_id: 'operator-targets',
+    channels: [
+      { id: 'local', display_name: '本地', models: localModels },
+      { id: 'higgsfield', display_name: 'Higgsfield', models: cloudModels },
+    ],
+    conflicts: [],
+    groups: [
+      ...localModels.map(m => ({ id: `local:${m.id}`, entries: [{ channel_id: 'local', entry_id: m.id }] })),
+      ...cloudModels.map(m => ({ id: `hf:${m.id}`, entries: [{ channel_id: 'higgsfield', entry_id: m.id }] })),
+    ],
+  });
+
+  const html = nodes['[data-catalog-results]'].innerHTML;
+  const matches = [...html.matchAll(/data-open-operator="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(matches, [
+    'video-engine-cluster',
+    'video-engine-cluster',
+    'video-engine-cluster',
+    'video-engine-cluster',
+    'video-lipsync',
+    'video-minimax-h3-character-swap',
+    'video-minimax-h3-motion-transfer',
+  ]);
+
+  assert.ok(typeof clickHandler === 'function');
+  for (const targetAppId of [
+    'video-engine-cluster',
+    'video-lipsync',
+    'video-minimax-h3-character-swap',
+    'video-minimax-h3-motion-transfer',
+  ]) {
+    let prevented = false;
+    let stopped = false;
+    clickHandler({
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; },
+      target: {
+        closest(sel) {
+          if (sel === '[data-open-operator]') {
+            return { getAttribute: () => targetAppId, dataset: { openOperator: targetAppId } };
+          }
+          return null;
+        },
+      },
+    });
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    { cap: 'navigation.openApp', payload: { appId: 'video-engine-cluster', path: '/' } },
+    { cap: 'navigation.openApp', payload: { appId: 'video-lipsync', path: '/' } },
+    { cap: 'navigation.openApp', payload: { appId: 'video-minimax-h3-character-swap', path: '/' } },
+    { cap: 'navigation.openApp', payload: { appId: 'video-minimax-h3-motion-transfer', path: '/' } },
+  ]);
 });

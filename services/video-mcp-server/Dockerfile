@@ -1,16 +1,19 @@
 FROM docker.io/library/node:22-bookworm-slim AS frontend-build
 WORKDIR /frontend
-COPY frontend/package.json ./
-RUN corepack enable && pnpm install --no-frozen-lockfile
+COPY frontend/package.json frontend/pnpm-lock.yaml ./
+RUN corepack enable && pnpm install --frozen-lockfile
 COPY frontend ./
 RUN pnpm run build
+
+FROM scratch AS dashboard-dist
+COPY --from=frontend-build /frontend/dist /dist
 
 FROM docker.io/library/python:3.11.10-slim
 
 ARG PYPI_INDEX_URL=https://pypi.org/simple
 LABEL org.opencontainers.image.source="https://github.com/verdantflarehub/verdantflare-app-video"
 LABEL org.opencontainers.image.title="VerdantFlare Video MCP Server"
-LABEL org.opencontainers.image.version="0.17.131"
+LABEL org.opencontainers.image.version="0.17.132"
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 COPY pyproject.toml .
