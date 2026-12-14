@@ -1,5 +1,6 @@
 """HTTP regression for undispatched grants without running a model."""
 
+from contextlib import closing
 import os
 from pathlib import Path
 import tempfile
@@ -18,9 +19,9 @@ class ReclaimApiTests(unittest.TestCase):
                  "visible_gpu_uuids": ["GPU-A"], "supervisor_pid": os.getpid(), "supervisor_starttime_ticks": 1}
         class Engine:
             def health(self): return {"ready": True}
-        with tempfile.TemporaryDirectory() as tmp, patch("h3_fasth3.api.read_runtime_identity", return_value=ident):
-            queue = Queue(Path(tmp) / "tasks")
-            self.addCleanup(queue.close)
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        with patch("h3_fasth3.api.read_runtime_identity", return_value=ident):
+            queue = self.enterContext(closing(Queue(Path(tmp) / "tasks")))
             app = create_app(queue, lambda: Engine(), "test-token")
             with TestClient(app) as client:
                 headers = {"Authorization": "Bearer test-token"}

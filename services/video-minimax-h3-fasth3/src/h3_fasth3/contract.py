@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from pathlib import Path
@@ -159,60 +160,43 @@ def check_weights_health(
     gpu_worker_active: bool = False,
     active_task_ids: list[str] | None = None,
 ) -> dict:
-    """Zero-CUDA file existence and locked byte-size verification for GET /health."""
-    resolved_base = Path(
-        model_root
-        or os.environ.get("FASTH3_MODEL_ROOT")
-        or os.environ.get("H3_BASE_MODEL_ROOT", "/models/MiniMax-H3")
-    )
-    resolved_component = Path(
-        component_root
-        or os.environ.get("FASTH3_COMPONENT_MODEL_ROOT")
-        or os.environ.get("H3_COMPONENT_MODEL_ROOT", str(resolved_base / "singularity"))
-    )
-
-    exact_size_checks: list[tuple[str, Path, int]] = [
-        (
-            "fasth3_nvfp4_diffusion",
-            resolved_base / "candidates" / "a1_fasth3_nvfp4" / "fasth3_omniref_qad_nvfp4_comfy.safetensors",
-            13_773_998_700,
-        ),
-        (
-            "shared_qwen32b_nvfp4_awq",
-            resolved_base
-            / "candidates"
-            / "shared"
-            / "text_encoders"
-            / "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
-            15_687_142_551,
-        ),
-        (
-            "shared_video_vae_fp16",
-            resolved_base / "candidates" / "shared" / "vae" / "minimax_h3_video_vae_fp16.safetensors",
-            5_207_808_496,
-        ),
-        (
-            "shared_audio_vae",
-            resolved_component
-            / "vae"
-            / os.environ.get("FASTH3_AUDIO_VAE_NAME", "minimax_h3_audio_vae_fp32.safetensors"),
-            605_254_808,
-        ),
-    ]
-
-    for label, path, expected_bytes in exact_size_checks:
-        if not path.is_file():
-            raise RuntimeErrorCode(f"weight_missing:{label}")
-        if path.stat().st_size != expected_bytes:
-            raise RuntimeErrorCode(f"weight_size_mismatch:{label}")
+    """Check the same offline Hugging Face cache that the local Omni process uses."""
+    hub = Path(model_root or os.environ.get("HF_HUB_CACHE", "/models/MiniMax-H3/omni/hub"))
+    revisions = {}
+    for repo, revision, folder in (
+        ("FastH3-Omni-NVFP4-QAD", os.getenv("FASTH3_MODEL_REVISION") or None, ""),
+        ("FastH3-NVFP4-VAE-Decoder", "ddd17469cab7e490b1a04baaf26b247f0f0dcf0e", "fast-8L"),
+    ):
+        base = hub / ("models--FastVideo--" + repo)
+        if revision is None:
+            try:
+                revision = (base / "refs/main").read_text().strip()
+            except OSError:
+                raise RuntimeErrorCode("weight_missing:" + repo) from None
+        if not re.fullmatch("[a-f0-9]{40}", revision):
+            raise RuntimeErrorCode("weight_revision_invalid:" + repo)
+        snapshot = base / "snapshots" / revision / folder
+        revisions[repo] = revision
+        weights = list(snapshot.rglob("*.safetensors"))
+        for index in snapshot.rglob("*.safetensors.index.json"):
+            try:
+                shards = set(json.loads(index.read_text(encoding="utf8"))["weight_map"].values())
+                if not shards or any(index.parent / name not in weights for name in shards):
+                    raise ValueError
+            except (OSError, KeyError, AttributeError, ValueError, TypeError):
+                raise RuntimeErrorCode("weight_index_invalid:" + repo) from None
+        if not weights or any(not file.is_file() or file.stat().st_size == 0 for file in weights):
+            raise RuntimeErrorCode("weight_missing:" + repo)
 
     version = os.environ.get("FASTH3_RUNTIME_VERSION", f"video-minimax-h3-fasth3-v{__version__}")
     return {
         "ready": True,
         "runtime_version": version,
-        "architecture": "m-a-subprocess-supervisor",
+        "architecture": "vllm-omni-subprocess",
+        "weight_revisions": revisions,
+        "readiness_scope": "offline_cache",
         "default_quality_profile": DEFAULT_QUALITY_PROFILE,
-        "model": "fasth3_omniref_qad_nvfp4_comfy.safetensors",
+        "model": "FastVideo/FastH3-Omni-NVFP4-QAD",
         "nfe": FASTH3_NFE,
         "gpu_worker_active": bool(gpu_worker_active),
         "active_task_ids": list(active_task_ids or []),

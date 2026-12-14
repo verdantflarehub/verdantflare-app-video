@@ -1,0 +1,194 @@
+"""Lease-local vLLM-Omni process and the FastH3 multipart contract."""
+from contextlib import contextmanager, ExitStack
+from fractions import Fraction
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import time
+
+import httpx
+
+from .contract import resolve_geometry, resolve_timing
+from .errors import RuntimeErrorCode
+from .image_guides import validate_guides
+
+MODEL = "FastVideo/FastH3-Omni-NVFP4-QAD"
+
+
+def probe(path, count=False):
+    args = ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json"]
+    if count:
+        args.append("-count_frames")
+    return json.loads(subprocess.check_output([*args, str(path)], timeout=120))
+
+
+def output_info(path, geometry, frames):
+    data = probe(path, True)
+    streams = {s["codec_type"]: s for s in data["streams"]}
+    if "video" not in streams or "audio" not in streams:
+        raise RuntimeErrorCode("omni_missing_stream")
+    v, a = streams["video"], streams["audio"]
+    if (v["width"], v["height"], int(v["nb_read_frames"]), Fraction(v["r_frame_rate"])) != (
+            geometry["width"], geometry["height"], frames, 24):
+        raise RuntimeErrorCode("omni_output_mismatch")
+    if int(a.get("nb_read_frames", 0)) < 1:
+        raise RuntimeErrorCode("omni_empty_audio")
+    with path.open("rb") as fp:
+        digest = hashlib.file_digest(fp, "sha256").hexdigest()
+    return dict(width=v["width"], height=v["height"], frames=frames, frame_rate=v["r_frame_rate"],
+                duration_seconds=float(data["format"]["duration"]), video_codec=v["codec_name"],
+                audio_codec=a["codec_name"], audio_sample_rate=int(a["sample_rate"]),
+                video_duration_seconds=float(v["duration"]), audio_duration_seconds=float(a["duration"]),
+                audio_channels=a["channels"], sha256=digest, bytes=path.stat().st_size)
+
+
+def media_type(path, kind):
+    with path.open("rb") as fp:
+        header = fp.read(16)
+    if kind == "images":
+        if header.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "png", "image/png"
+        if header.startswith(b"\xff\xd8"):
+            return "jpg", "image/jpeg"
+        if header[8:12] == b"WEBP":
+            return "webp", "image/webp"
+    elif kind == "videos" and header[4:8] == b"ftyp":
+        return "mp4", "video/mp4"
+    elif kind == "audios":
+        if header[8:12] == b"WAVE":
+            return "wav", "audio/wav"
+        if header.startswith(b"fLaC"):
+            return "flac", "audio/flac"
+        if header.startswith(b"ID3") or header[:2] in (b"\xff\xfb", b"\xff\xf3"):
+            return "mp3", "audio/mpeg"
+    raise RuntimeErrorCode("unsupported_reference_media")
+
+
+def canvas(request, files):
+    ratio = request["target"]["aspect_ratio"]
+    size = None
+    if ratio == "adaptive":
+        visual = (files["images"] or files["videos"])[0]
+        v = next(s for s in probe(visual)["streams"] if s["codec_type"] == "video")
+        size = v["width"], v["height"]
+    return resolve_geometry(ratio, size)
+
+
+@contextmanager
+def multipart(request, files, geometry):
+    timing = resolve_timing(request["seconds"])
+    w, h = geometry["width"], geometry["height"]
+    data = dict(prompt=request["prompt"], size=f"{w}x{h}", fps="24",
+                num_frames=str(timing["frames"]), seed=str(request.get("seed", 7)),
+                num_inference_steps="8", guidance_scale="1", extra_params='{"task":"ref2va"}')
+    guides = request.get("image_guides")
+    validate_guides(guides, len(files["images"]), timing["frames"], request.get("image_guidance"))
+    if request.get("image_guidance") == "first_frame":
+        guides = [{"image_index": 0, "frame_index": 0}]
+    with ExitStack() as stack:
+        uploads = []
+        def upload(key, path, kind):
+            ext, mime = media_type(path, kind)
+            file = stack.enter_context(path.open("rb"))
+            uploads.append((key, (f"ref_{len(uploads)}.{ext}", file, mime)))
+
+        for kind in ("images", "videos", "audios"):
+            for path in files[kind]:
+                if kind in ("videos", "audios") and float(probe(path)["format"]["duration"]) > 15:
+                    raise RuntimeErrorCode("reference_duration_exceeded")
+                if kind != "audios" or request.get("audio_guidance") != "timeline":
+                    upload("input_references", path, kind)
+        manifest, by_image = [], {}
+        for guide in guides or []:
+            idx = guide["image_index"]
+            if idx not in by_image:
+                path = files["images"][idx]
+                stream = probe(path)["streams"][0]
+                if (stream["width"], stream["height"]) != (w, h):
+                    raise RuntimeErrorCode("image_guide_canvas_mismatch")
+                by_image[idx] = len(by_image)
+                upload("guide_files", path, "images")
+            manifest.append(dict(frame_index=guide["frame_index"], image={"upload_index": by_image[idx]}))
+        if request.get("audio_guidance") == "timeline":
+            upload("guide_files", files["audios"][0], "audios")
+            if not manifest or manifest[0]["frame_index"]:
+                manifest.insert(0, {"frame_index": 0})
+            manifest[0]["audio"] = {"upload_index": len(by_image)}
+        if len(manifest) > 8:
+            raise RuntimeErrorCode("too_many_timeline_guides")
+        if manifest:
+            data.update(timeline_guides=json.dumps(manifest), quality="lossless")
+        yield data, uploads
+
+
+@contextmanager
+def service():
+    # Inherit the supervisor's process group so lease revocation reaps descendants.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = {k: v for k, v in os.environ.items() if not k.endswith(("_TOKEN", "_SECRET", "_PASSWORD"))}
+    env.update(VLLM_WORKER_MULTIPROC_METHOD="spawn", VLLM_OMNI_VIDEO_SYNC_TIMEOUT="7200",
+               HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    args = ["vllm", "serve", MODEL, "--omni", "--config", "/opt/h3-fasth3/omni.yaml",
+            "--host", "127.0.0.1", "--port", str(port)]
+    if env.get("FASTH3_MODEL_REVISION"):
+        args.extend(["--revision", env["FASTH3_MODEL_REVISION"]])
+    proc = subprocess.Popen(args, env=env)
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=7200) as client:
+            deadline = time.monotonic() + 3600
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeErrorCode("omni_start_failed")
+                try:
+                    if client.get("/health", timeout=3).status_code == 200:
+                        break
+                except httpx.TransportError:
+                    pass
+                time.sleep(1)
+            else:
+                raise RuntimeErrorCode("omni_start_timeout")
+            yield client
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+
+
+def run(request, files, output: Path, stage):
+    started = time.monotonic()
+    geo = canvas(request, files)
+    timing = resolve_timing(request["seconds"])
+    temp = output.with_suffix(".partial.mp4")
+    try:
+        with multipart(request, files, geo) as (data, uploads), service() as client:
+            ready = time.monotonic()
+            stage("sampling")
+            with client.stream("POST", "/v1/videos/sync", data=data, files=uploads) as response:
+                if response.status_code != 200:
+                    raise RuntimeErrorCode(f"omni_http_{response.status_code}")
+                with temp.open("xb") as fp:
+                    for chunk in response.iter_bytes(1024 * 1024):
+                        if fp.tell() + len(chunk) > 1024**3:
+                            raise RuntimeErrorCode("omni_output_too_large")
+                        fp.write(chunk)
+            finished = time.monotonic()
+        stage("encoding")
+        media = output_info(temp, geo, timing["frames"])
+        temp.replace(output)
+    finally:
+        temp.unlink(missing_ok=True)
+    return dict(content_sha256=media["sha256"], media=media, model=MODEL, lora=None,
+                runtime_metrics=dict(backend="vllm-omni", quality_profile="fasth3-nvfp4",
+                                    resolved_output={**geo, **timing}, nfe=8,
+                                    seed=request.get("seed", 7), sequence_frames=media["frames"],
+                                    model_load_seconds=ready-started, generation_seconds=finished-ready,
+                                    runtime_total_seconds=time.monotonic()-started))

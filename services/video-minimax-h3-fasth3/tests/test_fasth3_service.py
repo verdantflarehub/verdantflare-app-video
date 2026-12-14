@@ -64,45 +64,16 @@ def _make_video_payload(
 
 
 def _populate_fasth3_sparse_weights(base_root: Path) -> None:
-    exact_files = [
-        (
-            base_root / "candidates" / "a1_fasth3_nvfp4" / "fasth3_omniref_qad_nvfp4_comfy.safetensors",
-            13_773_998_700,
-        ),
-        (
-            base_root
-            / "candidates"
-            / "shared"
-            / "text_encoders"
-            / "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
-            15_687_142_551,
-        ),
-        (
-            base_root / "candidates" / "shared" / "vae" / "minimax_h3_video_vae_fp16.safetensors",
-            5_207_808_496,
-        ),
-        (
-            base_root / "singularity" / "vae" / "minimax_h3_audio_vae_fp32.safetensors",
-            605_254_808,
-        ),
-    ]
-    for path, size in exact_files:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"")
-        if os.name == "nt":
-            import ctypes
-            import msvcrt
-
-            subprocess.run(["fsutil", "sparse", "setflag", str(path)], check=True, capture_output=True)
-            subprocess.run(["fsutil", "sparse", "setrange", str(path), "0", str(size)], check=True, capture_output=True)
-            with path.open("r+b") as handle:
-                hfile = ctypes.c_void_p(msvcrt.get_osfhandle(handle.fileno()))
-                new_pos = ctypes.c_longlong(0)
-                ctypes.windll.kernel32.SetFilePointerEx(hfile, ctypes.c_longlong(size), ctypes.byref(new_pos), 0)
-                ctypes.windll.kernel32.SetEndOfFile(hfile)
-        else:
-            with path.open("wb") as handle:
-                handle.truncate(size)
+    for name, rev, folder in (
+        ("FastH3-Omni-NVFP4-QAD", "a" * 40, ""),
+        ("FastH3-NVFP4-VAE-Decoder", "ddd17469cab7e490b1a04baaf26b247f0f0dcf0e", "fast-8L"),
+    ):
+        repo = base_root / ("models--FastVideo--" + name)
+        (repo / "refs").mkdir(parents=True)
+        (repo / "refs/main").write_text(rev)
+        snapshot = repo / "snapshots" / rev / folder
+        snapshot.mkdir(parents=True)
+        (snapshot / "model.safetensors").write_bytes(b"fixture")
 
 
 class FastH3ServiceTests(unittest.TestCase):
@@ -190,9 +161,14 @@ class FastH3ServiceTests(unittest.TestCase):
             for key in health["capabilities"]:
                 self.assertFalse(key.startswith("regenerate_2k"), f"unexpected key {key}")
 
-            bad_file = base / "candidates" / "a1_fasth3_nvfp4" / "fasth3_omniref_qad_nvfp4_comfy.safetensors"
-            bad_file.write_bytes(b"short")
-            with self.assertRaisesRegex(RuntimeErrorCode, "weight_size_mismatch:fasth3_nvfp4_diffusion"):
+            bad_file = base / "models--FastVideo--FastH3-Omni-NVFP4-QAD/snapshots" / ("a"*40) / "model.safetensors"
+            index = bad_file.with_suffix(".safetensors.index.json")
+            index.write_text('{"weight_map":{"layer":"missing.safetensors"}}')
+            with self.assertRaisesRegex(RuntimeErrorCode, "weight_index_invalid"):
+                check_weights_health(model_root=base)
+            index.write_text('{"weight_map":{"layer":"model.safetensors"}}')
+            bad_file.write_bytes(b"")
+            with self.assertRaisesRegex(RuntimeErrorCode, "weight_missing:FastH3"):
                 check_weights_health(model_root=base, component_root=base / "singularity")
 
         gpu_uuid = "GPU-798fb508-830f-b538-6733-72ed6d210d40"
