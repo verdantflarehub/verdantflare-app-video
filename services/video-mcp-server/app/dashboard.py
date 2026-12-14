@@ -65,7 +65,7 @@ def build_wujie_dashboard_bundle(
     app_version: str | None = None,
     dist_dir: Path | None = None,
 ) -> dict[str, Any]:
-    version = (app_version or __version__).strip() or "0.17.134"
+    version = (app_version or __version__).strip() or "0.17.135"
     target_dist = (dist_dir or DIST).resolve()
     asset_bytes: dict[str, bytes] = {}
     if (target_dist / "index.html").is_file():

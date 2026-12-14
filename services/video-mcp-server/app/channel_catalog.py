@@ -343,6 +343,81 @@ def project(executor):
             }
             execution['local'][entry_id] = dict(exec_doc)
             execution['comfyui'][entry_id] = dict(exec_doc)
+    from .operator_forward import CHARSWAP, MOTION_TRANSFER, operator_url
+
+    operator_entries = [
+        (
+            CHARSWAP,
+            {
+                'id': 'local-h3-character-swap',
+                'model_id': 'h3-character-swap',
+                'upstream_model_id': 'h3-character-swap',
+                'display_name': 'MiniMax H3 Character Swap',
+                'entry_kind': 'model',
+                'business_type': 'video_editing',
+                'identity_review': 'pending',
+                'description': '用参考图中的角色替换原视频中的人物。',
+                'declaration_source': 'operator_forward',
+                'execution_status': 'ready',
+                'supplier_profiles': [],
+                'team_profiles': [],
+                'billing_modes': ['local_resources'],
+            },
+            {'local-h3-character-swap', 'h3-character-swap', 'h3-character-swap-lora', 'minimax-h3-character-swap'},
+            'video.character_swap',
+        ),
+        (
+            MOTION_TRANSFER,
+            {
+                'id': 'local-h3-motion-transfer',
+                'model_id': 'h3-motion-transfer',
+                'upstream_model_id': 'h3-motion-transfer',
+                'display_name': 'MiniMax H3 Motion Transfer',
+                'entry_kind': 'model',
+                'business_type': 'motion_control',
+                'identity_review': 'pending',
+                'description': '使用参考视频驱动目标角色，返回成片和同步动作对比片。',
+                'declaration_source': 'operator_forward',
+                'execution_status': 'ready',
+                'supplier_profiles': [],
+                'team_profiles': [],
+                'billing_modes': ['local_resources'],
+            },
+            {'local-h3-motion-transfer', 'h3-motion-transfer', 'minimax-h3-motion-transfer'},
+            'video.motion_transfer',
+        ),
+    ]
+    active_operators = [item for item in operator_entries if operator_url(item[0])]
+    if active_operators:
+        local_source = next((ch for ch in channels if ch.get('id') == 'local'), None)
+        if local_source is None:
+            local_source = {
+                'id': 'local',
+                'display_name': '本地',
+                'sort_order': 0,
+                'version': 'operator-forward-v1',
+                'models': [],
+            }
+            channels.insert(0, local_source)
+        execution.setdefault('local', {})
+        existing_tokens = {
+            str(val).strip().lower()
+            for m in local_source.get('models', [])
+            for val in (m.get('id'), m.get('model_id'), m.get('upstream_model_id'))
+            if isinstance(val, str) and val.strip()
+        }
+        for app_id, doc, aliases, cap_id in active_operators:
+            if existing_tokens & aliases:
+                continue
+            existing_tokens.update(aliases)
+            local_source['models'].append(dict(doc))
+            execution['local'][doc['id']] = {
+                'state': 'ready',
+                'route': app_id,
+                'model': doc['model_id'],
+                'can_submit': True,
+                'capability_id': cap_id,
+            }
     groups, conflicts = group_entries(channels)
     digest = hashlib.sha256(json.dumps([channels, directories, execution], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return {**catalog, 'state': 'ready' if groups else 'empty', 'snapshot_id': digest,
