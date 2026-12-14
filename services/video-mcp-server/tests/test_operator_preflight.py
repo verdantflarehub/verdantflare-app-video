@@ -84,6 +84,47 @@ class OperatorPreflightTests(unittest.TestCase):
         self.assertIsNone(self.tasks.find_idempotency("project-1", "preflight"))
         self.assertEqual(list(self.tasks.root.glob("video_task_*.json")), [])
 
+    def test_shot_tool_discovery(self):
+        tools = {x["name"]: x["inputSchema"] for x in server.registry.tools}
+        for name in ("video.shot_preview", "video.shot_generate"):
+            self.assertIn("shot_yaml", tools[name]["required"])
+        self.assertIn("preview_digest", tools["video.shot_generate"]["required"])
+
+    def test_shot_preview_and_authorized_submit(self):
+        shot = """shot_id: rain
+generation: {model: FastH3 Omni, mode: ref2va, size: [1344, 768], duration: 5, fps: 24, steps: 8, seed: 42}
+references:
+  images:
+    - {id: lead, asset: portrait, role: identity}
+    - {id: room, asset: room, role: environment}
+    - {id: turn, asset: pose, role: guide}
+director:
+  subject: lead
+  environment: room
+  continuous_shot: true
+  scene: Rain
+  beats:
+    - {time: [0, 5], action: Turn, camera: {framing: medium, angle: eye, movement: dolly}}
+  guides: [{time_s: 4, image_id: turn}]
+"""
+        asset = self.args["references"]["images"][0]["artifact_id"]
+        bindings = dict.fromkeys(["portrait", "room", "pose"], asset)
+        preview = server.video_shot_preview(shot, bindings).structured_content
+        with patch.object(operator_forward, "forward", return_value={"task_id": "vec-test"}) as send:
+            draft = server.video_shot_preview(shot).structured_content
+            unbound = server.video_shot_generate("project-1", "key", shot, draft["digest"])
+            self.assertTrue(unbound.is_error)
+            bad = server.video_shot_generate("project-1", "key", shot, "changed", bindings)
+            self.assertTrue(bad.is_error)
+            send.assert_not_called()
+            result = server.video_shot_generate("project-1", "key", shot, preview["digest"], bindings)
+            self.assertFalse(result.is_error, result.structured_content)
+            self.assertEqual(result.structured_content["task_id"], "vec-test")
+            sent = send.call_args.args[1]
+            self.assertEqual(sent["seed"], 42)
+            self.assertEqual(sent["image_guides"], [{"image_index": 2, "frame_index": 96}])
+            self.assertEqual(sent["prompt"], preview["request"]["prompt"])
+
     def test_scaled_zero_is_validated_using_real_media_and_expected_frame_bucket(self):
         result = self.preflight()
         self.assertFalse(result.is_error)

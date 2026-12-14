@@ -862,7 +862,8 @@ def _operator_alias(alias: str, service: str, project_id: str, idempotency_key: 
 def _forward_h3_generation(alias: str, *, model: str | None = None, route: str | None, project_id: str, idempotency_key: str, prompt: str,
                            duration_seconds: int, aspect_ratio: str | None, references: dict | None,
                            quality_profile: str | None, postprocess: dict | None,
-                           image_guidance: str | None = None) -> types.CallToolResult | None:
+                           image_guidance: str | None = None, image_guides=None, seed: int | None = None,
+                           audio_guidance: str | None = None) -> types.CallToolResult | None:
     """FastH3 / Singularity routes (and their P2 2K / P3 RIFE chain) run in video-engine-cluster."""
     if model and model not in {"minimax-h3-ref2va", "MiniMaxAI/MiniMax-H3"} and route not in {"h3-fasth3", "h3-singularity"}:
         return None
@@ -878,7 +879,20 @@ def _forward_h3_generation(alias: str, *, model: str | None = None, route: str |
     from .delivery import normalize as normalize_postprocess
     authorize(executor.client, project_id)
     chain = normalize_postprocess(postprocess, service)
+    if audio_guidance is not None:
+        raise ValueError("capability_not_supported")
+    if image_guides is not None or seed is not None:
+        if service != "h3-fasth3":
+            raise ValueError("capability_not_supported")
+        if seed is not None and (type(seed) is not int or not 0 <= seed <= 0xffffffff):
+            raise ValueError("invalid_seed")
+        executor._normalize(require_project_id(project_id), model or "minimax-h3-ref2va",
+                            prompt, duration_seconds, aspect_ratio or "16:9", references or {},
+                            service, quality_profile or route_quality_profile(service),
+                            audio_guidance, image_guidance, image_guides=image_guides)
     forwarded = operator_forward.forward(alias, {
+        **({"image_guides": image_guides} if image_guides is not None else {}),
+        **({"seed": seed} if seed is not None else {}),
         "prompt": prompt, "route": service, "duration_seconds": duration_seconds, "aspect_ratio": aspect_ratio,
         "references": references or None, "quality_profile": quality_profile, "postprocess": chain,
         **({"image_guidance": image_guidance} if image_guidance is not None else {}),
@@ -1142,9 +1156,7 @@ def video_preflight(project_id: str, prompt: str = "",
     runtime_admission = {}
     if operator_managed:
         authorize(executor.client, project_id)
-        # These options still belong to the legacy direct-runtime path. The
-        # migrated generate tool must not silently discard a validated option.
-        if audio_guidance is not None or image_guides is not None:
+        if audio_guidance is not None:
             raise ValueError("capability_not_supported")
     expected_profile = route_quality_profile(selected)
     effective_profile = quality_profile if quality_profile is not None else expected_profile
@@ -1230,6 +1242,35 @@ def artifact_import(project_id: str, source_url: str, filename: str, expected_sh
                     "download_path": artifacts.download_path(record.artifact_id)})
 
 
+@mcp.tool(name="video.shot_preview")
+@tool_errors
+def video_shot_preview(shot_yaml: str, bindings: dict[str, str] | None = None) -> types.CallToolResult:
+    """Offline FastH3 shot preview. No provider call or GPU allocation."""
+    from .h3_shot import compile_shot
+    return _result(compile_shot(shot_yaml, bindings))
+
+
+@mcp.tool(name="video.shot_generate")
+@tool_errors
+def video_shot_generate(project_id: str, idempotency_key: str, shot_yaml: str,
+                        preview_digest: str, bindings: dict[str, str] | None = None) -> types.CallToolResult:
+    """Submit exactly the previewed first pass through the authorized FastH3 operator."""
+    from .h3_shot import compile_shot
+    plan = compile_shot(shot_yaml, bindings)
+    if plan["digest"] != preview_digest:
+        raise ValueError("shot_preview_changed")
+    if plan["unbound_assets"]:
+        raise ValueError("shot_unbound_assets")
+    answer = _forward_h3_generation("video.generate", project_id=require_project_id(project_id),
+                                    idempotency_key=idempotency_key, postprocess=None, **plan["request"])
+    if answer is None:
+        raise ValueError("shot_operator_unavailable")
+    if answer.is_error:
+        return answer
+    return _result({**answer.structured_content, "shot_id": plan["shot_id"],
+                    "preview_digest": preview_digest, "deferred_second_pass": plan["deferred_second_pass"]})
+
+
 @mcp.tool(name="video.create")
 @tool_errors
 def video_create(prompt: str,
@@ -1252,7 +1293,8 @@ def video_create(prompt: str,
     forwarded = _forward_h3_generation("video.create", model=model, route=route, project_id=project_id, idempotency_key=idempotency_key,
                                        prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
                                        references=references, quality_profile=quality_profile, postprocess=postprocess,
-                                       image_guidance=image_guidance)
+                                       image_guidance=image_guidance, image_guides=image_guides,
+                                       audio_guidance=audio_guidance)
     if forwarded is not None:
         return forwarded
     record, naming = titles.create(executor, title=title, project_id=project_id, idempotency_key=idempotency_key, model=model,
@@ -1292,7 +1334,8 @@ def video_generate(project_id: str, idempotency_key: str, model: str, prompt: st
     forwarded = _forward_h3_generation("video.generate", model=model, route=route, project_id=project_id, idempotency_key=idempotency_key,
                                        prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
                                        references=references, quality_profile=quality_profile, postprocess=postprocess,
-                                       image_guidance=image_guidance)
+                                       image_guidance=image_guidance, image_guides=image_guides,
+                                       audio_guidance=audio_guidance)
     if forwarded is not None:
         return forwarded
     record, naming = titles.create(executor, title=title, project_id=project_id, idempotency_key=idempotency_key, model=model,
@@ -1597,7 +1640,7 @@ def video_title_update(video_task_id: str, title: str, expected_title_revision: 
         return types.CallToolResult(isError=True, content=[types.TextContent(type='text', text='title_conflict: read the latest task before editing')])
 
 
-for _name in ('video.title_update', 'video.list', 'video.rate_content', 'video.cancel'):
+for _name in ('video.shot_preview', 'video.shot_generate', 'video.title_update', 'video.list', 'video.rate_content', 'video.cancel'):
     _registered_tool = mcp._tool_manager.get_tool(_name)
     VIDEO_TOOLS_SCHEMA.append({'name': _name, 'description': _registered_tool.description,
                                'inputSchema': _registered_tool.parameters})

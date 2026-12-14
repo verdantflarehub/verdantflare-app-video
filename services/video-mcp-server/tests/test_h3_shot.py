@@ -1,0 +1,78 @@
+from pathlib import Path
+import unittest
+
+import yaml
+
+from app.h3_shot import compile_shot
+
+
+class ShotTests(unittest.TestCase):
+    def setUp(self):
+        self.text = """shot_id: rain_01
+generation: {model: FastH3 Omni, mode: ref2va, duration: 15, fps: 24, size: [1344, 768], seed: 7, steps: 8}
+references:
+  images:
+    - {id: lead, role: identity, asset: person}
+    - {id: room, role: environment, asset: scene}
+director:
+  subject: lead
+  environment: room
+  continuous_shot: true
+  scene: rain
+  beats:
+    - time: [0, 15]
+      action: turn
+      camera: {framing: close, angle: low, movement: push}
+"""
+
+    def test_guide_index_and_binding(self):
+        shot = yaml.safe_load(self.text)
+        shot["references"]["images"].append(dict(id="door", role="guide", asset="frame"))
+        shot["director"]["guides"] = [dict(time_s=t, image_id="door") for t in (4, 12)]
+        source = yaml.safe_dump(shot)
+        preview = compile_shot(source)
+        self.assertEqual(preview, compile_shot(source))
+        self.assertEqual(preview["request"]["image_guides"],
+                         [dict(frame_index=t, image_index=2) for t in (96, 288)])
+        self.assertIn("<Picture 3>", preview["request"]["prompt"])
+        bound = compile_shot(source, {k: "art_" + str(i)*32 for i, k in enumerate(preview["unbound_assets"])})
+        self.assertEqual(bound["unbound_assets"], [])
+        self.assertNotEqual(preview["digest"], bound["digest"])
+        for t in (4, 3, 15, 4.01, True):
+            shot["director"]["guides"][1]["time_s"] = t
+            with self.subTest(t=t), self.assertRaisesRegex(ValueError, "time_s"):
+                compile_shot(yaml.safe_dump(shot))
+
+    def test_reject_invalid(self):
+        for key, bad in [("rain_01", "one\nshot_id: two"), ("rain_01", "&a one\nextra: *a"),
+                         ("[0, 15]", "[1, 15]"), ("[0, 15]", "[0, 14]"),
+                         ("lead, role", "room, role"), ("steps: 8", "long_video: true, steps: 8"),
+                         ("camera:", "other:"), ("seed: 7", "seed: true"), ("subject: lead", "subject: room")]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                compile_shot(self.text.replace(key, bad))
+
+    def test_workspace_rain_example(self):
+        path = Path(__file__).resolve().parents[4] / "docs/guides/rain_01/Shot.yaml"
+        if not path.exists():
+            self.skipTest("requires design workspace")
+        source = path.read_text(encoding="utf8")
+        preview = compile_shot(source)
+        self.assertEqual(compile_shot(source), preview)
+        self.assertNotIn("image_guides", preview["request"])
+        shot = yaml.safe_load(source)
+        shot["director"]["guides"] = []
+        for name, t in (("a", 4), ("b", 8)):
+            shot["references"]["images"].append(dict(id=name, role="guide", asset=name))
+            shot["director"]["guides"].append(dict(time_s=t, image_id=name))
+        pair = compile_shot(yaml.safe_dump(shot))
+        self.assertEqual(pair["guide_uploads"], [dict(frame_index=96, upload_index=0),
+                                                dict(frame_index=192, upload_index=1)])
+        shot["generation"]["continue_from"] = "previous"
+        with self.assertRaisesRegex(ValueError, "director.guides conflicts"):
+            compile_shot(yaml.safe_dump(shot))
+        self.assertEqual(preview["beat_frames"], [0, 96, 192, 288])
+        self.assertEqual(preview["unbound_assets"], ["demo_lead_portrait", "demo_rain_room"])
+        self.assertEqual(preview["deferred_second_pass"]["target"], "lead")
+        for beat in yaml.safe_load(source)["director"]["beats"]:
+            for value in beat["camera"].values():
+                self.assertIn(value, preview["request"]["prompt"])
