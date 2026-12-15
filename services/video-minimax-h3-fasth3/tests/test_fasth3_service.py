@@ -34,6 +34,16 @@ from h3_fasth3.worker import check_free_vram
 BASE_URL = "http://video-mcp-server:8000"
 
 
+class ContinuationContract(unittest.TestCase):
+    def test_only_explicit_two_part_request(self):
+        payload = dict(_make_video_payload(), seconds=10, continuation_prompt="walk")
+        validate_request(payload, BASE_URL)
+        for change in (dict(seconds=5), dict(continuation_prompt=" "),
+                       dict(image_guidance="first_frame"), dict(continue_from="external")):
+            with self.subTest(change=change), self.assertRaises(RuntimeErrorCode):
+                validate_request(dict(payload, **change), BASE_URL)
+
+
 def _make_video_payload(
     suffix: str = "a",
     profile: str | None = "fasth3-nvfp4",

@@ -394,6 +394,13 @@ func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload ma
 		return body, proj, nil
 	case "videos":
 		secs := asInt(payload["duration_seconds"], 5)
+		if value, ok := payload["continuation_prompt"]; ok {
+			prompt, valid := value.(string)
+			if w.Name != "video-minimax-h3-fasth3" || secs != 10 || !valid || strings.TrimSpace(prompt) == "" ||
+				payload["image_guides"] != nil || asStr(payload["image_guidance"]) == "first_frame" {
+				return nil, "", fmt.Errorf("INVALID_ARGUMENT: invalid continuation request")
+			}
+		}
 		if secs < 4 {
 			secs = 4
 		} else if secs > 15 {
@@ -475,7 +482,7 @@ func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload ma
 			"seed":                   asInt(payload["seed"], 7),
 			"quality_profile":        qp,
 		}
-		for _, k := range []string{"image_guidance", "audio_guidance", "image_guides"} {
+		for _, k := range []string{"image_guidance", "audio_guidance", "image_guides", "continuation_prompt"} {
 			if v, ok := payload[k]; ok && v != nil {
 				out[k] = v
 			}

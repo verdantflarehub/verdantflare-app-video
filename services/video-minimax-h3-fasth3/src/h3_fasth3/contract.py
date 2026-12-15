@@ -64,6 +64,7 @@ def validate_request(payload: dict, reference_base_url: str):
         "audio_guidance",
         "image_guidance",
         "image_guides",
+        "continuation_prompt",
     }
     if not isinstance(payload, dict) or not required <= payload.keys() or payload.keys() - allowed:
         raise RuntimeErrorCode("invalid_request_fields")
@@ -118,6 +119,12 @@ def validate_request(payload: dict, reference_base_url: str):
         counts[item["type"]] += 1
     if counts["image"] > 9 or counts["video"] > 3 or counts["audio"] > 3:
         raise RuntimeErrorCode("too_many_references_of_type")
+    if "continuation_prompt" in payload:
+        prompt = payload["continuation_prompt"]
+        if (not isinstance(prompt, str) or not prompt.strip() or payload["seconds"] != 10
+                or image_guidance != "reference" or payload.get("image_guides")
+                or counts["audio"] or counts["video"]):
+            raise RuntimeErrorCode("invalid_continuation_request")
     if image_guidance == "first_frame" and not counts["image"]:
         raise RuntimeErrorCode("first_frame_requires_image")
     from .image_guides import validate_guides

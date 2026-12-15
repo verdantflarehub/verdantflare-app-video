@@ -134,7 +134,10 @@ def run_worker_task(task_id: str, task_root: Path | None = None) -> int:
             if profile != DEFAULT_QUALITY_PROFILE:
                 raise RuntimeErrorCode("quality_profile_not_available", retryable=False)
             _set_stage("warming")
-            from .omni import run
+            if "continuation_prompt" in request:
+                from .continuation import run
+            else:
+                from .omni import run
             result = run(request, files, directory / "output.mp4", _set_stage)
             metrics = dict(result.pop("runtime_metrics", {}) or {})
             metrics["reference_download_seconds"] = download_seconds

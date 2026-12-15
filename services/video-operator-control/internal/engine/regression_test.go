@@ -10,6 +10,22 @@ import (
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/lease"
 )
 
+func TestContinuationPayload(t *testing.T) {
+	c := HTTPClient{ArtifactRoot: t.TempDir()}
+	w := Workload{Endpoint: "videos", Name: "video-minimax-h3-fasth3"}
+	payload := map[string]any{"project_id": "test", "duration_seconds": 10, "continuation_prompt": "walk"}
+	out, _, err := c.buildEnginePayload(w, "test", payload)
+	if err != nil || out["continuation_prompt"] != "walk" {
+		t.Fatalf("continuation not forwarded: %v", err)
+	}
+	for _, seconds := range []int{5, 15, 20} {
+		payload["duration_seconds"] = seconds
+		if _, _, err := c.buildEnginePayload(w, "test", payload); err == nil {
+			t.Fatalf("unexpected duration %d", seconds)
+		}
+	}
+}
+
 func TestReclaimProofSealedEpochFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name string
