@@ -211,12 +211,12 @@ func (f *delayedEngines) Health(ctx context.Context, w engine.Workload) (engine.
 	}
 	return f.Engines.Health(ctx, w)
 }
-func (f *delayedEngines) Poll(ctx context.Context, w engine.Workload, id string) (engine.StageResult, error) {
+func (f *delayedEngines) Poll(ctx context.Context, w engine.Workload, id, projectID string) (engine.StageResult, error) {
 	f.polls[id]++
 	if f.polls[id] <= 3 {
 		return engine.StageResult{Status: "running"}, nil
 	}
-	return f.Engines.Poll(ctx, w, id)
+	return f.Engines.Poll(ctx, w, id, projectID)
 }
 func (f *delayedEngines) Submit(ctx context.Context, w engine.Workload, id string, p map[string]any, h map[string]string) error {
 	l := f.leases.Held[h["X-VF-GPU-Lease-ID"]]
@@ -584,10 +584,10 @@ type blockedPollEngine struct {
 	started <-chan struct{}
 }
 
-func (f *blockedPollEngine) Poll(ctx context.Context, w engine.Workload, id string) (engine.StageResult, error) {
+func (f *blockedPollEngine) Poll(ctx context.Context, w engine.Workload, id, projectID string) (engine.StageResult, error) {
 	select {
 	case <-f.started:
-		return f.Engines.Poll(ctx, w, id)
+		return f.Engines.Poll(ctx, w, id, projectID)
 	case <-time.After(35 * time.Second):
 		return engine.StageResult{Status: "failed", ErrorCode: "HEARTBEAT_MISSING"}, nil
 	}

@@ -21,7 +21,7 @@ const (
 
 	// Market appVersions the embedded Studio declarations are exported for
 	// (cmd/studio-export); must equal Chart.yaml appVersion of each chart.
-	EngineClusterAppVersion = "0.1.11"
+	EngineClusterAppVersion = "0.1.18"
 	LipSyncAppVersion       = "0.1.7"
 	CharSwapAppVersion      = "0.1.3"
 
@@ -63,7 +63,7 @@ func EngineClusterWorkloads() []engine.Workload {
 		{Name: WorkloadSingularity, DisplayName: "Singularity", StageID: "generation", ConsumerKind: "h3", ReclaimMode: "epoch_unload",
 			Endpoint: "videos", URL: env("VIDEO_SINGULARITY_RUNTIME_URL", svc(WorkloadSingularity)), TokenEnv: "H3_SINGULARITY_RUNTIME_TOKEN", ColdStandby: true,
 			IdleScaleToZero: true, IdleSeconds: 600, ExclusiveGroup: "h3-generation"},
-		{Name: WorkloadRIFE, DisplayName: "RIFE", StageID: "postprocess_rife", ConsumerKind: "rife", ReclaimMode: "warm_idle_settled",
+		{Name: WorkloadRIFE, RequireLeasedGPU: true, DisplayName: "RIFE", StageID: "postprocess_rife", ConsumerKind: "rife", ReclaimMode: "warm_idle_settled",
 			Endpoint: "interpolate", URL: env("VIDEO_INTERPOLATION_RUNTIME_URL", svc(WorkloadRIFE)),
 			IdleScaleToZero: true, IdleSeconds: 600},
 		{Name: WorkloadDepth, DisplayName: "Depth", StageID: "depth", ConsumerKind: "depth", ReclaimMode: "warm_idle_settled",
@@ -216,14 +216,16 @@ func EngineClusterProfile() operator.Profile {
 				Name:        "videoh3.generate",
 				Description: "Generate an H3 video on FastH3 (default) or the explicitly selected Singularity route, optionally chaining Regenerate 2K and RIFE 2x.",
 				InputSchema: schema(map[string]any{
-					"prompt":           map[string]any{"type": "string"},
-					"route":            map[string]any{"type": "string", "enum": []string{RouteFastH3, RouteSingularity}},
-					"duration_seconds": map[string]any{"type": "integer"},
-					"aspect_ratio":     map[string]any{"type": "string"},
-					"quality_profile":  map[string]any{"type": "string"},
-					"references":       map[string]any{"type": "object"},
-					"seed":             map[string]any{"type": "integer"},
-					"postprocess":      map[string]any{"type": "object"},
+					"continuation_prompt": map[string]any{"type": "string", "description": "Experimental FastH3 second prompt for a 10 second job with image references only."},
+					"prompt":              map[string]any{"type": "string"},
+					"route":               map[string]any{"type": "string", "enum": []string{RouteFastH3, RouteSingularity}},
+					"duration_seconds":    map[string]any{"type": "integer"},
+					"aspect_ratio":        map[string]any{"type": "string"},
+					"quality_profile":     map[string]any{"type": "string"},
+					"image_guidance":      map[string]any{"type": "string", "enum": []string{"reference", "first_frame"}},
+					"references":          map[string]any{"type": "object"},
+					"seed":                map[string]any{"type": "integer"},
+					"postprocess":         map[string]any{"type": "object"},
 				}, "prompt"),
 				Normalize: func(a map[string]any) (map[string]any, string, error) {
 					prompt, err := str(a, "prompt", true)
@@ -247,12 +249,36 @@ func EngineClusterProfile() operator.Profile {
 						return nil, "", err
 					}
 					p := map[string]any{"prompt": prompt, "route": route, "duration_seconds": dur, "seed": seed, "postprocess": pp}
+					if _, ok := a["continuation_prompt"]; ok {
+						next, err := str(a, "continuation_prompt", true)
+						refs, _ := a["references"].(map[string]any)
+						images, _ := refs["images"].([]any)
+						if err != nil || route != RouteFastH3 || dur != 10 || len(images) == 0 ||
+							a["image_guides"] != nil || a["image_guidance"] == "first_frame" || a["audio_guidance"] != nil {
+							return nil, "", fmt.Errorf("invalid continuation request")
+						}
+						for _, key := range []string{"videos", "audios"} {
+							if v, exists := refs[key]; exists {
+								if list, ok := v.([]any); !ok || len(list) != 0 {
+									return nil, "", fmt.Errorf("continuation requires image references only")
+								}
+							}
+						}
+						p["continuation_prompt"] = next
+					}
 					for _, k := range []string{"aspect_ratio", "quality_profile"} {
 						if s, err := str(a, k, false); err != nil {
 							return nil, "", err
 						} else if s != "" {
 							p[k] = s
 						}
+					}
+					if raw, ok := a["image_guidance"]; ok && raw != nil {
+						guidance, err := enum(a, "image_guidance", "reference", "reference", "first_frame")
+						if err != nil {
+							return nil, "", err
+						}
+						p["image_guidance"] = guidance
 					}
 					if refs, ok := a["references"].(map[string]any); ok {
 						p["references"] = refs
@@ -337,6 +363,12 @@ func EngineClusterProfile() operator.Profile {
 					}
 					return map[string]any{"source_artifact_id": src, "model": "video-depth-anything", "output_format": f}, src, nil
 				},
+			},
+			{
+				Name:        "videoh3.cancel",
+				Description: "Cancel a queued or warming video-engine-cluster task.",
+				InputSchema: operator.StatusToolSchema(),
+				TaskCancel:  true,
 			},
 		},
 	}
@@ -438,6 +470,11 @@ func LipSyncProfile() operator.Profile {
 				return map[string]any{"source_video_artifact_id": src, "audio_artifact_id": audio, "inference_steps": steps,
 					"guidance_scale": g, "seed": seed, "audio_mix_mode": mix, "model": "latentsync-1.6"}, src, nil
 			},
+		}, {
+			Name:        "videolipsync.cancel",
+			Description: "Cancel a queued or warming LipSync task.",
+			InputSchema: operator.StatusToolSchema(),
+			TaskCancel:  true,
 		}},
 	}
 }
@@ -509,6 +546,11 @@ func CharSwapProfile() operator.Profile {
 				return map[string]any{"source_artifact_id": src, "character_image_artifact_id": img, "prompt": prompt, "seed": seed,
 					"character_lora_version": lv, "lora_strength": ls, "turbo_variant": tv, "resolution_preset": rp, "seed_mode": sm}, src, nil
 			},
+		}, {
+			Name:        "h3charswap.cancel",
+			Description: "Cancel a queued or warming character-swap task.",
+			InputSchema: operator.StatusToolSchema(),
+			TaskCancel:  true,
 		}},
 	}
 }
@@ -522,7 +564,7 @@ func SingleStagePlanner(w engine.Workload) cluster.Planner {
 
 // All returns every operator profile served by this source tree.
 func All() []operator.Profile {
-	return []operator.Profile{EngineClusterProfile(), LipSyncProfile(), CharSwapProfile()}
+	return []operator.Profile{EngineClusterProfile(), LipSyncProfile(), CharSwapProfile(), MotionTransferProfile()}
 }
 
 // ByAppID returns one profile.

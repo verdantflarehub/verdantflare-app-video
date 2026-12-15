@@ -94,9 +94,28 @@ func Run(profile operator.Profile, plan func([]engine.Workload) cluster.Planner)
 	leases := &lease.HTTPClient{BaseURL: env("STATION_GPU_SCHEDULER_URL", runtimeURL), Holder: appID, TokenPath: tokenPath, TTL: ttl}
 	ledger := openLedger(ctx, appID, profile.TaskPrefix)
 	gate := &StopGate{Runtime: rt, Workload: profile.Workloads[0].Name, Ledger: ledger, TTL: 1 * time.Second}
+	engineClient := &engine.HTTPClient{}
 	runner := &cluster.Runner{
-		AppID: appID, Ledger: ledger, Leases: leases, Runtime: rt, Engines: &engine.HTTPClient{},
+		AppID: appID, Ledger: ledger, Leases: leases, Runtime: rt, Engines: engineClient,
 		Workloads: profile.Workloads, Plan: plan(profile.Workloads), IsStopped: gate.IsStopped,
+	}
+	if db, ok := ledger.(*pgledger.Ledger); ok && profile.TaskPrefix == "hmt" {
+		ids, err := db.PendingTaskIDs(ctx)
+		if err != nil {
+			log.Fatalf("%s: read pending motion tasks: %v", appID, err)
+		}
+		go func() {
+			for _, id := range ids {
+				for ctx.Err() == nil {
+					if err := runner.ResumeMotion(ctx, id); err == nil {
+						break
+					} else {
+						log.Printf("%s: recovering %s: %v", appID, id, err)
+					}
+					time.Sleep(2 * time.Second)
+				}
+			}
+		}()
 	}
 	studioToken := strings.TrimSpace(os.Getenv(dashboard.TokenEnv(profile.AppID)))
 	if !dashboard.ValidToken(studioToken) {
@@ -106,7 +125,7 @@ func Run(profile operator.Profile, plan func([]engine.Workload) cluster.Planner)
 	if acl := operator.NewAppProjectVerifierFromEnv(os.Getenv); acl != nil {
 		projACL = acl
 	}
-	srv := &operator.Server{Profile: profile, Ledger: ledger, Runtime: rt, Exec: runner, Controller: runner, ProjectACL: projACL, IsStopped: gate.IsStopped, Async: true,
+	srv := &operator.Server{MotionValidationProject: strings.TrimSpace(os.Getenv("H3_MOTION_VALIDATION_PROJECT")), Profile: profile, Ledger: ledger, Runtime: rt, Exec: runner, Controller: runner, ProjectACL: projACL, VerifyInput: engineClient.VerifyInputDigest, ProbeMotion: engineClient.ProbeMotion, IsStopped: gate.IsStopped, Async: true,
 		Studio: dashboard.NewHandler(profile.Release(), studioToken)}
 	go func() {
 		stopTicker := time.NewTicker(1500 * time.Millisecond)
@@ -170,6 +189,9 @@ func Run(profile operator.Profile, plan func([]engine.Workload) cluster.Planner)
 func openLedger(ctx context.Context, appID, prefix string) operator.TaskLedger {
 	cfg, err := pgledger.ConfigFromEnv(appID, os.Getenv)
 	if errors.Is(err, pgledger.ErrNotConfigured) {
+		if prefix == "hmt" {
+			log.Fatalf("%s: persistent task ledger is required for motion recovery", appID)
+		}
 		log.Printf("%s: no operator database configured, using in-memory task ledger", appID)
 		return operator.NewLedger(prefix)
 	}
@@ -187,6 +209,9 @@ func openLedger(ctx context.Context, appID, prefix string) operator.TaskLedger {
 		}
 		log.Printf("%s: operator database not ready (attempt %d): %v", appID, attempt, err)
 		time.Sleep(time.Duration(attempt) * 2 * time.Second)
+	}
+	if prefix == "hmt" {
+		return l
 	}
 	if ids, err := l.RecoverOrphans(ctx); err != nil {
 		log.Printf("%s: orphan task recovery failed: %v", appID, err)

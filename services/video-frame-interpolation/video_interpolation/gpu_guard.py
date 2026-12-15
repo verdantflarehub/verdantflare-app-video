@@ -63,6 +63,17 @@ def check_memory(torch, minimum_free_bytes=8 * 1024**3):
     return {'free_bytes_before': free, 'total_bytes': total, 'minimum_free_bytes': minimum_free_bytes}
 
 
+def pin_leased_gpu():
+    # Station writes this into the Pod template before warm. CUDA reads its
+    # visibility mask on first initialization, so set it before importing torch.
+    gpu = os.environ.get('LEASED_GPU_UUID')
+    if gpu is not None:
+        if not re.fullmatch(r'GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', gpu):
+            raise RuntimeError('invalid_leased_gpu_uuid')
+        os.environ['CUDA_VISIBLE_DEVICES'] = gpu
+    return gpu
+
+
 def assigned_gpu():
     try:
         values = [
@@ -477,10 +488,8 @@ class LeaseFenceGuard:
                 raise PermissionError('container_id_mismatch')
         if boot_id and not is_unknown_identity_value(local_boot) and boot_id != local_boot:
             raise PermissionError('boot_id_mismatch')
-        if gpu_uuid and visible:
-            for item in (part.strip() for part in gpu_uuid.split(',') if part.strip()):
-                if item not in visible:
-                    raise PermissionError('gpu_uuid_mismatch')
+        if gpu_uuid and visible and visible != [gpu_uuid]:
+            raise PermissionError('gpu_uuid_mismatch')
 
         expires_epoch = _parse_expires_epoch(expires_raw)
         if expires_raw and expires_epoch is None:

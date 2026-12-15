@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 
 from video_interpolation.gpu_guard import FencePersistenceError, LeaseFenceGuard, StaleFenceError
 
@@ -44,6 +45,10 @@ class VideoInterpolationLeaseFenceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             state_path = Path(tmpdir) / "rife_state.json"
             guard = LeaseFenceGuard(state_path=state_path, write_fn=lambda fd, b: os.write(fd, bytes(b[:5])))
+            for invalid in ('GPU-other', headers['x-vf-gpu-uuid'] + ',GPU-other', ','):
+                with self.assertRaisesRegex(PermissionError, 'gpu_uuid_mismatch'):
+                    guard.extract_and_validate({**headers, 'x-vf-gpu-uuid': invalid},
+                                               task_id='rife-t1', request_digest='dig1', identity=ident)
             grant, replay = guard.extract_and_validate(headers, task_id="rife-t1", request_digest="dig1", identity=ident)
             self.assertIsNone(replay)
             self.assertEqual(grant["stage_id"], "postprocess_rife")
@@ -142,7 +147,9 @@ class VideoInterpolationLeaseFenceTest(unittest.TestCase):
             )
 
             guard = LeaseFenceGuard(state_path=Path(tmpdir) / "guard.json")
-            q = Queue(root=root, artifact_root=art_root, engine=object(), fence_guard=guard)
+            engine = SimpleNamespace(metadata={'gpu_uuid': ident['visible_gpu_uuids'][0]})
+            q = Queue(root=root, artifact_root=art_root, engine=engine, fence_guard=guard)
+            self.assertEqual(q.identity['visible_gpu_uuids'], ident['visible_gpu_uuids'])
             q.identity = ident
             try:
                 headers = {

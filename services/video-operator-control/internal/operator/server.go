@@ -28,6 +28,10 @@ import (
 
 // ToolSpec declares one MCP tool owned by the operator.
 type ToolSpec struct {
+	TaskCancel  bool
+	TaskRead    bool
+	InputKinds  map[string]string
+	Preflight   bool
 	Name        string
 	Description string
 	InputSchema map[string]any
@@ -37,7 +41,8 @@ type ToolSpec struct {
 
 // Profile is the per-operator manifest.
 type Profile struct {
-	AppID string `json:"appId"`
+	ProjectScopedReads bool   `json:"-"`
+	AppID              string `json:"appId"`
 	// AppVersion is the Market appVersion the embedded Studio declaration is
 	// exported for (overridable at runtime with VF_APP_VERSION).
 	AppVersion string `json:"appVersion"`
@@ -105,6 +110,32 @@ type Executor interface {
 	Execute(ctx context.Context, taskID string)
 }
 
+// FailureSnapshot summarizes the latest startup or execution failure observed for a workload.
+type FailureSnapshot struct {
+	Workload  string `json:"workload"`
+	ErrorCode string `json:"error_code"`
+	Message   string `json:"message"`
+	Stage     string `json:"stage,omitempty"`
+	Retryable bool   `json:"retryable"`
+	FailedAt  string `json:"failed_at"`
+}
+
+// QueueSnapshot is the read-only scheduling view exposed via /api/v1/profile and submit notices.
+type QueueSnapshot struct {
+	Busy           bool                       `json:"busy"`
+	ActiveTaskID   string                     `json:"active_task_id,omitempty"`
+	ActiveRoute    string                     `json:"active_route,omitempty"`
+	ActiveWorkload string                     `json:"active_workload,omitempty"`
+	ActiveStage    string                     `json:"active_stage,omitempty"`
+	InFlight       int                        `json:"in_flight"`
+	RecentFailures map[string]FailureSnapshot `json:"recent_failures,omitempty"`
+}
+
+// RuntimeObserver is optionally implemented by Executor to expose queue and engine health context.
+type RuntimeObserver interface {
+	QueueSnapshot() QueueSnapshot
+}
+
 // WorkloadController implements the ▶ start / ■ scale-to-zero operations.
 type WorkloadController interface {
 	Start(ctx context.Context, workload string) error
@@ -133,6 +164,9 @@ func NewAppProjectVerifierFromEnv(getenv func(string) string) *AppProjectVerifie
 	}
 	tok := strings.TrimSpace(getenv("VIDEO_PROJECT_SERVICE_TOKEN"))
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}
+	if getenv("VF_APP_ID") == "video-minimax-h3-motion-transfer" {
+		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
 	if caPEM := strings.TrimSpace(getenv("VIDEO_PROJECT_CA_PEM")); caPEM != "" {
 		pool := x509.NewCertPool()
 		if pool.AppendCertsFromPEM([]byte(caPEM)) {
@@ -205,13 +239,16 @@ func (v *AppProjectVerifier) VerifyProject(ctx context.Context, userID, orgID, p
 
 // Server is the HTTP handler of one operator control plane.
 type Server struct {
-	Profile    Profile
-	Ledger     TaskLedger
-	Runtime    runtimeengine.Client
-	Exec       Executor
-	Controller WorkloadController
-	ProjectACL ProjectVerifier
-	IsStopped  func(ctx context.Context) bool
+	MotionValidationProject string
+	Profile                 Profile
+	Ledger                  TaskLedger
+	Runtime                 runtimeengine.Client
+	Exec                    Executor
+	Controller              WorkloadController
+	ProjectACL              ProjectVerifier
+	VerifyInput             func(project, artifactID, kind string) (string, error)
+	ProbeMotion             func(context.Context, string, string) (map[string]any, error)
+	IsStopped               func(ctx context.Context) bool
 	// Async runs Execute in a goroutine (production); tests may run inline.
 	Async bool
 	// Studio serves /studio/* (declaration, asset index, assets). Its Token is
@@ -304,6 +341,18 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
+func (s *Server) queueSnapshot() (QueueSnapshot, bool) {
+	obs, ok := s.Exec.(RuntimeObserver)
+	if !ok || obs == nil {
+		return QueueSnapshot{}, false
+	}
+	snap := obs.QueueSnapshot()
+	if s.Ledger != nil && snap.InFlight == 0 {
+		snap.InFlight = s.Ledger.InFlight()
+	}
+	return snap, true
+}
+
 func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.principalOf(r)
 	if !ok {
@@ -314,10 +363,14 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	for _, t := range s.Profile.Tools {
 		tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "inputSchema": t.InputSchema})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"appId": s.Profile.AppID, "appVersion": s.Profile.AppVersion, "displayName": s.Profile.DisplayName, "mediaKind": s.Profile.MediaKind,
 		"tools": tools, "workloads": s.Profile.Workloads, "artifactBase": firstCode(s.Profile.ArtifactBase, "/video/artifacts/"), "canManage": p.CanManage, "stopped": s.stopped(r.Context()),
-	})
+	}
+	if snap, ok := s.queueSnapshot(); ok {
+		payload["queueState"] = snap
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 // ---- engine monitor (Runtime operator-engine proxy, scoped to own workloads) ----
@@ -432,6 +485,22 @@ func (s *Server) forwardEngineRead(w http.ResponseWriter, r *http.Request, sub, 
 
 // ---- task API (UI trial runs) ----
 
+func (s *Server) taskProjectAccess(ctx context.Context, p principal, project, requested string) (int, error) {
+	if !s.Profile.ProjectScopedReads {
+		return http.StatusOK, nil
+	}
+	if project == "" || (p.ProjectID != "" && p.ProjectID != project) || (requested != "" && requested != project) {
+		return http.StatusNotFound, errors.New("NOT_FOUND: task not found")
+	}
+	if s.ProjectACL == nil {
+		return http.StatusServiceUnavailable, errors.New("PROJECT_UNAVAILABLE: project verifier unavailable")
+	}
+	if err := s.ProjectACL.VerifyProject(ctx, p.UserID, p.OrgID, project); err != nil {
+		return http.StatusForbidden, errors.New("PERMISSION_DENIED: project access unavailable")
+	}
+	return http.StatusOK, nil
+}
+
 func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.principalOf(r)
 	if !ok {
@@ -441,6 +510,10 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/tasks"), "/")
 	switch {
 	case rest == "" && r.Method == http.MethodGet:
+		if code, err := s.taskProjectAccess(r.Context(), p, p.ProjectID, ""); err != nil {
+			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": s.Ledger.List(p.OrgID, p.ProjectID)})
 	case rest == "" && r.Method == http.MethodPost:
 		var req struct {
@@ -474,9 +547,31 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "NOT_FOUND", "task not found")
 			return
 		}
+		if code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, ""); err != nil {
+			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, t)
 	case strings.HasSuffix(rest, "/cancel") && r.Method == http.MethodPost:
 		id := strings.TrimSuffix(rest, "/cancel")
+		if s.Profile.ProjectScopedReads {
+			t, err := s.Ledger.Get(p.OrgID, id)
+			if err != nil {
+				writeErr(w, http.StatusNotFound, "NOT_FOUND", "task not found")
+				return
+			}
+			if code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, ""); err != nil {
+				writeErr(w, code, errCode(err), err.Error())
+				return
+			}
+			t, err = s.Ledger.Update(id, func(task *Task) { task.RequestCancellation() })
+			if err != nil {
+				writeErr(w, http.StatusServiceUnavailable, "LEDGER_UNAVAILABLE", "cancel intent could not be saved")
+				return
+			}
+			writeJSON(w, http.StatusOK, t)
+			return
+		}
 		t, err := s.cancel(p.OrgID, id)
 		if err != nil {
 			status := http.StatusNotFound
@@ -492,19 +587,26 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// cancel only applies before a lease was obtained; running tasks are reclaimed.
+// cancel cancels unleased queued tasks immediately, or records cancellation for warming/waiting tasks.
 func (s *Server) cancel(orgID, id string) (Task, error) {
 	if _, err := s.Ledger.Get(orgID, id); err != nil {
 		return Task{}, err
 	}
 	var refused bool
 	t, err := s.Ledger.Update(id, func(t *Task) {
-		if t.Status != "queued" || t.LeaseID != "" {
+		if t.Terminal() {
 			refused = true
 			return
 		}
-		t.Status = "cancelled"
-		t.Trace = append(t.Trace, "cancelled:before-lease")
+		if t.Status == "queued" && t.LeaseID == "" {
+			t.RequestCancellation()
+			return
+		}
+		if t.Status == "queued" || t.Status == "warming" {
+			t.RequestCancellation()
+			return
+		}
+		refused = true
 	})
 	if err != nil {
 		return Task{}, err
@@ -515,21 +617,24 @@ func (s *Server) cancel(orgID, id string) (Task, error) {
 	return t, nil
 }
 
-func (s *Server) submit(ctx context.Context, source string, p principal, toolName, idemKey string, args map[string]any) (Task, bool, int, error) {
+func (s *Server) validateInputs(ctx context.Context, p principal, toolName string, args map[string]any) (ToolSpec, string, map[string]any, string, int, error) {
 	if s.stopped(ctx) {
-		return Task{}, false, http.StatusConflict, errors.New("APP_STOPPED")
+		return ToolSpec{}, "", nil, "", http.StatusConflict, errors.New("APP_STOPPED")
 	}
 	tool, ok := s.Profile.tool(toolName)
 	if !ok {
-		return Task{}, false, http.StatusNotFound, errors.New("UNKNOWN_TOOL")
+		return ToolSpec{}, "", nil, "", http.StatusNotFound, errors.New("UNKNOWN_TOOL")
 	}
 	projectID, _ := args["project_id"].(string)
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
-		return Task{}, false, http.StatusBadRequest, errors.New("INVALID_ARGUMENT: project_id is required")
+		return ToolSpec{}, "", nil, "", http.StatusBadRequest, errors.New("INVALID_ARGUMENT: project_id is required")
 	}
 	if p.ProjectID != "" && p.ProjectID != projectID {
-		return Task{}, false, http.StatusForbidden, errors.New("PERMISSION_DENIED: project mismatch")
+		return ToolSpec{}, "", nil, "", http.StatusForbidden, errors.New("PERMISSION_DENIED: project mismatch")
+	}
+	if len(tool.InputKinds) > 0 && (s.ProjectACL == nil || s.VerifyInput == nil) {
+		return ToolSpec{}, "", nil, "", http.StatusServiceUnavailable, errors.New("PROJECT_UNAVAILABLE: input verifier unavailable")
 	}
 	if s.ProjectACL != nil {
 		if aclErr := s.ProjectACL.VerifyProject(ctx, p.UserID, p.OrgID, projectID); aclErr != nil {
@@ -540,18 +645,92 @@ func (s *Server) submit(ctx context.Context, source string, p principal, toolNam
 			case "PROJECT_UNAVAILABLE", "PROJECT_OPEN_FAILED":
 				st = http.StatusBadGateway
 			}
-			return Task{}, false, st, aclErr
+			return ToolSpec{}, "", nil, "", st, aclErr
 		}
+	}
+	if tool.TaskRead || tool.TaskCancel {
+		return ToolSpec{}, "", nil, "", http.StatusBadRequest, errors.New("INVALID_ARGUMENT: task query cannot submit")
 	}
 	params, input, err := tool.Normalize(args)
 	if err != nil {
-		return Task{}, false, http.StatusBadRequest, errors.New("INVALID_ARGUMENT: " + err.Error())
+		return ToolSpec{}, "", nil, "", http.StatusBadRequest, errors.New("INVALID_ARGUMENT: " + err.Error())
+	}
+	digests := map[string]any{}
+	for field, kind := range tool.InputKinds {
+		if id, present := params[field].(string); present {
+			digest, err := s.VerifyInput(projectID, id, kind)
+			if err != nil {
+				code := http.StatusBadRequest
+				if errCode(err) == "NOT_FOUND" {
+					code = http.StatusNotFound
+				}
+				return ToolSpec{}, "", nil, "", code, err
+			}
+			digests[field] = digest
+		}
+	}
+	if len(tool.InputKinds) > 0 {
+		params["input_sha256"] = digests
+		if s.ProbeMotion == nil {
+			return ToolSpec{}, "", nil, "", http.StatusServiceUnavailable, errors.New("PROBE_UNAVAILABLE")
+		}
+		media, err := s.ProbeMotion(ctx, projectID, input)
+		if err != nil {
+			code := http.StatusBadRequest
+			if errCode(err) == "PROBE_UNAVAILABLE" {
+				code = http.StatusServiceUnavailable
+			}
+			return ToolSpec{}, "", nil, "", code, err
+		}
+		params["source_media"] = media
+	}
+	return tool, projectID, params, input, http.StatusOK, nil
+}
+
+func (s *Server) submit(ctx context.Context, source string, p principal, toolName, idemKey string, args map[string]any) (Task, bool, int, error) {
+	tool, projectID, params, input, code, err := s.validateInputs(ctx, p, toolName, args)
+	if err != nil {
+		return Task{}, false, code, err
+	}
+	if tool.Preflight {
+		return Task{}, false, http.StatusBadRequest, errors.New("INVALID_ARGUMENT: preflight cannot create a task")
+	}
+	if len(tool.InputKinds) > 0 {
+		if s.MotionValidationProject == "" || projectID != s.MotionValidationProject {
+			return Task{}, false, http.StatusConflict, errors.New("RECIPE_NOT_READY: motion recipe unverified")
+		}
+		params["resolved_recipe"] = "hmt-14s-v2"
 	}
 	route, _ := params["route"].(string)
+	initialWaitReason, initialWaitDetail, blockingTaskID := "", "", ""
+	if snap, ok := s.queueSnapshot(); ok {
+		if snap.Busy && snap.ActiveTaskID != "" {
+			initialWaitReason = "waiting_slot"
+			blockingTaskID = snap.ActiveTaskID
+			desc := snap.ActiveWorkload
+			if desc == "" {
+				desc = snap.ActiveRoute
+			}
+			if snap.ActiveStage != "" {
+				desc = desc + "/" + snap.ActiveStage
+			}
+			if desc != "" {
+				initialWaitDetail = fmt.Sprintf("等待前置任务 %s（%s）释放执行槽", snap.ActiveTaskID, desc)
+			} else {
+				initialWaitDetail = fmt.Sprintf("等待前置任务 %s 释放执行槽", snap.ActiveTaskID)
+			}
+		} else if targetWl := s.targetWorkloadName(tool.Name, route); targetWl != "" {
+			if failSnap, degraded := snap.RecentFailures[targetWl]; degraded {
+				initialWaitReason = "waiting_engine_recovery"
+				initialWaitDetail = fmt.Sprintf("等待视频引擎 %s 恢复（上次启动失败：%s）", targetWl, failSnap.ErrorCode)
+			}
+		}
+	}
 	task, replayed, err := s.Ledger.CreateOrReplay(Task{
 		AppID: s.Profile.AppID, Tool: tool.Name, Source: source, UserID: p.UserID, OrganizationID: p.OrgID,
 		ProjectID: projectID, IdempotencyKey: idemKey, ParamsDigest: Digest(tool.Name, params), Params: params,
 		InputArtifact: input, Route: route,
+		WaitReason: initialWaitReason, WaitDetail: initialWaitDetail, BlockingTaskID: blockingTaskID,
 	})
 	if err != nil {
 		return Task{}, false, http.StatusConflict, err
@@ -614,7 +793,8 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		if call.Arguments == nil {
 			call.Arguments = map[string]any{}
 		}
-		if call.Name == s.Profile.StatusTool {
+		spec, _ := s.Profile.tool(call.Name)
+		if call.Name == s.Profile.StatusTool || spec.TaskRead || spec.TaskCancel {
 			_ = s.stopped(r.Context())
 			id, _ := call.Arguments["task_id"].(string)
 			t, err := s.Ledger.Get(p.OrgID, id)
@@ -622,7 +802,46 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				writeMCPToolError(w, http.StatusNotFound, rpc.ID, "NOT_FOUND", "NOT_FOUND: task not found")
 				return
 			}
-			writeMCPToolResult(w, http.StatusOK, rpc.ID, publicTask(t), false)
+			requested, _ := call.Arguments["project_id"].(string)
+			if code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, requested); err != nil {
+				writeMCPToolError(w, code, rpc.ID, errCode(err), err.Error())
+				return
+			}
+			if spec.TaskCancel {
+				t, err = s.Ledger.Update(id, func(task *Task) { task.RequestCancellation() })
+				if err != nil {
+					writeMCPToolError(w, http.StatusServiceUnavailable, rpc.ID, "LEDGER_UNAVAILABLE", "cancel intent could not be saved")
+					return
+				}
+			}
+			out := publicTask(t)
+			if spec.TaskRead || spec.TaskCancel {
+				out["canonical_tool"] = call.Name
+			}
+			writeMCPToolResult(w, http.StatusOK, rpc.ID, out, false)
+			return
+		}
+		if tool, ok := s.Profile.tool(call.Name); ok && tool.Preflight {
+			_, projectID, params, _, code, err := s.validateInputs(r.Context(), p, call.Name, call.Arguments)
+			if err != nil {
+				writeMCPToolError(w, code, rpc.ID, errCode(err), err.Error())
+				return
+			}
+			report := map[string]any{
+				"canonical_tool": call.Name, "status": "unavailable", "gpu_verified": false,
+				"capability_status": "unverified", "can_submit": false, "blocked_reason": "RECIPE_NOT_READY", "reason": "RECIPE_NOT_READY",
+				"source_media": params["source_media"], "candidate_recipe": "hmt-14s-v2",
+				"resolved_output": map[string]any{"width": 576, "height": 960, "frames": 336, "fps": 24, "audio_mode": params["audio_mode"]},
+			}
+			if projectID == s.MotionValidationProject && projectID != "" {
+				report["status"] = "validation_only"
+				report["can_submit"] = true
+				delete(report, "blocked_reason")
+				report["capability_status"] = "candidate"
+				report["resolved_recipe"] = "hmt-14s-v2"
+				delete(report, "reason")
+			}
+			writeMCPToolResult(w, http.StatusOK, rpc.ID, report, false)
 			return
 		}
 		idem, _ := call.Arguments["request_id"].(string)
@@ -647,10 +866,86 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) targetWorkloadName(toolName, route string) string {
+	switch toolName {
+	case "videoh3.generate":
+		if route == "h3-singularity" {
+			return "video-minimax-h3-singularity"
+		}
+		return "video-minimax-h3-fasth3"
+	case "videoh3.regenerate2k":
+		return "video-minimax-h3-regenerate-2k"
+	case "videoh3.interpolate":
+		return "video-frame-interpolation"
+	case "videoh3.depth":
+		return "video-depth-anything"
+	}
+	if len(s.Profile.Workloads) == 1 {
+		return s.Profile.Workloads[0].Name
+	}
+	return ""
+}
+
 func publicTask(t Task) map[string]any {
 	out := map[string]any{
 		"task_id": t.TaskID, "app_id": t.AppID, "canonical_tool": t.Tool, "status": t.Status, "stage": t.Stage,
 		"request_id": t.IdempotencyKey, "project_id": t.ProjectID, "created_at": t.CreatedAt, "updated_at": t.UpdatedAt,
+	}
+	if !t.Terminal() {
+		out["cancellable"] = t.Cancellable()
+		if t.WaitReason != "" {
+			out["wait_reason"] = t.WaitReason
+		}
+		if t.WaitDetail != "" {
+			out["wait_detail"] = t.WaitDetail
+		}
+		if t.BlockingTaskID != "" {
+			out["blocking_task_id"] = t.BlockingTaskID
+		}
+		if t.CancelRequested {
+			out["cancel_requested"] = true
+		}
+	}
+	if t.Tool == "videoh3.generate" {
+		if guidance, exists := t.Params["image_guidance"]; exists {
+			out["image_guidance"] = guidance
+		}
+		// Image-only numbering is the same ordered list consumed by the engine.
+		// Mixed video references may contribute audio slots and need engine metadata;
+		// do not invent a mapping for those tasks.
+		if refs, ok := t.Params["references"].(map[string]any); ok {
+			videos, _ := refs["videos"].([]any)
+			audios, _ := refs["audios"].([]any)
+			images, _ := refs["images"].([]any)
+			if len(videos) == 0 && len(audios) == 0 {
+				mapping := make([]map[string]any, 0, len(images))
+				valid := true
+				for i, item := range images {
+					image, ok := item.(map[string]any)
+					if !ok {
+						valid = false
+						break
+					}
+					id, idOK := image["artifact_id"].(string)
+					purpose, purposeOK := image["purpose"].(string)
+					if !idOK || !purposeOK || id == "" {
+						valid = false
+						break
+					}
+					mapping = append(mapping, map[string]any{"tag": fmt.Sprintf("<Picture %d>", i+1), "artifact_id": id, "purpose": purpose, "role": "images"})
+				}
+				if valid {
+					out["reference_mapping"] = mapping
+				}
+			}
+		}
+	}
+	if t.Tool == "h3motion.transfer" {
+		out["version"] = t.Version
+		out["cancel_requested"] = t.CancelRequested
+		if t.CancelRequested && !t.Terminal() {
+			out["stage"] = "cancelling"
+		}
 	}
 	if t.Route != "" {
 		out["route"] = t.Route
@@ -662,10 +957,21 @@ func publicTask(t Task) map[string]any {
 	}
 	if len(t.StageOutputs) > 0 {
 		out["stage_outputs"] = t.StageOutputs
+		if comparison, ok := t.StageOutputs["comparison_artifact_id"].(string); ok && comparison != "" {
+			out["comparison_artifact_id"] = comparison
+		}
 	}
 	if t.ErrorCode != "" {
 		out["error_code"] = t.ErrorCode
-		out["error"] = map[string]any{"code": t.ErrorCode, "message": t.ErrorMessage}
+		errObj := map[string]any{"code": t.ErrorCode, "message": t.ErrorMessage}
+		if t.FailedStage != "" {
+			out["failed_stage"] = t.FailedStage
+			errObj["stage"] = t.FailedStage
+		}
+		if t.ErrorRetryable != nil {
+			errObj["retryable"] = *t.ErrorRetryable
+		}
+		out["error"] = errObj
 	}
 	return out
 }

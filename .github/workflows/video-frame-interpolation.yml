@@ -17,7 +17,7 @@ concurrency:
 
 env:
   SERVICE: video-frame-interpolation
-  VERSION: 0.2.7
+  VERSION: 0.2.8
 
 jobs:
   build:
