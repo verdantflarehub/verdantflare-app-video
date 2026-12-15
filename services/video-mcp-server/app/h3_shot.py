@@ -130,8 +130,6 @@ def compile_shot(source: str, bindings: dict[str, str] | None = None):
             if pos >= g["duration"] * 24 or (guides and pos <= guides[-1]["frame_index"]):
                 raise ValueError(path + ".time_s")
             guides.append({"image_index": idx, "frame_index": pos})
-    if {i for i, x in enumerate(images) if x["purpose"] == "guide"} != {x["image_index"] for x in guides}:
-        raise ValueError("director.guides: unused guide")
     if not isinstance(d["beats"], list) or not d["beats"]:
         raise ValueError("director.beats")
     starts, lines, sounds = [], [], []
@@ -140,7 +138,7 @@ def compile_shot(source: str, bindings: dict[str, str] | None = None):
     end = 0
     for i, beat in enumerate(d["beats"]):
         path = f"director.beats[{i}]"
-        fields(beat, path, "time action camera", "expression dialogue lighting sound transition")
+        fields(beat, path, "time action camera", "expression dialogue lighting sound transition keyframe")
         fields(beat["camera"], path + ".camera", "framing angle movement")
         if not isinstance(beat["time"], list) or len(beat["time"]) != 2:
             raise ValueError(path + ".time")
@@ -148,6 +146,15 @@ def compile_shot(source: str, bindings: dict[str, str] | None = None):
         start, stop = [frame(t, path + ".time") for t in (left, right)]
         if start != end or stop <= start:
             raise ValueError(path + ".time")
+        if "keyframe" in beat:
+            if "guides" in d:
+                raise ValueError(f"{path}.keyframe conflicts with director.guides")
+            idx = index.get(string(beat["keyframe"], path + ".keyframe"))
+            if idx is None or images[idx]["purpose"] != "guide":
+                raise ValueError(path + ".keyframe: expected a guide image ID")
+            if len(guides) >= 8:
+                raise ValueError(path + ".keyframe: maximum 8 guides")
+            guides.append({"image_index": idx, "frame_index": start})
         starts.append(start)
         end = stop
         stamp = f"{left}–{right}s"
@@ -161,6 +168,8 @@ def compile_shot(source: str, bindings: dict[str, str] | None = None):
                 else:
                     parts.append(f"<d>{value}</d>" if key == "dialogue" else value)
         lines.append(stamp + " " + "，".join(parts))
+    if {i for i, x in enumerate(images) if x["purpose"] == "guide"} != {x["image_index"] for x in guides}:
+        raise ValueError("director.guides: unused guide")
     if end != g["duration"] * 24:
         raise ValueError("director.beats: duration mismatch")
     sections = {

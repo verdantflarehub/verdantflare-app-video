@@ -13,7 +13,8 @@ MAX_VIDEO_PIXELS = 4096 * 2160
 MAX_DECODED_VIDEO_PIXELS = 1_000_000_000
 
 
-def validate_reference_media(path: Path, media_type: str, *, character_swap_source: bool = False) -> dict:
+def validate_reference_media(path: Path, media_type: str, *, character_swap_source: bool = False,
+                             video_limit: int = 15, probe_only: bool = False) -> dict:
     try:
         result = subprocess.run([
             "ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path),
@@ -46,9 +47,10 @@ def validate_reference_media(path: Path, media_type: str, *, character_swap_sour
             duration = float(probe["format"]["duration"])
             swap_video = character_swap_source and kind == "video"
             minimum = 1 if swap_video else 2
-            maximum = 362 / 24 + 0.001 if swap_video else 15.001
+            maximum = 362 / 24 + 0.001 if swap_video else (video_limit if kind == "video" else 15) + 0.001
             if not minimum <= duration <= maximum:
                 raise ValueError("source_duration_out_of_range" if swap_video else
+                                 "reference_video_duration_out_of_range" if kind == "video" and video_limit != 15 else
                                  "reference_duration_must_be_2_to_15_seconds")
             media["duration_seconds"] = duration
             if kind == "video":
@@ -62,6 +64,7 @@ def validate_reference_media(path: Path, media_type: str, *, character_swap_sour
                 video_duration = float(video.get("duration", duration))
                 if not minimum <= video_duration <= maximum:
                     raise ValueError("source_duration_out_of_range" if swap_video else
+                                     "reference_video_duration_out_of_range" if video_limit != 15 else
                                      "reference_video_duration_must_be_2_to_15_seconds")
                 media["video_duration_seconds"] = video_duration
                 media["resampled_frames"] = math.ceil(video_duration * 24 - 1e-6)
@@ -87,6 +90,8 @@ def validate_reference_media(path: Path, media_type: str, *, character_swap_sour
                          channels=int(audios[0]["channels"]))
             if not 0 < media["sample_rate"] <= 192000:
                 raise ValueError("reference_audio_sample_rate_exceeded")
+        if probe_only:
+            return media
         subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-i", str(path),
                         "-map", "0:v?", "-map", "0:a?", "-f", "null", "-"],
                        check=True, capture_output=True, timeout=120)

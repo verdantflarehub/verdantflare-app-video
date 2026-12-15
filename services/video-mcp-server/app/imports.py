@@ -163,6 +163,8 @@ class ImportStore:
                 raise ValueError("import_final_size_or_hash_mismatch")
             if meta["purpose"] == "character_swap_source" and meta["media_type"] == "video/mp4":
                 media = self.validate_media(path, meta["media_type"], character_swap_source=True)
+            elif meta["media_type"] == "video/mp4":
+                media = self.validate_media(path, meta["media_type"], video_limit=45)
             else:
                 media = self.validate_media(path, meta["media_type"])
             # A crash between publishing the artifact and committing SQLite

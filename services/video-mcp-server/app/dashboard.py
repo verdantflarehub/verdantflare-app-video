@@ -191,7 +191,7 @@ class Submission(BaseModel):
     model: str | None = None
     route: str = Field(min_length=1, max_length=64)
     prompt: str = Field(min_length=1, max_length=16000)
-    duration_seconds: int = Field(ge=1, le=15)
+    duration_seconds: int = Field(ge=1, le=45)
     aspect_ratio: str | None = None
     quality_profile: str | None = None
     mode: str | None = None

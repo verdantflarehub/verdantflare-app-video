@@ -15,9 +15,10 @@ import httpx
 
 from .membership import MembershipAccess
 from ..tasks import TaskConflict
+from ..media_validation import validate_reference_media
 from ..channel_errors import ChannelError, check_response, channel_error
 
-MODELS = {"grok_video_v15_lite": (2, 15), "seedance_2_5": (4, 15), "magi_2": (2, 15), "happy_wan": (2, 15), "wan3_0": (2, 15),
+MODELS = {"grok_video_v15_lite": (2, 15), "seedance_2_5": (4, 15), "magi_2": (2, 30), "happy_wan": (2, 45), "wan3_0": (2, 15),
           "seedance_2_5_draft": (4, 15), "minimax_h3": (4, 15)}
 RATIOS = {"16:9", "9:16", "4:3", "3:4", "1:1"}
 
@@ -122,7 +123,9 @@ class HiggsfieldAdapter(MembershipAccess):
                                 not isinstance(ref["purpose"], str) or not 0 < len(ref["purpose"]) <= 256 or
                                 ref["purpose"] in {"first_frame", "last_frame"}):
                             raise ValueError("invalid_reference")
-                        _, info = self.reference_source(project_id, ref["artifact_id"], kind)
+                        path, info = self.reference_source(project_id, ref["artifact_id"], kind)
+                        if kind == "video":
+                            validate_reference_media(path, "video/mp4", video_limit=high, probe_only=True)
                         sources.append(info)
             elif refs["images"]:
                 raise ValueError("unsupported_references")

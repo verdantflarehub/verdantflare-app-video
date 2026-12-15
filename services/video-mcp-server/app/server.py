@@ -100,7 +100,7 @@ VIDEO_TOOLS_SCHEMA = [
                 "prompt": {"type": "string", "description": "Text prompt describing the desired video"},
                 "model": {"type": "string", "description": "Business model; omitted resolves for the selected route"},
                 "aspect_ratio": {"type": "string", "enum": ["adaptive", "21:9", "16:9", "9:16", "1:1", "4:3", "3:4"], "description": "Check video.capabilities for route-specific adapter limits, not model limits"},
-                "duration_seconds": {"type": "integer", "minimum": 1, "maximum": 15, "default": 5},
+                "duration_seconds": {"type": "integer", "minimum": 1, "maximum": 45, "default": 5},
                 "route": {"type": "string", "description": "Execution channel; omitted uses the host default from video.capabilities"},
                 "quality_profile": {"type": "string", "description": "H3 only; omit for Grok"},
                 "image_guidance": {

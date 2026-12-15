@@ -174,6 +174,7 @@ MESSAGES.update({
     "import_incomplete": "The upload is incomplete. Query the original import status and resume from its confirmed offset.",
     "import_final_size_or_hash_mismatch": "The complete upload does not match the declared file size or SHA-256 digest.",
     "import_published_artifact_conflict": "The existing artifact does not match the original import identity.",
+    "reference_video_duration_out_of_range": "Video duration exceeds the supported range for this import or model.",
     "reference_duration_must_be_2_to_15_seconds": "Reference media must be 2 to 15 seconds long. Use a valid source interval before importing again.",
     "reference_video_duration_must_be_2_to_15_seconds": "The video stream itself must be 2 to 15 seconds long; a longer audio track does not satisfy this limit.",
     "reference_pixel_budget_exceeded": "Reference image or video dimensions exceed the supported bounds. Check the media dimensions.",

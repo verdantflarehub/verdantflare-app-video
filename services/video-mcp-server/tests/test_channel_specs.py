@@ -60,7 +60,10 @@ class ChannelSpecificationTests(unittest.TestCase):
         self.assertEqual(magi['defaults']['resolution'], '1080p')
         self.assertEqual(magi['reference_limits']['by_mode']['reference_to_video']['videos'], 1)
         happy = routes['higgsfield', 'happy_wan']
-        self.assertEqual(happy['duration_seconds'], {'minimum': 2, 'maximum': 15})
+        self.assertEqual(happy['duration_seconds'], {'minimum': 2, 'maximum': 45})
+        self.assertEqual(magi['duration_seconds']['maximum'], 30)
+        for route in (happy, magi):
+            self.assertEqual(route['reference_limits']['duration_seconds']['videos'], route['duration_seconds'])
         self.assertEqual(happy['reference_limits']['by_mode']['reference_to_video']['videos'], 1)
         self.assertEqual(routes['higgsfield', 'wan3_0']['reference_limits']['total'], 5)
         self.assertEqual(routes['higgsfield', 'grok_video_v15_lite']['reference_limits']['total'], 0)

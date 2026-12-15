@@ -76,3 +76,36 @@ director:
         for beat in yaml.safe_load(source)["director"]["beats"]:
             for value in beat["camera"].values():
                 self.assertIn(value, preview["request"]["prompt"])
+
+    def test_beat_keyframes(self):
+        shot = yaml.safe_load(self.text)
+        for key in ('side', 'front'):
+            shot['references']['images'].append(dict(id=key, role='guide', asset=key))
+        d = shot['director']
+        beat = d['beats'][0]
+        d['beats'] = [dict(beat, camera=beat['camera'].copy(), time=[l, r], keyframe=k)
+                      for l, r, k in [(0, 4, 'front'), (4, 8, 'side'), (8, 15, 'front')]]
+        direct = compile_shot(yaml.safe_dump(shot))
+        self.assertEqual(direct['guide_uploads'], [dict(frame_index=f, upload_index=i)
+                                                 for f, i in [(0, 0), (96, 1), (192, 0)]])
+        self.assertEqual(direct['request']['image_guides'], [dict(frame_index=f, image_index=i)
+                                                           for f, i in [(0, 3), (96, 2), (192, 3)]])
+        for value in ('unknown', 'lead', 'room', None, ''):
+            d['beats'][1]['keyframe'] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, r'beats\[1\].keyframe'):
+                compile_shot(yaml.safe_dump(shot))
+        d['beats'][1]['keyframe'] = 'side'
+        d['guides'] = [dict(time_s=b['time'][0], image_id=b['keyframe']) for b in d['beats']]
+        with self.assertRaisesRegex(ValueError, 'conflicts'):
+            compile_shot(yaml.safe_dump(shot))
+        for b in d['beats']:
+            del b['keyframe']
+        self.assertEqual(compile_shot(yaml.safe_dump(shot))['request'], direct['request'])
+
+    def test_beat_guide_limit(self):
+        shot = yaml.safe_load(self.text)
+        shot['references']['images'].append(dict(id='turn', role='guide', asset='turn'))
+        beat = shot['director']['beats'][0]
+        shot['director']['beats'] = [dict(beat, camera=beat['camera'].copy(), time=[i, i + 1], keyframe='turn') for i in range(9)]
+        with self.assertRaisesRegex(ValueError, 'maximum 8'):
+            compile_shot(yaml.safe_dump(shot))

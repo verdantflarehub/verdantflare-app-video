@@ -56,6 +56,9 @@ def reference_limits(route, model):
                      formats={'images': ['PNG', 'JPEG', 'WebP'] if max_refs > 0 else [], 'videos': ['MP4'] if max_vrefs > 0 else [], 'audios': []},
                      by_mode=by_mode)
     elif route == 'higgsfield':
+        if model in {'happy_wan', 'magi_2'}:
+            from .providers.higgsfield import MODELS
+            value['duration_seconds'] = {'videos': {'minimum': 2, 'maximum': MODELS[model][1]}}
         if model == 'minimax_h3':
             value.update(images=9, videos=3, audios=0, total=12, minimum_total=0,
                 max_bytes={'images': 10 * mib, 'videos': 128 * mib, 'audios': 0},

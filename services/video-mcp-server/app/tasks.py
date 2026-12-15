@@ -174,7 +174,16 @@ class TaskStore:
     def find_idempotency(self, project_id: str, key: str) -> TaskRecord | None:
         self.ensure_ready()
         for path in self.root.glob("video_task_*.json"):
-            record = TaskRecord.model_validate_json(path.read_text(encoding="utf-8"))
+            raw = path.read_text(encoding="utf-8")
+            # Unrelated legacy records may lack runtime fields. Fail closed
+            # for ambiguous identities and fully validate any matching record.
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                project, identity = data.get("project_id"), data.get("idempotency_key")
+                if (isinstance(project, str) and isinstance(identity, str)
+                        and (project, identity) != (project_id, key)):
+                    continue
+            record = TaskRecord.model_validate_json(raw)
             if record.project_id == project_id and record.idempotency_key == key:
                 return record
         return None
