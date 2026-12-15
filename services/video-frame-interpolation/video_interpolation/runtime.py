@@ -74,6 +74,10 @@ class Queue:
         self.root.mkdir(parents=True, exist_ok=True)
         self.fence_guard = fence_guard or LeaseFenceGuard(state_path=self.root / 'gpu_guard_state.json')
         self.identity = read_runtime_identity()
+        # Advertise the device verified by the CUDA driver, even when NVML sees more.
+        gpu_uuid = engine.metadata.get('gpu_uuid')
+        if gpu_uuid:
+            self.identity['visible_gpu_uuids'] = [gpu_uuid]
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self._active_task_id = None

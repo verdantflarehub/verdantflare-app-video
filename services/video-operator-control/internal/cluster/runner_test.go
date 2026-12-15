@@ -165,29 +165,39 @@ func TestSameCardP1P2P3HandoffThenDowngrade(t *testing.T) {
 	}
 }
 
-func TestCrossCardReleasesBeforeReacquire(t *testing.T) {
-	r := clusterRig(map[string]string{profiles.WorkloadRIFE: "GPU-1"})
-	r.leases.GPUFor = func(stage string, cand []string) string {
-		if len(cand) > 0 {
-			return cand[0]
+func TestRIFEWaitsForLeasedCardWithoutReacquiring(t *testing.T) {
+	for _, standalone := range []bool{true, false} {
+		r := clusterRig(map[string]string{profiles.WorkloadRIFE: "GPU-1"})
+		r.rt.Replicas[profiles.WorkloadRIFE] = 1
+		switched := false
+		r.runner.Sleep = func(time.Duration) {
+			r.now = r.now.Add(time.Minute)
+			switched = true
+			r.eng.GPUs[profiles.WorkloadRIFE] = "GPU-0"
 		}
-		return "GPU-0"
+		tool := "videoh3.interpolate"
+		args := map[string]any{"project_id": "prj", "source_artifact_id": "art_src"}
+		if !standalone {
+			tool = "videoh3.regenerate2k"
+			args["postprocess"] = map[string]any{"rife": true}
+		}
+		task := r.run(t, tool, args)
+		calls := r.j.Snapshot()
+		if task.Status != "succeeded" || !switched || count(calls, "lease.acquire:") != 1 ||
+			indexOf(calls, "runtime.warm:"+profiles.WorkloadRIFE) < 0 || indexOf(calls, "engine.submit:"+profiles.WorkloadRIFE) < 0 {
+			t.Fatalf("standalone=%v task=%+v calls=%v", standalone, task, calls)
+		}
 	}
-	task := r.run(t, "videoh3.regenerate2k", map[string]any{"project_id": "prj", "source_artifact_id": "art_src", "postprocess": map[string]any{"rife": true}})
-	if task.Status != "succeeded" {
-		t.Fatalf("task failed: %+v", task)
-	}
+}
+
+func TestRIFEWrongCardTimesOutWithoutSubmitting(t *testing.T) {
+	r := clusterRig(map[string]string{profiles.WorkloadRIFE: "GPU-1"})
+	r.runner.Sleep = func(time.Duration) { r.now = r.now.Add(time.Hour) }
+	task := r.run(t, "videoh3.interpolate", map[string]any{"project_id": "prj", "source_artifact_id": "art_src"})
 	calls := r.j.Snapshot()
-	rel := indexOf(calls, "lease.release:L1")
-	acq := indexOf(calls, "lease.acquire:video-engine-cluster:postprocess_rife:L2:GPU-1")
-	if rel < 0 || acq < 0 || rel > acq {
-		t.Fatalf("cross card must release L1 before acquiring L2: %v", calls)
-	}
-	if indexOf(calls, "lease.downgrade") >= 0 || indexOf(calls, "lease.handoff") >= 0 {
-		t.Fatalf("cross card must not downgrade/handoff: %v", calls)
-	}
-	if indexOf(calls, "lease.release:L2") < 0 {
-		t.Fatalf("second lease not released: %v", calls)
+	if task.Status != "failed" || indexOf(calls, "engine.submit:") >= 0 || indexOf(calls, "lease.release:L1") < 0 ||
+		count(calls, "lease.acquire:") != 1 {
+		t.Fatalf("wrong-card execution: %+v %v", task, calls)
 	}
 }
 

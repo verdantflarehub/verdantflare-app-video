@@ -38,7 +38,9 @@ type Workload struct {
 	URL      string `json:"-"`
 	// TokenEnv names the env var holding the engine bearer token (FastH3, Singularity).
 	TokenEnv string `json:"-"`
-	// Resident workloads keep one replica (RIFE). They are never idle-reaped.
+	// RequireLeasedGPU waits for the pinned Pod during a card change.
+	RequireLeasedGPU bool `json:"-"`
+	// Resident workloads keep one replica. They are never idle-reaped.
 	Resident bool `json:"resident"`
 	// ColdStandby workloads stay at zero and are only warmed when explicitly routed.
 	ColdStandby bool `json:"coldStandby"`

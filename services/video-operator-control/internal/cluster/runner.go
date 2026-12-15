@@ -916,12 +916,16 @@ func (r *Runner) warm(ctx context.Context, taskID string, w engine.Workload, l *
 	if err := r.checkCancellation(taskID, w); err != nil {
 		return engine.Identity{}, err
 	}
+	if w.RequireLeasedGPU && (l.PrimaryGPU() == "" || len(l.GPUUUIDs) > 1 ||
+		(len(l.GPUUUIDs) == 1 && l.GPUUUIDs[0] != l.PrimaryGPU())) {
+		return engine.Identity{}, fail("INVALID_GPU_LEASE", "%s requires a single leased GPU", w.Name)
+	}
 	if err := r.switchRoute(ctx, taskID, w); err != nil {
 		return engine.Identity{}, err
 	}
 	r.setActiveStage(w.Name, "warming_engine")
 	skip := false
-	if w.Resident {
+	if w.Resident && !w.RequireLeasedGPU {
 		if st, err := r.Runtime.Status(ctx, w.Name); err == nil && st.ReadyReplicas >= 1 {
 			skip = true
 		}
@@ -952,7 +956,10 @@ func (r *Runner) warm(ctx context.Context, taskID string, w engine.Workload, l *
 			r.recordWorkloadOutcome(w.Name, modelErr)
 			return engine.Identity{}, modelErr
 		}
-		if err == nil && ident.Ready && ident.PodUID != "" {
+		// Warm can return before Kubernetes replaces the previous ready Pod.
+		// Keep the original reservation alive until the verified single card matches.
+		if err == nil && ident.Ready && ident.PodUID != "" &&
+			(!w.RequireLeasedGPU || (len(ident.VisibleGPUUUIDs) == 1 && ident.VisibleGPUUUIDs[0] == l.PrimaryGPU())) {
 			return ident, nil
 		}
 		if !r.now().Before(deadline) {

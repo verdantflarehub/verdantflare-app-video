@@ -1,9 +1,10 @@
 import ctypes
+import os
 import unittest
 import uuid
 from unittest.mock import Mock, patch
 
-from video_interpolation.gpu_guard import assigned_gpu, verify_gpu, check_memory, GPUMemoryUnavailable
+from video_interpolation.gpu_guard import assigned_gpu, pin_leased_gpu, verify_gpu, check_memory, GPUMemoryUnavailable
 
 
 GPU = 'GPU-29a56c24-484e-d51d-fac9-b141be9e24c5'
@@ -35,6 +36,19 @@ class GPUAllocationTest(unittest.TestCase):
         self.library = patch('video_interpolation.gpu_guard.ctypes.CDLL', return_value=driver)
         self.library.start()
         self.addCleanup(self.library.stop)
+
+    @patch.dict(os.environ, {'LEASED_GPU_UUID': GPU, 'CUDA_VISIBLE_DEVICES': '1'})
+    def test_lease_pins_before_cuda_and_checks_actual_uuid(self):
+        leased = pin_leased_gpu()
+        self.assertEqual(os.environ['CUDA_VISIBLE_DEVICES'], GPU)
+        self.assertEqual(verify_gpu(self.torch, '', 'time-slicing', leased), GPU)
+        os.environ['LEASED_GPU_UUID'] = 'GPU-00000000-0000-0000-0000-000000000000'
+        with self.assertRaisesRegex(RuntimeError, 'allocated_cuda_uuid_mismatch'):
+            verify_gpu(self.torch, '', 'time-slicing', pin_leased_gpu())
+        for invalid in ('', 'all', '0', GPU + ',' + GPU):
+            os.environ['LEASED_GPU_UUID'] = invalid
+            with self.assertRaisesRegex(RuntimeError, 'invalid_leased_gpu_uuid'):
+                pin_leased_gpu()
 
     def test_native_assignment_matches_cuda_identity(self):
         self.assertEqual(verify_gpu(self.torch, '', 'time-slicing', GPU), GPU)

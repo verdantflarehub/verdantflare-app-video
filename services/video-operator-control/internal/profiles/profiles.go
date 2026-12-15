@@ -21,7 +21,7 @@ const (
 
 	// Market appVersions the embedded Studio declarations are exported for
 	// (cmd/studio-export); must equal Chart.yaml appVersion of each chart.
-	EngineClusterAppVersion = "0.1.17"
+	EngineClusterAppVersion = "0.1.18"
 	LipSyncAppVersion       = "0.1.7"
 	CharSwapAppVersion      = "0.1.3"
 
@@ -63,7 +63,7 @@ func EngineClusterWorkloads() []engine.Workload {
 		{Name: WorkloadSingularity, DisplayName: "Singularity", StageID: "generation", ConsumerKind: "h3", ReclaimMode: "epoch_unload",
 			Endpoint: "videos", URL: env("VIDEO_SINGULARITY_RUNTIME_URL", svc(WorkloadSingularity)), TokenEnv: "H3_SINGULARITY_RUNTIME_TOKEN", ColdStandby: true,
 			IdleScaleToZero: true, IdleSeconds: 600, ExclusiveGroup: "h3-generation"},
-		{Name: WorkloadRIFE, DisplayName: "RIFE", StageID: "postprocess_rife", ConsumerKind: "rife", ReclaimMode: "warm_idle_settled",
+		{Name: WorkloadRIFE, RequireLeasedGPU: true, DisplayName: "RIFE", StageID: "postprocess_rife", ConsumerKind: "rife", ReclaimMode: "warm_idle_settled",
 			Endpoint: "interpolate", URL: env("VIDEO_INTERPOLATION_RUNTIME_URL", svc(WorkloadRIFE)),
 			IdleScaleToZero: true, IdleSeconds: 600},
 		{Name: WorkloadDepth, DisplayName: "Depth", StageID: "depth", ConsumerKind: "depth", ReclaimMode: "warm_idle_settled",

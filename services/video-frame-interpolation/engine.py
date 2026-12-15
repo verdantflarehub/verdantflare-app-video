@@ -15,10 +15,13 @@ class Engine:
         root = Path(os.environ.get('VIDEO_MODEL_ROOT', '/models/rife')).resolve()
         upstream = Path(os.environ.get('VIDEO_UPSTREAM_ROOT', '/opt/rife')).resolve()
         self.metadata = verify_bundle(root, LOCK, upstream)
+        from video_interpolation.gpu_guard import pin_leased_gpu, verify_gpu
+        leased_gpu = pin_leased_gpu()
         import torch
-        from video_interpolation.gpu_guard import verify_gpu
         gpu_uuid = verify_gpu(torch, os.environ.get("VIDEO_GPU_ALLOCATION", ""),
-                              os.environ.get("VIDEO_GPU_SHARING_STRATEGY", "none"))
+                              os.environ.get("VIDEO_GPU_SHARING_STRATEGY", "none"), leased_gpu)
+        if leased_gpu and gpu_uuid != leased_gpu:
+            raise RuntimeError('allocated_cuda_uuid_mismatch')
         if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
             raise RuntimeError('exactly_one_visible_cuda_device_required')
         sys.path.insert(0, str(upstream))
