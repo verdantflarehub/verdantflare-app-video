@@ -401,6 +401,12 @@ class HiggsfieldTest(unittest.TestCase):
 
 
     def test_wan_references_stream_in_order_and_quote_does_not_generate(self):
+        self.check_mixed_quote("wan3_0", 15, "480p")
+
+    def test_happy_wan_dance_quote(self):
+        self.check_mixed_quote("happy_wan", 7, "720p")
+
+    def check_mixed_quote(self, model, duration, resolution):
         refs = {"images": [], "videos": []}
         for group, mime, filename, payload in (("images", "image/png", "a.png", b"a" * 50),
                 ("images", "image/png", "b.png", b"b" * 60), ("videos", "video/mp4", "dance.mp4", b"v" * 100)):
@@ -417,11 +423,14 @@ class HiggsfieldTest(unittest.TestCase):
                 received.append(info)
                 return httpx.Response(200, json={"status": "committed", **info})
             if req.url.path == "/v1/cost":
-                self.assertEqual(json.loads(req.content)["references"], received)
+                body = json.loads(req.content)
+                self.assertEqual(body["references"], received)
+                self.assertEqual((body["model"], body["duration_seconds"], body["resolution"], body["aspect_ratio"]),
+                                 (model, duration, resolution, "9:16"))
                 return httpx.Response(200, json={"credits": 0})
             return self.respond(req)
         self.executor.higgsfield.client = httpx.Client(transport=httpx.MockTransport(respond))
-        record = self.create(model="wan3_0", duration_seconds=15, aspect_ratio="9:16", resolution="480p", references=refs)
+        record = self.create(model=model, duration_seconds=duration, aspect_ratio="9:16", resolution=resolution, references=refs)
         self.assertEqual(record.request["mode"], "reference_to_video")
         self.assertEqual(self.executor.higgsfield.cost(record.request), 0)
         self.assertEqual([r["kind"] for r in received], ["image", "image", "video"])
