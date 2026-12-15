@@ -5,6 +5,24 @@ import (
 	"testing"
 )
 
+func TestContinuationPlanner(t *testing.T) {
+	tool := EngineClusterProfile().Tools[0]
+	args := map[string]any{"prompt": "rain", "continuation_prompt": "walk", "duration_seconds": 10,
+		"references": map[string]any{"images": []any{map[string]any{"artifact_id": "portrait"}}}}
+	p, _, err := tool.Normalize(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stages, err := EngineClusterPlanner(EngineClusterWorkloads())(operator.Task{Tool: "videoh3.generate", ProjectID: "project", Params: p})
+	if err != nil || len(stages) != 1 || stages[0].Payload["continuation_prompt"] != "walk" {
+		t.Fatal("lost continuation")
+	}
+	args["image_guides"] = []any{}
+	if _, _, err := tool.Normalize(args); err == nil {
+		t.Fatal("conflicting guides")
+	}
+}
+
 func TestH3FirstFrameNormalization(t *testing.T) {
 	profile := EngineClusterProfile()
 	tool := profile.Tools[0]
