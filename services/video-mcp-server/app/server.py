@@ -100,7 +100,7 @@ VIDEO_TOOLS_SCHEMA = [
                 "prompt": {"type": "string", "description": "Text prompt describing the desired video"},
                 "model": {"type": "string", "description": "Business model; omitted resolves for the selected route"},
                 "aspect_ratio": {"type": "string", "enum": ["adaptive", "21:9", "16:9", "9:16", "1:1", "4:3", "3:4"], "description": "Check video.capabilities for route-specific adapter limits, not model limits"},
-                "duration_seconds": {"type": "integer", "minimum": 1, "maximum": 15, "default": 5},
+                "duration_seconds": {"type": "integer", "minimum": 1, "maximum": 45, "default": 5},
                 "route": {"type": "string", "description": "Execution channel; omitted uses the host default from video.capabilities"},
                 "quality_profile": {"type": "string", "description": "H3 only; omit for Grok"},
                 "image_guidance": {
@@ -565,6 +565,35 @@ def _submit_regenerate_2k(
     return {**res, **naming}
 
 
+@mcp.tool(name="video.motion_transfer")
+@tool_errors
+def video_motion_transfer(project_id: str, idempotency_key: str, source_artifact_id: str,
+                          character_image_artifact_id: str, prompt: str = "",
+                          environment_mode: str = "model_default", environment_image_artifact_id: str | None = None,
+                          audio_mode: str = "preserve_source", quality_preset: str = "standard",
+                          seed: int = 7, outfit_image_artifact_id: str | None = None) -> types.CallToolResult:
+    """Transfer the motion in a project video to the target character."""
+    authorize(executor.client, project_id)
+    arguments = {"source_artifact_id": source_artifact_id, "character_image_artifact_id": character_image_artifact_id,
+                 "environment_mode": environment_mode, "prompt": prompt, "audio_mode": audio_mode,
+                 "quality_preset": quality_preset, "seed": seed}
+    if outfit_image_artifact_id is not None:
+        arguments["outfit_image_artifact_id"] = outfit_image_artifact_id
+    if environment_image_artifact_id is not None:
+        arguments["environment_image_artifact_id"] = environment_image_artifact_id
+    return _result(operator_forward.forward("video.motion_transfer", arguments, project_id=project_id,
+                                            idempotency_key=idempotency_key))
+
+
+@mcp.tool(name="video.motion_transfer.preview")
+@tool_errors
+def video_motion_transfer_preview(video_task_id: str) -> types.CallToolResult:
+    """Read the comparison artifact of an existing motion-transfer task."""
+    if operator_forward.operator_for_task(video_task_id) != operator_forward.MOTION_TRANSFER:
+        raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
+    return _result(operator_forward.status(video_task_id, action="preview"))
+
+
 @mcp.tool(name="video.character_swap")
 @mcp.tool(name="video.character_swap.generate")
 @tool_errors
@@ -832,7 +861,9 @@ def _operator_alias(alias: str, service: str, project_id: str, idempotency_key: 
 
 def _forward_h3_generation(alias: str, *, model: str | None = None, route: str | None, project_id: str, idempotency_key: str, prompt: str,
                            duration_seconds: int, aspect_ratio: str | None, references: dict | None,
-                           quality_profile: str | None, postprocess: dict | None) -> types.CallToolResult | None:
+                           quality_profile: str | None, postprocess: dict | None,
+                           image_guidance: str | None = None, image_guides=None, seed: int | None = None,
+                           audio_guidance: str | None = None) -> types.CallToolResult | None:
     """FastH3 / Singularity routes (and their P2 2K / P3 RIFE chain) run in video-engine-cluster."""
     if model and model not in {"minimax-h3-ref2va", "MiniMaxAI/MiniMax-H3"} and route not in {"h3-fasth3", "h3-singularity"}:
         return None
@@ -848,18 +879,32 @@ def _forward_h3_generation(alias: str, *, model: str | None = None, route: str |
     from .delivery import normalize as normalize_postprocess
     authorize(executor.client, project_id)
     chain = normalize_postprocess(postprocess, service)
+    if audio_guidance is not None:
+        raise ValueError("capability_not_supported")
+    if image_guides is not None or seed is not None:
+        if service != "h3-fasth3":
+            raise ValueError("capability_not_supported")
+        if seed is not None and (type(seed) is not int or not 0 <= seed <= 0xffffffff):
+            raise ValueError("invalid_seed")
+        executor._normalize(require_project_id(project_id), model or "minimax-h3-ref2va",
+                            prompt, duration_seconds, aspect_ratio or "16:9", references or {},
+                            service, quality_profile or route_quality_profile(service),
+                            audio_guidance, image_guidance, image_guides=image_guides)
     forwarded = operator_forward.forward(alias, {
+        **({"image_guides": image_guides} if image_guides is not None else {}),
+        **({"seed": seed} if seed is not None else {}),
         "prompt": prompt, "route": service, "duration_seconds": duration_seconds, "aspect_ratio": aspect_ratio,
         "references": references or None, "quality_profile": quality_profile, "postprocess": chain,
+        **({"image_guidance": image_guidance} if image_guidance is not None else {}),
     }, project_id=project_id, idempotency_key=idempotency_key)
     return _result(forwarded)
 
 
-def _operator_task(task_id: str) -> types.CallToolResult | None:
+def _operator_task(task_id: str, action: str = "status") -> types.CallToolResult | None:
     """Status/result of a task that lives in an operator ledger (vec-/vls-/hcs- ids)."""
     if not operator_forward.operator_for_task(task_id or ""):
         return None
-    return _result(operator_forward.status(task_id))
+    return _result(operator_forward.status(task_id, action=action))
 
 
 @mcp.tool(name="video.capabilities")
@@ -955,8 +1000,21 @@ def video_preflight(project_id: str, prompt: str = "",
                     audio_artifact_id: str | None = None,
                     inference_steps: int = 20,
                     guidance_scale: float = 1.5,
-                    audio_mix_mode: str = "driver_wav") -> types.CallToolResult:
+                    audio_mix_mode: str = "driver_wav", operation: str | None = None,
+                    environment_mode: str = "model_default", environment_image_artifact_id: str | None = None,
+                    audio_mode: str = "preserve_source", quality_preset: str = "standard",
+                    outfit_image_artifact_id: str | None = None) -> types.CallToolResult:
     """Validate exact media and parameters and read the selected channel's real pricing and admission."""
+    if "motion_transfer" in (operation, route, mode):
+        authorize(executor.client, project_id)
+        if image_guides is not None:
+            raise ValueError("image_guides_require_h3_fasth3")
+        return _result(operator_forward.motion_preflight({
+            "source_artifact_id": source_artifact_id, "character_image_artifact_id": character_image_artifact_id,
+            "environment_mode": environment_mode, "environment_image_artifact_id": environment_image_artifact_id,
+            "outfit_image_artifact_id": outfit_image_artifact_id,
+            "audio_mode": audio_mode, "quality_preset": quality_preset, "prompt": prompt, "seed": seed,
+        }, project_id=project_id))
     if image_guides is not None and (
         source_artifact_id is not None or character_image_artifact_id is not None
         or route in {"character_swap", "regenerate_2k", "lipsync"}
@@ -1094,35 +1152,48 @@ def video_preflight(project_id: str, prompt: str = "",
         raise ValueError("video.preflight currently supports h3-fasth3 and h3-singularity")
     if mode not in {None, "reference_to_video"} or resolution is not None:
         raise ValueError("unsupported_parameter")
-    url, headers, _, _ = executor.runtime(selected)
+    operator_managed = bool(operator_forward.operator_url(operator_forward.ENGINE_CLUSTER))
+    runtime_admission = {}
+    if operator_managed:
+        authorize(executor.client, project_id)
+        if audio_guidance is not None:
+            raise ValueError("capability_not_supported")
     expected_profile = route_quality_profile(selected)
     effective_profile = quality_profile if quality_profile is not None else expected_profile
     request, digest = executor._normalize(require_project_id(project_id), model or "minimax-h3-ref2va", prompt,
         duration_seconds, aspect_ratio or "16:9", references, selected, effective_profile, audio_guidance, image_guidance,
         image_guides=image_guides)
-    try:
-        response = executor.client.get(f"{url}/health", headers=headers, timeout=10)
-        if response.status_code != 200:
+    if operator_managed:
+        runtime_admission = operator_forward.h3_preflight_admission(project_id=project_id, route=selected)
+        if "error" in runtime_admission:
+            result = _result(runtime_admission)
+            result.is_error = True
+            return result
+    else:
+        url, headers, _, _ = executor.runtime(selected)
+        try:
+            response = executor.client.get(f"{url}/health", headers=headers, timeout=10)
+            if response.status_code != 200:
+                raise ValueError("runtime_not_ready")
+            health = response.json()
+        except (httpx.HTTPError, json.JSONDecodeError) as exc:
+            raise ValueError("runtime_not_ready") from exc
+        if not isinstance(health, dict) or health.get("ready") is not True:
             raise ValueError("runtime_not_ready")
-        health = response.json()
-    except (httpx.HTTPError, json.JSONDecodeError) as exc:
-        raise ValueError("runtime_not_ready") from exc
-    if not isinstance(health, dict) or health.get("ready") is not True:
-        raise ValueError("runtime_not_ready")
-    if "default_quality_profile" in health and health.get("default_quality_profile") != expected_profile:
-        raise ValueError("runtime_not_ready")
-    caps = health.get("capabilities") or {}
-    if isinstance(caps.get("quality_profiles"), list) and effective_profile not in caps["quality_profiles"]:
-        raise ValueError("quality_profile_not_available")
-    if audio_guidance == "timeline" and not runtime_supports_timeline(health):
-        raise ValueError("timeline_audio_not_supported_or_not_ready")
-    if image_guidance == "first_frame" and not runtime_supports_first_frame(health):
-        raise ValueError("first_frame_not_supported_or_not_ready")
-    if image_guides is not None and not supports_image_guides(health):
-        raise ValueError("image_guides_not_supported_or_not_ready")
+        if "default_quality_profile" in health and health.get("default_quality_profile") != expected_profile:
+            raise ValueError("runtime_not_ready")
+        caps = health.get("capabilities") or {}
+        if isinstance(caps.get("quality_profiles"), list) and effective_profile not in caps["quality_profiles"]:
+            raise ValueError("quality_profile_not_available")
+        if audio_guidance == "timeline" and not runtime_supports_timeline(health):
+            raise ValueError("timeline_audio_not_supported_or_not_ready")
+        if image_guidance == "first_frame" and not runtime_supports_first_frame(health):
+            raise ValueError("first_frame_not_supported_or_not_ready")
+        if image_guides is not None and not supports_image_guides(health):
+            raise ValueError("image_guides_not_supported_or_not_ready")
     if norm_post is not None:
         authorize(executor.client, project_id)
-    request, digest = executor.delivery.prepare(request, digest, postprocess)
+    request, digest = executor.delivery.prepare(request, digest, postprocess, check=not operator_managed)
     delivery_output = None
     if norm_post is not None:
         delivery_output = dict(request["resolved_output"])
@@ -1144,6 +1215,7 @@ def video_preflight(project_id: str, prompt: str = "",
         if "interpolate" in norm_post:
             delivery_output.update({"fps": 48, "frames": int(delivery_output["frames"]) * 2})
     return _result({"status": "validated", "gpu_verified": False, "input_digest": digest,
+                    **runtime_admission,
                     "delivery_output": delivery_output, "postprocess": norm_post,
                     "resolved_output": request["resolved_output"], "reference_mapping": request["reference_mapping"],
                     "reference_media": request["reference_media"], "prompt": request["prompt"],
@@ -1155,7 +1227,10 @@ def video_preflight(project_id: str, prompt: str = "",
 
 # Publish the registered parameter schemas instead of maintaining a second
 # copy for Studio discovery. MCP is pinned; parity is checked in local tests.
-for _name in ("video.import_prepare", "video.import_chunk", "video.import_status", "video.import_commit", "video.preflight"):
+for _name in (
+    "video.import_prepare", "video.import_chunk", "video.import_status", "video.import_commit",
+    "video.preflight", "video.motion_transfer", "video.motion_transfer.preview",
+):
     _tool = mcp._tool_manager.get_tool(_name)
     VIDEO_TOOLS_SCHEMA.append({"name": _name, "description": _tool.description, "inputSchema": _tool.parameters})
 
@@ -1165,6 +1240,35 @@ def artifact_import(project_id: str, source_url: str, filename: str, expected_sh
     record = executor.import_asset(project_id=project_id, source_url=source_url, filename=filename, expected_sha256=expected_sha256)
     return _result({"status": "completed", "project_id": project_id, "artifact": record.model_dump(),
                     "download_path": artifacts.download_path(record.artifact_id)})
+
+
+@mcp.tool(name="video.shot_preview")
+@tool_errors
+def video_shot_preview(shot_yaml: str, bindings: dict[str, str] | None = None) -> types.CallToolResult:
+    """Offline FastH3 shot preview. No provider call or GPU allocation."""
+    from .h3_shot import compile_shot
+    return _result(compile_shot(shot_yaml, bindings))
+
+
+@mcp.tool(name="video.shot_generate")
+@tool_errors
+def video_shot_generate(project_id: str, idempotency_key: str, shot_yaml: str,
+                        preview_digest: str, bindings: dict[str, str] | None = None) -> types.CallToolResult:
+    """Submit exactly the previewed first pass through the authorized FastH3 operator."""
+    from .h3_shot import compile_shot
+    plan = compile_shot(shot_yaml, bindings)
+    if plan["digest"] != preview_digest:
+        raise ValueError("shot_preview_changed")
+    if plan["unbound_assets"]:
+        raise ValueError("shot_unbound_assets")
+    answer = _forward_h3_generation("video.generate", project_id=require_project_id(project_id),
+                                    idempotency_key=idempotency_key, postprocess=None, **plan["request"])
+    if answer is None:
+        raise ValueError("shot_operator_unavailable")
+    if answer.is_error:
+        return answer
+    return _result({**answer.structured_content, "shot_id": plan["shot_id"],
+                    "preview_digest": preview_digest, "deferred_second_pass": plan["deferred_second_pass"]})
 
 
 @mcp.tool(name="video.create")
@@ -1188,7 +1292,9 @@ def video_create(prompt: str,
     """Create an asynchronous video generation task."""
     forwarded = _forward_h3_generation("video.create", model=model, route=route, project_id=project_id, idempotency_key=idempotency_key,
                                        prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
-                                       references=references, quality_profile=quality_profile, postprocess=postprocess)
+                                       references=references, quality_profile=quality_profile, postprocess=postprocess,
+                                       image_guidance=image_guidance, image_guides=image_guides,
+                                       audio_guidance=audio_guidance)
     if forwarded is not None:
         return forwarded
     record, naming = titles.create(executor, title=title, project_id=project_id, idempotency_key=idempotency_key, model=model,
@@ -1227,7 +1333,9 @@ def video_generate(project_id: str, idempotency_key: str, model: str, prompt: st
     """
     forwarded = _forward_h3_generation("video.generate", model=model, route=route, project_id=project_id, idempotency_key=idempotency_key,
                                        prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
-                                       references=references, quality_profile=quality_profile, postprocess=postprocess)
+                                       references=references, quality_profile=quality_profile, postprocess=postprocess,
+                                       image_guidance=image_guidance, image_guides=image_guides,
+                                       audio_guidance=audio_guidance)
     if forwarded is not None:
         return forwarded
     record, naming = titles.create(executor, title=title, project_id=project_id, idempotency_key=idempotency_key, model=model,
@@ -1249,6 +1357,8 @@ def video_cancel(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
     tid = video_task_id or task_id
     if not tid:
         return _result({"error": "task_id is required"})
+    if (forwarded := _operator_task(tid, action="cancel")) is not None:
+        return forwarded
     t_store = _active_tasks()
     existing = t_store.get(tid)
     if _is_task_nsfw(existing):
@@ -1324,7 +1434,7 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
     tid = video_task_id or task_id
     if not tid:
         return _result({"error": "task_id is required"})
-    if (forwarded := _operator_task(tid)) is not None:
+    if (forwarded := _operator_task(tid, "result")) is not None:
         return forwarded
     t_store = _active_tasks()
     a_store = _active_artifacts()
@@ -1530,7 +1640,7 @@ def video_title_update(video_task_id: str, title: str, expected_title_revision: 
         return types.CallToolResult(isError=True, content=[types.TextContent(type='text', text='title_conflict: read the latest task before editing')])
 
 
-for _name in ('video.title_update', 'video.list', 'video.rate_content', 'video.cancel'):
+for _name in ('video.shot_preview', 'video.shot_generate', 'video.title_update', 'video.list', 'video.rate_content', 'video.cancel'):
     _registered_tool = mcp._tool_manager.get_tool(_name)
     VIDEO_TOOLS_SCHEMA.append({'name': _name, 'description': _registered_tool.description,
                                'inputSchema': _registered_tool.parameters})
@@ -1583,7 +1693,7 @@ async def artifact_content(request: Request) -> Response:
             headers=cache_headers,
         )
     except (ValueError, ArtifactNotFound):
-        return JSONResponse({"error": "artifact_not_found"}, status_code=404)
+        return JSONResponse({"code": "ARTIFACT_NOT_FOUND", "error": "artifact_not_found"}, status_code=404)
 
 
 async def internal_clear_rating(request: Request) -> JSONResponse:
@@ -1614,7 +1724,7 @@ async def internal_clear_rating(request: Request) -> JSONResponse:
         )
         return JSONResponse(res)
     except TaskNotFound:
-        return JSONResponse({"error": "not_found"}, status_code=404)
+        return JSONResponse({"code": "NOT_FOUND", "error": "not_found"}, status_code=404)
     except ContentRatingError as e:
         return JSONResponse({"error": str(e), "code": e.code}, status_code=400)
 
@@ -1647,9 +1757,18 @@ async def internal_mark_rating(request: Request) -> JSONResponse:
         )
         return JSONResponse(res)
     except TaskNotFound:
-        return JSONResponse({"error": "not_found"}, status_code=404)
+        return JSONResponse({"code": "NOT_FOUND", "error": "not_found"}, status_code=404)
     except ContentRatingError as e:
         return JSONResponse({"error": str(e), "code": e.code}, status_code=400)
+
+
+def expected_video_bearer_tokens() -> list[str]:
+    tokens: list[str] = []
+    for env_key in ("STUDIO_APP_VIDEO_MCP_TOKEN", "VIDEO_MCP_BEARER_TOKEN"):
+        val = os.environ.get(env_key, "").strip()
+        if val and val not in tokens:
+            tokens.append(val)
+    return tokens
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
@@ -1664,14 +1783,22 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             response.headers["X-Content-Type-Options"] = "nosniff"
             response.headers["Referrer-Policy"] = "no-referrer"
             return response
-        token = os.environ.get("VIDEO_MCP_BEARER_TOKEN", "").strip()
-        if norm_path.startswith(("/api/", "/internal/")) and not token:
-            return JSONResponse({"error": "authentication_not_configured"}, status_code=503)
-        if token and not hmac.compare_digest(request.headers.get("authorization", ""), f"Bearer {token}"):
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
-        caller = {'user_id': request.headers.get('X-User-Id', ''),
-                  'organization_id': request.headers.get('X-Organization-Id', '')}
-        context_token = CALLER.set(caller if token else None)
+        tokens = expected_video_bearer_tokens()
+        if norm_path.startswith(("/api/", "/internal/")) and not tokens:
+            return JSONResponse({"code": "AUTHENTICATION_NOT_CONFIGURED", "error": "authentication_not_configured"}, status_code=503)
+        if tokens:
+            auth_values = request.headers.getlist("authorization")
+            if len(auth_values) != 1:
+                return JSONResponse({"code": "UNAUTHORIZED", "error": "unauthorized"}, status_code=401)
+            presented = auth_values[0]
+            if not any(hmac.compare_digest(presented, f"Bearer {tok}") for tok in tokens):
+                return JSONResponse({"code": "UNAUTHORIZED", "error": "unauthorized"}, status_code=401)
+        caller = {
+            'user_id': request.headers.get('X-User-Id', ''),
+            'organization_id': request.headers.get('X-Organization-Id', ''),
+            'station_id': request.headers.get('X-Station-Id', ''),
+        }
+        context_token = CALLER.set(caller if tokens else None)
         try:
             response = await call_next(request)
         finally:

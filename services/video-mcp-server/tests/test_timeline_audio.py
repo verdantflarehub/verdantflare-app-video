@@ -50,6 +50,7 @@ class TimelineWavTest(unittest.TestCase):
 class TimelineRouteTest(unittest.TestCase):
     def setUp(self):
         self.f = test_singularity_route.SingularityRouteTest()
+        self.addCleanup(self.f.doCleanups)
         self.f.setUp()
         self.addCleanup(self.f.doCleanups)
         self.addCleanup(self.f.tearDown)

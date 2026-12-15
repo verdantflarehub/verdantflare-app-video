@@ -23,7 +23,7 @@ class ChannelSpecificationTests(unittest.TestCase):
         self.addCleanup(self.executor.higgsfield.client.close)
         self.addCleanup(self.executor.grok.download_client.close)
         self.catalog = {'execution': {}, 'channel_capabilities': {}}
-        for channel, models in {'higgsfield': ['seedance_2_5', 'seedance_2_5_draft', 'wan3_0', 'grok_video_v15_lite'],
+        for channel, models in {'higgsfield': ['seedance_2_5', 'seedance_2_5_draft', 'wan3_0', 'happy_wan', 'magi_2', 'grok_video_v15_lite'],
                 'fal': [FAL_PUBLIC_MODEL, FAL_SD2_PUBLIC_MODEL, FAL_LIP_PUBLIC_MODEL],
                 'grok': ['grok-imagine-video', 'grok-imagine-video-1.5']}.items():
             self.catalog['execution'][channel] = {}
@@ -43,6 +43,8 @@ class ChannelSpecificationTests(unittest.TestCase):
         for model, resolutions, modes in [
             ('seedance_2_5', ['480p', '720p', '1080p'], ['text_to_video', 'reference_to_video']),
             ('seedance_2_5_draft', ['480p'], ['reference_to_video']),
+            ('magi_2', ['1080p'], ['text_to_video', 'reference_to_video']),
+            ('happy_wan', ['480p', '720p', '1080p'], ['text_to_video', 'reference_to_video']),
             ('wan3_0', ['480p', '720p'], ['text_to_video', 'reference_to_video']),
             ('grok_video_v15_lite', ['480p', '720p'], ['text_to_video'])]:
             with self.subTest(model=model):
@@ -54,6 +56,15 @@ class ChannelSpecificationTests(unittest.TestCase):
         self.assertEqual(routes['higgsfield', 'seedance_2_5_draft']['defaults']['resolution'], '480p')
         self.assertEqual(routes['higgsfield', 'wan3_0']['defaults']['resolution'], '720p')
         self.assertEqual(routes['higgsfield', 'seedance_2_5']['reference_limits']['total'], 5)
+        magi = routes['higgsfield', 'magi_2']
+        self.assertEqual(magi['defaults']['resolution'], '1080p')
+        self.assertEqual(magi['reference_limits']['by_mode']['reference_to_video']['videos'], 1)
+        happy = routes['higgsfield', 'happy_wan']
+        self.assertEqual(happy['duration_seconds'], {'minimum': 2, 'maximum': 45})
+        self.assertEqual(magi['duration_seconds']['maximum'], 30)
+        for route in (happy, magi):
+            self.assertEqual(route['reference_limits']['duration_seconds']['videos'], route['duration_seconds'])
+        self.assertEqual(happy['reference_limits']['by_mode']['reference_to_video']['videos'], 1)
         self.assertEqual(routes['higgsfield', 'wan3_0']['reference_limits']['total'], 5)
         self.assertEqual(routes['higgsfield', 'grok_video_v15_lite']['reference_limits']['total'], 0)
 

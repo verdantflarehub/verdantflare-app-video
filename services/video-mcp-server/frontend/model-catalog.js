@@ -125,6 +125,61 @@
   ).filter(Boolean).join('；');
   const descriptionFor = entry => entry.channel.id === 'fal'
     ? knownParameterText(entry.model.description).replace(/^fal 官方 /, '') : entry.model.description;
+  const resolveVideoOperatorAppId = entries => {
+    if (!Array.isArray(entries) || !entries.length) return '';
+    const first = entries[0];
+    if (first?.channel?.id !== 'local') return '';
+    for (const entry of entries) {
+      if (entry?.channel?.id !== 'local') continue;
+      const m = entry?.model || {};
+      const tokens = [m.id, m.model_id, m.upstream_model_id]
+        .filter(v => typeof v === 'string' && v.trim())
+        .map(v => v.trim().toLowerCase());
+      const name = String(m.display_name || '').trim().toLowerCase();
+      if (tokens.some(t => t.startsWith('comfyui:'))) return '';
+      if (tokens.some(t => [
+        'local-h3-character-swap',
+        'h3-character-swap',
+        'h3-character-swap-lora',
+        'minimax-h3-character-swap',
+      ].includes(t)) || /character[\s-]*swap|角色替换/.test(name)) {
+        return 'video-minimax-h3-character-swap';
+      }
+      if (tokens.some(t => [
+        'local-h3-motion-transfer',
+        'h3-motion-transfer',
+        'minimax-h3-motion-transfer',
+      ].includes(t)) || /motion[\s-]*transfer|动作迁移/.test(name)) {
+        return 'video-minimax-h3-motion-transfer';
+      }
+      if (tokens.some(t => [
+        'local-latentsync-1-6',
+        'latentsync-1.6',
+        'latentsync-1-6',
+        'latentsync',
+      ].includes(t)) || /latentsync/.test(name)) {
+        return 'video-lipsync';
+      }
+      if (tokens.some(t => [
+        'local-h3',
+        'minimax-h3',
+        'minimax-h3-ref2va',
+        'minimax-h3-fasth3',
+        'minimax-h3-singularity',
+        'local-h3-regenerate-2k-ic',
+        'open-h3-regenerate-2k-ic',
+        'h3-regenerate-2k',
+        'local-rife',
+        'rife',
+        'rife-v4.26',
+        'local-depth-anything',
+        'video-depth-anything',
+      ].includes(t))) {
+        return 'video-engine-cluster';
+      }
+    }
+    return '';
+  };
   function inputGuidance(entries) {
     const rows = entries.map(entry => {
       const p = (entry.model.team_profiles || []).find(profile => profile.input_guidance)
@@ -173,7 +228,20 @@
         this.filters[field] = event.target.value;
         this.renderResults();
       };
-      this.onClick = event => { if (event.target.closest('[data-catalog-retry]')) this.load(); };
+      this.onClick = event => {
+        const openBtn = event.target?.closest?.('[data-open-operator]');
+        if (openBtn) {
+          event.preventDefault?.();
+          event.stopPropagation?.();
+          const targetAppId = openBtn.getAttribute?.('data-open-operator') || openBtn.dataset?.openOperator || '';
+          if (targetAppId) {
+            const sdk = globalThis.$wujie?.props?.appSDK || globalThis.studioAppSDK;
+            void sdk?.capabilities?.call?.('navigation.openApp', { appId: targetAppId, path: '/' });
+          }
+          return;
+        }
+        if (event.target?.closest?.('[data-catalog-retry]')) this.load();
+      };
       this.onToggle = event => {
         const id = event.target.dataset.catalogEntry;
         if (id) event.target.open ? this.open.add(id) : this.open.delete(id);
@@ -249,7 +317,13 @@
       const audioRow = info.audioDesc ? `<dt>音频输入 / 输出</dt><dd>${esc(info.audioDesc)}</dd>` : '';
       const output = h3MaxDirectory ? ['各端点规格见详情'] : [info.maxRes,info.dur].filter(Boolean);
       const outputLabel = entry.channel.id === 'fal' ? '供应商视频输出' : '视频输出';
-      const outputFooter = output.length ? `<div class="model-foot"><span class="business-muted">${outputLabel}</span><div class="tags model-tags" aria-label="输出规格胶囊">${output.map(value=>`<span>${esc(value)}</span>`).join('')}</div></div>` : '';
+      const operatorAppId = resolveVideoOperatorAppId(entries);
+      const operatorBtn = operatorAppId
+        ? `<button type="button" class="btn-open-operator" data-open-operator="${esc(operatorAppId)}" title="打开独立算子应用 (${esc(operatorAppId)})">打开算子 ↗</button>`
+        : '';
+      const outputFooter = output.length
+        ? `<div class="model-foot"><span class="business-muted">${outputLabel}</span><div class="tags model-tags" aria-label="输出规格胶囊">${output.map(value=>`<span>${esc(value)}</span>`).join('')}</div>${operatorBtn}</div>`
+        : (operatorBtn ? `<div class="model-foot"><span class="business-muted">独立算子</span>${operatorBtn}</div>` : '');
       const discoveredDetails = h3MaxDirectory ? discovered.map(item => {
         const adapted = item.execution_state === 'adapter_connected_unverified';
         return `<section><h4>${esc(item.display_name)}</h4><p class="business-muted">供应商最高输出：${esc(highestResolution(item.output_resolutions || []) || '未记录')} · ${item.protocol === 'websocket' ? '交互会话' : '异步任务'} · ${adapted ? '执行适配已接入，真实生成待验证' : '仅目录收录，暂不可提交'}</p>${adapted ? `<p class="business-muted">${esc(item.input_summary || '')}；${esc(item.output_summary || '')}</p>` : ''}</section>`;
@@ -281,5 +355,6 @@
       else results.innerHTML = `<div class="business-models">${visible.map(row=>this.card(row.group,row.entries)).join('')}</div>`;
     }
   }
+  VideoCatalogView.resolveOperatorAppId = resolveVideoOperatorAppId;
   globalThis.VideoCatalogView = VideoCatalogView;
 })();

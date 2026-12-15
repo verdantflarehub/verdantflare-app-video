@@ -60,3 +60,45 @@ class ChannelCatalogTests(unittest.TestCase):
             transport=httpx.MockTransport(lambda r: httpx.Response(503, json={'secret': 'must not escape'})))
         self.assertEqual(value['state'], 'unavailable')
         self.assertNotIn('secret', str(value))
+
+    def test_operator_forward_env_projects_local_character_swap_and_motion_transfer_without_network_probe(self):
+        base = {'channels': [{'id': 'local', 'display_name': '本地', 'sort_order': 0, 'models': [
+            {'id': 'local-h3', 'model_id': 'minimax-h3', 'upstream_model_id': 'minimax-h3-ref2va',
+             'display_name': 'MiniMax H3', 'entry_kind': 'model', 'business_type': 'video_generation',
+             'identity_review': 'approved', 'supplier_profiles': [], 'team_profiles': [],
+             'billing_modes': ['local_resources']}]}]}
+        unavail = lambda c, *_: {'schema_version': 1, 'channel_id': c, 'state': 'unavailable', 'capabilities': []}
+        with patch('app.channel_catalog.read_directory', side_effect=unavail), patch(
+                'app.channel_registry.ChannelRegistry.snapshot', return_value={}), patch.dict(
+                'os.environ', {'H3_CHARSWAP_OPERATOR_MCP_URL': '', 'H3_MOTION_TRANSFER_OPERATOR_MCP_URL': ''}, clear=False):
+            without_env = project(self.executor(base))
+        local_without = next(ch for ch in without_env['channels'] if ch['id'] == 'local')
+        self.assertEqual([m['id'] for m in local_without['models']], ['local-h3'])
+
+        env_ops = {
+            'H3_CHARSWAP_OPERATOR_MCP_URL': 'http://video-minimax-h3-character-swap-control.verdantflare-app.svc.cluster.local:8080/mcp',
+            'H3_MOTION_TRANSFER_OPERATOR_MCP_URL': 'http://video-minimax-h3-motion-transfer-control.verdantflare-app.svc.cluster.local:8080/mcp',
+        }
+        with patch('app.channel_catalog.read_directory', side_effect=unavail), patch(
+                'app.channel_registry.ChannelRegistry.snapshot', return_value={}), patch.dict(
+                'os.environ', env_ops, clear=False):
+            with_env = project(self.executor(base))
+            # Projecting a second time over already-populated models must deduplicate cleanly
+            deduped = project(self.executor(with_env))
+
+        local_with = next(ch for ch in with_env['channels'] if ch['id'] == 'local')
+        self.assertEqual(
+            [m['id'] for m in local_with['models']],
+            ['local-h3', 'local-h3-character-swap', 'local-h3-motion-transfer'],
+        )
+        by_id = {m['id']: m for m in local_with['models']}
+        self.assertEqual(by_id['local-h3-character-swap']['declaration_source'], 'operator_forward')
+        self.assertEqual(by_id['local-h3-character-swap']['business_type'], 'video_editing')
+        self.assertEqual(by_id['local-h3-character-swap']['execution_status'], 'ready')
+        self.assertEqual(by_id['local-h3-motion-transfer']['declaration_source'], 'operator_forward')
+        self.assertEqual(by_id['local-h3-motion-transfer']['business_type'], 'motion_control')
+        self.assertEqual(by_id['local-h3-motion-transfer']['execution_status'], 'ready')
+        self.assertEqual(with_env['execution']['local']['local-h3-character-swap']['route'], 'video-minimax-h3-character-swap')
+        self.assertEqual(with_env['execution']['local']['local-h3-motion-transfer']['route'], 'video-minimax-h3-motion-transfer')
+        local_deduped = next(ch for ch in deduped['channels'] if ch['id'] == 'local')
+        self.assertEqual(len(local_deduped['models']), 3)

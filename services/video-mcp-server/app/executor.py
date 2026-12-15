@@ -1618,7 +1618,12 @@ class VideoExecutor:
                             if runtime_supports_timeline(health):
                                 routes[-1]["audio_guidance"]["modes"].append("timeline")
                     except (httpx.HTTPError, ValueError, AttributeError):
-                        routes[-1]["readiness"] = "unreachable"
+                        from . import operator_forward
+                        op_health = operator_forward.h3_operator_route_health(route)
+                        if op_health is not None:
+                            routes[-1].update(op_health)
+                        else:
+                            routes[-1]["readiness"] = "unreachable"
         routes.append(self.grok.capability())
         routes.append(self.google.capability())
         routes.append({"route": "fal", "model": "bytedance-seedance-2.0-reference-to-video",
@@ -1670,7 +1675,8 @@ class VideoExecutor:
                 "routes": routes, "inline_image_max_bytes": MAX_INLINE_IMAGE_BYTES,
                 "chunk_import": {"max_chunk_bytes": 512 * 1024, "max_file_bytes": MAX_ARTIFACT_BYTES,
                                  "formats": ["PNG", "JPEG", "WebP", "MP4/H.264", "MP4/H.265", "WAV/PCM", "MP3"],
-                                 "reference_duration_seconds": {"minimum": 2, "maximum": 15},
+                                 "reference_duration_seconds": {"minimum": 2, "maximum": 45},
+                "reference_audio_duration_seconds": {"minimum": 2, "maximum": 15},
                                  "max_image_pixels": 16 * 1024 * 1024, "max_video_pixels": 4096 * 2160,
                                  "max_video_decoded_pixels": 1_000_000_000, "max_video_fps": 120,
                                  "audio_channels": [1, 2]},

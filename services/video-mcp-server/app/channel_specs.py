@@ -56,6 +56,9 @@ def reference_limits(route, model):
                      formats={'images': ['PNG', 'JPEG', 'WebP'] if max_refs > 0 else [], 'videos': ['MP4'] if max_vrefs > 0 else [], 'audios': []},
                      by_mode=by_mode)
     elif route == 'higgsfield':
+        if model in {'happy_wan', 'magi_2'}:
+            from .providers.higgsfield import MODELS
+            value['duration_seconds'] = {'videos': {'minimum': 2, 'maximum': MODELS[model][1]}}
         if model == 'minimax_h3':
             value.update(images=9, videos=3, audios=0, total=12, minimum_total=0,
                 max_bytes={'images': 10 * mib, 'videos': 128 * mib, 'audios': 0},
@@ -67,7 +70,7 @@ def reference_limits(route, model):
                     'reference_to_video': {'images': 9, 'videos': 3, 'audios': 0, 'total': 12, 'minimum_total': 1},
                 })
         else:
-            mixed = model in {'wan3_0', 'seedance_2_5', 'seedance_2_5_draft'}
+            mixed = model in {'magi_2', 'happy_wan', 'wan3_0', 'seedance_2_5', 'seedance_2_5_draft'}
             value.update(images=4 if mixed else 0, videos=1 if mixed else 0, audios=0, total=5 if mixed else 0,
                 minimum_total=1 if model == 'seedance_2_5_draft' else 0,
                 max_bytes={'images': 10 * mib if mixed else 0, 'videos': 128 * mib if mixed else 0, 'audios': 0},
@@ -76,7 +79,7 @@ def reference_limits(route, model):
             if mixed:
                 value['by_mode'] = {'reference_to_video': {'images': 4, 'videos': 1, 'audios': 0,
                                                           'total': 5, 'minimum_total': 1}}
-                if model in {'wan3_0', 'seedance_2_5'}:
+                if model in {'magi_2', 'happy_wan', 'wan3_0', 'seedance_2_5'}:
                     value['by_mode']['text_to_video'] = {'images': 0, 'videos': 0, 'audios': 0, 'total': 0}
     return value
 
@@ -130,6 +133,8 @@ def effective_route(template, declaration, entry):
     elif route in {'google', 'grok'}:
         value['defaults']['by_mode'] = {'text_to_video': {'aspect_ratio': '16:9'}}
     elif route == 'higgsfield':
+        if model == 'magi_2':
+            value['defaults']['resolution'] = '1080p'
         value['defaults']['aspect_ratio'] = '16:9'
     elif route == 'fal':
         value['defaults']['mode'] = 'reference_to_video'

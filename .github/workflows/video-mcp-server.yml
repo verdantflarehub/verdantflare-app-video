@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 env:
   SERVICE: video-mcp-server
-  VERSION: 0.17.126
+  VERSION: 0.17.141
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -44,7 +44,23 @@ jobs:
             exit 1
           fi
           grep -Eqi 'manifest unknown|not found' /tmp/image-inspect.log || { echo "Registry preflight failed"; exit 1; }
-      - uses: docker/build-push-action@v6
+      - name: Verify service version parity
+        run: |
+          set -euo pipefail
+          python3 -c '
+          import os, pathlib, re, tomllib
+          wf_ver = os.environ["VERSION"].strip()
+          decl_ver = tomllib.loads(pathlib.Path("services/video-mcp-server/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"].strip()
+          init_text = pathlib.Path("services/video-mcp-server/app/__init__.py").read_text(encoding="utf-8")
+          m_init = re.search(r"__version__\s*=\s*\"([^\"]+)\"", init_text)
+          dockerfile = pathlib.Path("services/video-mcp-server/Dockerfile").read_text(encoding="utf-8")
+          m_dock = re.search(r"org\.opencontainers\.image\.version=\"([^\"]+)\"", dockerfile)
+          assert decl_ver == wf_ver, f"pyproject.toml {decl_ver} != {wf_ver}"
+          assert m_init and m_init.group(1) == wf_ver, f"__init__.py {m_init.group(1) if m_init else None} != {wf_ver}"
+          assert m_dock and m_dock.group(1) == wf_ver, f"Dockerfile {m_dock.group(1) if m_dock else None} != {wf_ver}"
+          '
+      - id: publish
+        uses: docker/build-push-action@v6
         with:
           context: services/${{ env.SERVICE }}
           push: true
@@ -54,5 +70,71 @@ jobs:
           tags: ${{ steps.image.outputs.name }}:${{ steps.image.outputs.version }}
           cache-from: type=gha,scope=${{ env.SERVICE }}
           cache-to: type=gha,mode=max,scope=${{ env.SERVICE }}
+      - name: Export compiled frontend dist from container build
+        uses: docker/build-push-action@v6
+        with:
+          context: services/${{ env.SERVICE }}
+          target: dashboard-dist
+          push: false
+          platforms: linux/amd64
+          outputs: type=local,dest=/tmp/video-dashboard
+          cache-from: type=gha,scope=${{ env.SERVICE }}
+          provenance: false
+          sbom: false
+      - name: Compute and record exact Wujie dashboard digests
+        run: |
+          set -euo pipefail
+          python3 -c '
+          import hashlib, json, os, pathlib
+          ver = os.environ["VERSION"].strip()
+          dist = pathlib.Path("/tmp/video-dashboard/dist")
+          allowed = {".html", ".js", ".mjs", ".css"}
+          assets = {}
+          for fp in sorted(dist.rglob("*")):
+              if not fp.is_file() or fp.suffix.lower() not in allowed:
+                  continue
+              rel = fp.relative_to(dist).as_posix()
+              data = fp.read_bytes().replace(b"\r\n", b"\n")
+              if rel == "index.html":
+                  data = data.replace(b"\"/dashboard/frontend/assets/", b"\"./assets/")
+                  data = data.replace(b"\x27/dashboard/frontend/assets/", b"\x27./assets/")
+              assets[rel] = hashlib.sha256(data).hexdigest()
+          canon = lambda obj: (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+          idx_bytes = canon({"schemaVersion": 1, "files": dict(sorted(assets.items()))})
+          art_digest = "sha256:" + hashlib.sha256(idx_bytes).hexdigest()
+          decl_bytes = canon({
+              "schemaVersion": 1,
+              "appId": "video-mcp",
+              "appVersion": ver,
+              "dashboard": {
+                  "entryRef": "dashboard/index.html",
+                  "artifactDigest": art_digest,
+                  "adapter": "wujie",
+                  "sdkMajor": 1,
+                  "minimumSdkVersion": "1.1.0",
+                  "requiredCapabilities": ["app.request", "navigation.request"],
+                  "optionalCapabilities": ["navigation.openApp"],
+                  "appApiPolicyRef": "video-mcp-dashboard-v1",
+                  "keepAlive": True,
+              },
+          })
+          decl_digest = "sha256:" + hashlib.sha256(decl_bytes).hexdigest()
+          out = pathlib.Path("release")
+          out.mkdir(parents=True, exist_ok=True)
+          (out / "dashboard-declaration.json").write_bytes(decl_bytes)
+          (out / "asset-index.json").write_bytes(idx_bytes)
+          print("DECLARATION_DIGEST=" + decl_digest)
+          print("ARTIFACT_DIGEST=" + art_digest)
+          print("INDEX_FILES=" + json.dumps(assets, sort_keys=True))
+          '
+          echo "IMAGE=${{ steps.image.outputs.name }}:${{ steps.image.outputs.version }}"
+          echo "DIGEST=${{ steps.publish.outputs.digest }}"
+      - name: Upload exact Video MCP Dashboard metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-mcp-dashboard-${{ env.VERSION }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 30
 
 # Registered on video repository default branch

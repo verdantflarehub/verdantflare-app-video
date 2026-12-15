@@ -37,7 +37,10 @@ class Resources:
     async def poll_protocol(self):
         while True:
             status = "unavailable"
-            token = os.environ.get("VIDEO_MCP_BEARER_TOKEN", "").strip()
+            token = (
+                os.environ.get("VIDEO_MCP_BEARER_TOKEN", "").strip()
+                or os.environ.get("STUDIO_APP_VIDEO_MCP_TOKEN", "").strip()
+            )
             if token:
                 try:
                     async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
@@ -64,12 +67,12 @@ class Resources:
                     "started_at": stamp(self.started_at), "protocol": protocol, "requests": dict(self.requests)}
 
     async def endpoint(self, request):
-        if request.url.path == "/api/mcp/status":
+        if request.url.path in {"/api/mcp/status", "/video/api/mcp/status"}:
             return JSONResponse(self.mcp_status(), headers={"Cache-Control": "no-store"})
-        return JSONResponse({"error": "runtime_resources_retired"}, status_code=410,
+        return JSONResponse({"code": "RUNTIME_RESOURCES_RETIRED", "error": "runtime_resources_retired"}, status_code=410,
                             headers={"Cache-Control": "no-store"})
 
     def routes(self):
-        return [Route(path, self.endpoint) for path in ("/api/mcp/status", "/api/models", "/api/models/{model:str}/instances",
+        return [Route(path, self.endpoint) for path in ("/api/mcp/status", "/video/api/mcp/status", "/api/models", "/api/models/{model:str}/instances",
                 "/api/models/{model:str}/instances/{instance_id:str}",
                 "/api/models/{model:str}/instances/{instance_id:str}/gpus/{gpu_id:str}")]

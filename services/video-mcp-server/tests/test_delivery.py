@@ -92,6 +92,7 @@ class DeliveryTest(unittest.TestCase):
 class GenerationOptionTest(unittest.TestCase):
     def setUp(self):
         self.f = test_singularity_route.SingularityRouteTest()
+        self.addCleanup(self.f.doCleanups)
         self.f.setUp()
         self.addCleanup(self.f.tearDown)
         self.e = self.f.executor

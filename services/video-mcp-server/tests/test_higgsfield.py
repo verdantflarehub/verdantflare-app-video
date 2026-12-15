@@ -26,7 +26,8 @@ REMOTE = "11111111-1111-4111-8111-111111111111"
 
 
 class HiggsfieldTest(unittest.TestCase):
-    def test_draft_requires_r2v_and_advertises_only_480p(self):
+    @patch("app.providers.higgsfield.validate_reference_media")
+    def test_draft_requires_r2v_and_advertises_only_480p(self, probe):
         cap = next(c for c in self.executor.higgsfield.capabilities() if c["model"] == "seedance_2_5_draft")
         self.assertEqual(cap["modes"], ["reference_to_video"])
         self.assertEqual(cap["resolutions"], ["480p"])
@@ -401,6 +402,22 @@ class HiggsfieldTest(unittest.TestCase):
 
 
     def test_wan_references_stream_in_order_and_quote_does_not_generate(self):
+        self.check_mixed_quote("wan3_0", 15, "480p")
+
+    def test_magi_mixed_quote(self):
+        self.check_mixed_quote("magi_2", 30, "1080p")
+
+    def test_magi_default_and_invalid_resolution(self):
+        with self.assertRaisesRegex(ValueError, "unsupported_resolution"):
+            self.create(model="magi_2", duration_seconds=7, resolution="720p")
+        record = self.create(model="magi_2", duration_seconds=7)
+        self.assertEqual(record.request["resolution"], "1080p")
+
+    def test_happy_wan_dance_quote(self):
+        self.check_mixed_quote("happy_wan", 45, "720p")
+
+    @patch("app.providers.higgsfield.validate_reference_media")
+    def check_mixed_quote(self, model, duration, resolution, probe):
         refs = {"images": [], "videos": []}
         for group, mime, filename, payload in (("images", "image/png", "a.png", b"a" * 50),
                 ("images", "image/png", "b.png", b"b" * 60), ("videos", "video/mp4", "dance.mp4", b"v" * 100)):
@@ -417,13 +434,17 @@ class HiggsfieldTest(unittest.TestCase):
                 received.append(info)
                 return httpx.Response(200, json={"status": "committed", **info})
             if req.url.path == "/v1/cost":
-                self.assertEqual(json.loads(req.content)["references"], received)
+                body = json.loads(req.content)
+                self.assertEqual(body["references"], received)
+                self.assertEqual((body["model"], body["duration_seconds"], body["resolution"], body["aspect_ratio"]),
+                                 (model, duration, resolution, "9:16"))
                 return httpx.Response(200, json={"credits": 0})
             return self.respond(req)
         self.executor.higgsfield.client = httpx.Client(transport=httpx.MockTransport(respond))
-        record = self.create(model="wan3_0", duration_seconds=15, aspect_ratio="9:16", resolution="480p", references=refs)
+        record = self.create(model=model, duration_seconds=duration, aspect_ratio="9:16", resolution=resolution, references=refs)
         self.assertEqual(record.request["mode"], "reference_to_video")
         self.assertEqual(self.executor.higgsfield.cost(record.request), 0)
+        self.assertEqual(probe.call_args.kwargs["video_limit"], {"happy_wan": 45, "magi_2": 30}.get(model, 15))
         self.assertEqual([r["kind"] for r in received], ["image", "image", "video"])
         self.assertEqual(record.runtime_stage, "prepared")
         self.assertFalse(any(r.url.path == "/v1/jobs" for r in self.calls))

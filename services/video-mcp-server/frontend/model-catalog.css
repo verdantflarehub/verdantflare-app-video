@@ -32,6 +32,10 @@
 .model-foot { margin-top:auto; padding-top:12px; border-top:1px solid var(--line); display:flex; align-items:center; justify-content:space-between; gap:8px }
 .model-foot .tags { display:flex; flex-wrap:wrap; gap:6px; font-variant-numeric:tabular-nums }
 .model-foot .tags span { font-size:11px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; padding:2px 8px; border-radius:4px; background:var(--studio-button,rgba(255,255,255,0.05)); border:1px solid var(--line); color:var(--muted) }
+.btn-open-operator { display:inline-flex; align-items:center; gap:4px; height:26px; padding:0 10px; border-radius:6px; border:1px solid var(--green,#75c7ab); background:rgba(117,199,171,0.12); color:var(--green,#75c7ab); font-size:11.5px; font-weight:600; line-height:1; cursor:pointer; transition:all 0.16s ease; white-space:nowrap; margin-left:auto }
+.btn-open-operator:hover { background:var(--green,#75c7ab); color:var(--studio-button-ink,#111310) }
+html[data-embedded="true"][data-theme="light"] .btn-open-operator { background:rgba(8,126,96,0.08) }
+html[data-embedded="true"][data-theme="light"] .btn-open-operator:hover { background:var(--green,#087e60); color:#f1f4ef }
 .catalog-card details { margin-top:4px; padding-top:8px; border-top:1px dashed var(--line) }
 .catalog-card summary { cursor:pointer; color:var(--accent,var(--green)); font-size:12px }
 .catalog-detail { padding-top:10px; overflow-wrap:anywhere }

@@ -22,6 +22,7 @@ from app.delivery import CALLER
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 ENV = {
+    "H3_MOTION_TRANSFER_OPERATOR_MCP_URL": "http://h3-motion-control:8080/mcp",
     "VIDEO_ENGINE_CLUSTER_MCP_URL": "http://video-engine-cluster-control:8080/mcp",
     "VIDEO_LIPSYNC_OPERATOR_MCP_URL": "http://video-lipsync-control:8080/mcp",
     "H3_CHARSWAP_OPERATOR_MCP_URL": "http://h3-charswap-control:8080/mcp",
@@ -30,6 +31,12 @@ CALLER_ID = {"user_id": "user-1", "organization_id": "org-1"}
 
 
 class OperatorForwardTests(unittest.TestCase):
+    def test_motion_tools_are_advertised_with_their_call_schemas(self):
+        for name in ("video.motion_transfer", "video.motion_transfer.preview"):
+            with self.subTest(name=name):
+                schemas = [tool["inputSchema"] for tool in server.registry.tools if tool["name"] == name]
+                self.assertEqual(schemas, [server.mcp._tool_manager.get_tool(name).parameters])
+
     def setUp(self):
         self.requests: list[httpx.Request] = []
         self.stopped = False
@@ -144,6 +151,21 @@ class OperatorForwardTests(unittest.TestCase):
             self.assertEqual(set(args["postprocess"]), {"regenerate_2k", "interpolate"})
         self.assert_no_local_execution()
 
+    def test_local_h3_first_frame_survives_both_generation_aliases(self):
+        for generate in (server.video_create, server.video_generate):
+            with self.subTest(alias=generate.__name__):
+                references = {"images": [{"artifact_id": "art_opening", "purpose": "opening"},
+                                          {"artifact_id": "art_identity", "purpose": "identity"}],
+                              "videos": [], "audios": []}
+                generate(project_id="prj-1", idempotency_key="first-frame-" + generate.__name__,
+                         model="minimax-h3-ref2va", prompt="same shot", duration_seconds=5,
+                         aspect_ratio="16:9", references=references, route="h3-fasth3",
+                         image_guidance="first_frame")
+                args = self.payload()["params"]["arguments"]
+                self.assertEqual(args["image_guidance"], "first_frame")
+                self.assertEqual(args["references"], references)
+                self.assert_no_local_execution()
+
     def test_routes_outside_the_cluster_are_not_forwarded(self):
         with patch.object(server.titles, "create", side_effect=RuntimeError("local path")):
             with self.assertRaises(Exception):
@@ -190,6 +212,95 @@ class OperatorForwardTests(unittest.TestCase):
         self.assertEqual((out["task_id"], out["canonical_tool"]), ("vec-20261209000000-0007", "videoh3.status"))
         out = server.video_lipsync_status("vls-20261209000000-0001").structured_content
         self.assertEqual(out["canonical_tool"], "videolipsync.status")
+
+    def test_operator_task_cancel_is_forwarded_for_engine_cluster_and_siblings(self):
+        for tid, expected_tool in (
+            ("vec-20261215020422-0243", "videoh3.cancel"),
+            ("vls-20261215020422-0001", "videolipsync.cancel"),
+            ("hcs-20261215020422-0002", "h3charswap.cancel"),
+            ("hmt-20261215020422-0003", "h3motion.cancel"),
+        ):
+            with self.subTest(task_id=tid):
+                out = server.video_cancel(task_id=tid).structured_content
+                self.assertEqual(out["canonical_tool"], expected_tool)
+                self.assertEqual(self.payload()["params"]["name"], expected_tool)
+                self.assertEqual(self.payload()["params"]["arguments"]["task_id"], tid)
+                self.assertNotIn("request_id", self.payload()["params"]["arguments"])
+        self.assert_no_local_execution()
+
+    def test_h3_operator_route_health_distinguishes_scaled_to_zero_degraded_and_stopped(self):
+        profile_payload: dict = {"appId": "video-engine-cluster", "stopped": False, "queueState": {"busy": False}}
+
+        def respond_profile(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/api/v1/profile"):
+                return httpx.Response(200, json=profile_payload)
+            return httpx.Response(404)
+
+        prof_client = httpx.Client(transport=httpx.MockTransport(respond_profile))
+        operator_forward.set_client(prof_client)
+        self.addCleanup(prof_client.close)
+
+        cold = operator_forward.h3_operator_route_health("h3-fasth3")
+        self.assertEqual(cold["readiness"], "scaled_to_zero")
+        self.assertTrue(cold["wake_on_task"])
+
+        profile_payload["queueState"] = {
+            "busy": True,
+            "active_task_id": "vec-20261215020202-0242",
+            "recent_failures": {
+                "video-minimax-h3-fasth3": {
+                    "workload": "video-minimax-h3-fasth3",
+                    "error_code": "omni_start_failed",
+                    "message": "LocalEntryNotFoundError",
+                    "retryable": False,
+                }
+            },
+        }
+        degraded = operator_forward.h3_operator_route_health("h3-fasth3")
+        self.assertEqual(degraded["readiness"], "degraded")
+        self.assertEqual(degraded["last_error"]["error_code"], "omni_start_failed")
+
+        preflight = operator_forward.h3_preflight_admission(project_id="prj-1", route="h3-fasth3")
+        self.assertEqual(preflight["runtime_readiness"], "degraded")
+        self.assertIn("omni_start_failed", preflight["engine_notice"])
+        self.assertTrue(preflight["cancellable_while_queued"])
+
+        profile_payload["stopped"] = True
+        stopped = operator_forward.h3_operator_route_health("h3-fasth3")
+        self.assertEqual(stopped["readiness"], "stopped")
+        self.assertFalse(stopped["wake_on_task"])
+
+    def test_motion_task_reads_use_original_task(self):
+        for query, tool in ((server.video_result, "h3motion.result"),
+                            (server.video_motion_transfer_preview, "h3motion.preview")):
+            with self.subTest(tool=tool):
+                out = query("hmt-original").structured_content
+                params = self.payload()["params"]
+                self.assertEqual(params["name"], tool)
+                self.assertEqual(params["arguments"]["task_id"], "hmt-original")
+                self.assertNotIn("request_id", params["arguments"])
+                self.assertEqual(out["video_task_id"], "hmt-original")
+        self.assert_no_local_execution()
+
+    def test_explicit_motion_preflight_with_character_image(self):
+        for selector in ("operation", "route", "mode"):
+            with self.subTest(selector=selector):
+                server.video_preflight(project_id="project-a", **{selector: "motion_transfer"},
+                                       source_artifact_id="dance", character_image_artifact_id="shuning")
+                params = self.payload()["params"]
+                self.assertEqual(params["name"], "h3motion.preflight")
+                self.assertEqual(params["arguments"]["character_image_artifact_id"], "shuning")
+                self.assertNotIn("request_id", params["arguments"])
+        self.assert_no_local_execution()
+
+    def test_motion_transfer_uses_independent_operator(self):
+        operator_forward.forward("video.motion_transfer", {"source_artifact_id": "source"},
+                                 project_id="project-a", idempotency_key="motion-1")
+        request = self.requests[-1]
+        self.assertEqual(request.url.host, "h3-motion-control")
+        self.assertEqual(json.loads(request.content)["params"]["name"], "h3motion.transfer")
+        self.assertEqual(operator_forward.operator_for_task("hmt-example"), operator_forward.MOTION_TRANSFER)
+        self.assertEqual(operator_forward.operator_for_task("hcs-example"), operator_forward.CHARSWAP)
 
     def test_capabilities_point_at_operator_tools(self):
         caps = operator_forward.capabilities()
