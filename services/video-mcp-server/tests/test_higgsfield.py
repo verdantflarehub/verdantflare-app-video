@@ -403,6 +403,15 @@ class HiggsfieldTest(unittest.TestCase):
     def test_wan_references_stream_in_order_and_quote_does_not_generate(self):
         self.check_mixed_quote("wan3_0", 15, "480p")
 
+    def test_magi_mixed_quote(self):
+        self.check_mixed_quote("magi_2", 7, "1080p")
+
+    def test_magi_default_and_invalid_resolution(self):
+        with self.assertRaisesRegex(ValueError, "unsupported_resolution"):
+            self.create(model="magi_2", duration_seconds=7, resolution="720p")
+        record = self.create(model="magi_2", duration_seconds=7)
+        self.assertEqual(record.request["resolution"], "1080p")
+
     def test_happy_wan_dance_quote(self):
         self.check_mixed_quote("happy_wan", 7, "720p")
 

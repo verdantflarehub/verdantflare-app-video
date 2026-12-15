@@ -17,7 +17,7 @@ from .membership import MembershipAccess
 from ..tasks import TaskConflict
 from ..channel_errors import ChannelError, check_response, channel_error
 
-MODELS = {"grok_video_v15_lite": (2, 15), "seedance_2_5": (4, 15), "happy_wan": (2, 15), "wan3_0": (2, 15),
+MODELS = {"grok_video_v15_lite": (2, 15), "seedance_2_5": (4, 15), "magi_2": (2, 15), "happy_wan": (2, 15), "wan3_0": (2, 15),
           "seedance_2_5_draft": (4, 15), "minimax_h3": (4, 15)}
 RATIOS = {"16:9", "9:16", "4:3", "3:4", "1:1"}
 
@@ -49,14 +49,14 @@ class HiggsfieldAdapter(MembershipAccess):
         return [{"route": "higgsfield", "provider": "higgsfield", "model": model,
                  "enabled": self.enabled, "configured": self.configured(), "readiness": "not_checked",
                  "limit_scope": "adapter", "duration_seconds": {"minimum": bounds[0], "maximum": bounds[1]},
-                 "resolutions": (["480p"] if model == "seedance_2_5_draft" else ["2K"] if model == "minimax_h3" else ["480p", "720p", "1080p"] if model in {"happy_wan", "seedance_2_5"} else ["480p", "720p"]),
-                 "aspect_ratios": sorted(RATIOS | ({"21:9"} if model in {"happy_wan", "seedance_2_5", "seedance_2_5_draft", "minimax_h3"} else set())),
+                 "resolutions": (["1080p"] if model == "magi_2" else ["480p"] if model == "seedance_2_5_draft" else ["2K"] if model == "minimax_h3" else ["480p", "720p", "1080p"] if model in {"happy_wan", "seedance_2_5"} else ["480p", "720p"]),
+                 "aspect_ratios": sorted(RATIOS | ({"21:9"} if model in {"magi_2", "happy_wan", "seedance_2_5", "seedance_2_5_draft", "minimax_h3"} else set())),
                  "modes": (["reference_to_video"] if model == "seedance_2_5_draft" else
                            ["text_to_video", "image_to_video", "first_last_frame_to_video", "reference_to_video"] if model == "minimax_h3" else
-                           ["text_to_video", "reference_to_video"] if model in {"happy_wan", "wan3_0", "seedance_2_5"} else
+                           ["text_to_video", "reference_to_video"] if model in {"magi_2", "happy_wan", "wan3_0", "seedance_2_5"} else
                            ["text_to_video"]),
                  "reference_limits": ({"images": 9, "videos": 3, "audios": 0} if model == "minimax_h3" else
-                                      {"images": 4, "videos": 1, "audios": 0} if model in {"happy_wan", "wan3_0", "seedance_2_5", "seedance_2_5_draft"} else None),
+                                      {"images": 4, "videos": 1, "audios": 0} if model in {"magi_2", "happy_wan", "wan3_0", "seedance_2_5", "seedance_2_5_draft"} else None),
                  "poll": True, "cancel": False, "callback": False, "verification_status": "not_recorded"}
                 for model, bounds in MODELS.items()]
 
@@ -82,7 +82,7 @@ class HiggsfieldAdapter(MembershipAccess):
         refs = {k: references.get(k, []) for k in ("images", "videos", "audios")}
         if any(not isinstance(v, list) for v in refs.values()) or refs["audios"]:
             raise ValueError("unsupported_references")
-        mixed = model in {"happy_wan", "wan3_0", "seedance_2_5", "seedance_2_5_draft", "minimax_h3"}
+        mixed = model in {"magi_2", "happy_wan", "wan3_0", "seedance_2_5", "seedance_2_5_draft", "minimax_h3"}
         frame_capable = model == "minimax_h3"
         max_images = 9 if model == "minimax_h3" else (4 if mixed else 1)
         max_videos = 3 if model == "minimax_h3" else (1 if mixed else 0)
@@ -135,15 +135,15 @@ class HiggsfieldAdapter(MembershipAccess):
             if aspect_ratio is None:
                 raise ValueError("unsupported_source_aspect_ratio")
         aspect_ratio = aspect_ratio or "16:9"
-        if aspect_ratio not in RATIOS | ({"21:9"} if model in {"happy_wan", "seedance_2_5", "seedance_2_5_draft", "minimax_h3"} else set()):
+        if aspect_ratio not in RATIOS | ({"21:9"} if model in {"magi_2", "happy_wan", "seedance_2_5", "seedance_2_5_draft", "minimax_h3"} else set()):
             raise ValueError("unsupported_aspect_ratio")
         for frame_info in (source, end_source):
             if frame_info:
                 a, b = map(int, aspect_ratio.split(":"))
                 if abs(frame_info["width"] * b - frame_info["height"] * a) > max(a, b):
                     raise ValueError("aspect_ratio_conflict")
-        resolution = resolution or ("480p" if model == "seedance_2_5_draft" else "2K" if model == "minimax_h3" else "720p")
-        allowed_resolutions = {"480p"} if model == "seedance_2_5_draft" else {"2K"} if model == "minimax_h3" else {"480p", "720p", "1080p"} if model in {"happy_wan", "seedance_2_5"} else {"480p", "720p"}
+        resolution = resolution or ("1080p" if model == "magi_2" else "480p" if model == "seedance_2_5_draft" else "2K" if model == "minimax_h3" else "720p")
+        allowed_resolutions = {"1080p"} if model == "magi_2" else {"480p"} if model == "seedance_2_5_draft" else {"2K"} if model == "minimax_h3" else {"480p", "720p", "1080p"} if model in {"happy_wan", "seedance_2_5"} else {"480p", "720p"}
         if resolution not in allowed_resolutions:
             raise ValueError("unsupported_resolution")
         value = dict(project_id=project_id, model=model, prompt=prompt, duration_seconds=duration_seconds,
