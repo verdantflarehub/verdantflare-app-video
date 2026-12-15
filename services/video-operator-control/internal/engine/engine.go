@@ -62,11 +62,14 @@ type Identity struct {
 
 // StageResult is the engine view of one submitted stage task.
 type StageResult struct {
-	Status        string         `json:"status"`
-	ArtifactID    string         `json:"artifact_id,omitempty"`
-	Output        map[string]any `json:"output,omitempty"`
-	WorkerSettled bool           `json:"worker_settled"`
-	ErrorCode     string         `json:"error_code,omitempty"`
+	Status         string         `json:"status"`
+	ArtifactID     string         `json:"artifact_id,omitempty"`
+	Output         map[string]any `json:"output,omitempty"`
+	WorkerSettled  bool           `json:"worker_settled"`
+	ErrorCode      string         `json:"error_code,omitempty"`
+	ErrorMessage   string         `json:"error_message,omitempty"`
+	ErrorStage     string         `json:"error_stage,omitempty"`
+	ErrorRetryable *bool          `json:"error_retryable,omitempty"`
 }
 
 // Terminal reports whether the stage has finished.
@@ -181,24 +184,69 @@ func (c *HTTPClient) call(ctx context.Context, method, url string, body any, hea
 }
 
 func (c *HTTPClient) Health(ctx context.Context, w Workload) (Identity, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(w.URL, "/")+"/health", nil)
+	if err != nil {
+		return Identity{}, err
+	}
+	for k, v := range auth(w, nil) {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.hc().Do(req)
+	if err != nil {
+		return Identity{}, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	var body struct {
 		ModelError string   `json:"model_error"`
+		Code       string   `json:"code"`
+		Detail     any      `json:"detail"`
 		Ready      *bool    `json:"ready"`
 		Status     string   `json:"status"`
 		Identity   Identity `json:"runtime_identity"`
 	}
-	if err := c.call(ctx, http.MethodGet, strings.TrimRight(w.URL, "/")+"/health", nil, auth(w, nil), &body); err != nil {
-		return Identity{}, err
+	_ = json.Unmarshal(raw, &body)
+	extractModelErr := func() string {
+		if body.ModelError != "" {
+			return body.ModelError
+		}
+		if body.Code != "" {
+			return body.Code
+		}
+		if m, ok := body.Detail.(map[string]any); ok {
+			if code := asStr(m["code"]); code != "" {
+				return code
+			}
+		} else if s, ok := body.Detail.(string); ok && s != "" {
+			return s
+		}
+		return ""
+	}
+	if resp.StatusCode >= 400 {
+		if me := extractModelErr(); isFatalWeightError(me) {
+			return Identity{Ready: false, ModelError: me}, nil
+		}
+		return Identity{}, fmt.Errorf("engine GET %s/health: HTTP %d (%s)", strings.TrimRight(w.URL, "/"), resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	if body.Ready != nil {
 		body.Identity.Ready = *body.Ready
 	} else {
 		body.Identity.Ready = strings.EqualFold(body.Status, "ok") || body.Identity.PodUID != ""
 	}
-	if w.StageID == "motion_transfer" {
-		body.Identity.ModelError = body.ModelError
+	if me := extractModelErr(); me != "" && (w.StageID == "motion_transfer" || isFatalWeightError(me)) {
+		body.Identity.ModelError = me
 	}
 	return body.Identity, nil
+}
+
+func isFatalWeightError(code string) bool {
+	switch code {
+	case "MODEL_WEIGHTS_MISSING", "MODEL_DIGEST_MISMATCH", "RECIPE_NOT_READY":
+		return true
+	}
+	return strings.HasPrefix(code, "weight_missing:") ||
+		strings.HasPrefix(code, "weight_revision_invalid:") ||
+		strings.HasPrefix(code, "weight_index_invalid:")
 }
 
 func deterministicVideoTaskKey(stageTask string) string {
@@ -552,11 +600,8 @@ func (c *HTTPClient) downloadContent(ctx context.Context, w Workload, remoteID s
 	return io.ReadAll(io.LimitReader(resp.Body, 512<<20))
 }
 
-// Cancel requests termination of the original motion stage. Poll confirms settlement.
+// Cancel requests termination of an active stage. Poll confirms settlement.
 func (c *HTTPClient) Cancel(ctx context.Context, w Workload, stageTask string) error {
-	if w.StageID != "motion_transfer" {
-		return fmt.Errorf("cancel unsupported for %s", w.StageID)
-	}
 	remoteID := deterministicVideoTaskKey(stageTask)
 	c.mu.Lock()
 	if tr := c.tracked[stageTask]; tr != nil {
@@ -564,7 +609,13 @@ func (c *HTTPClient) Cancel(ctx context.Context, w Workload, stageTask string) e
 	}
 	c.mu.Unlock()
 	var response map[string]any
-	return c.call(ctx, http.MethodPost, strings.TrimRight(w.URL, "/")+"/v1/"+w.Endpoint+"/"+url.PathEscape(remoteID)+"/cancel", nil, auth(w, nil), &response)
+	if w.StageID == "motion_transfer" {
+		return c.call(ctx, http.MethodPost, strings.TrimRight(w.URL, "/")+"/v1/"+w.Endpoint+"/"+url.PathEscape(remoteID)+"/cancel", nil, auth(w, nil), &response)
+	}
+	if w.Endpoint == "videos" {
+		return c.call(ctx, http.MethodDelete, strings.TrimRight(w.URL, "/")+"/v1/"+w.Endpoint+"/"+url.PathEscape(remoteID), nil, auth(w, nil), &response)
+	}
+	return fmt.Errorf("cancel unsupported for %s", w.StageID)
 }
 
 func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID string) (StageResult, error) {
@@ -591,9 +642,15 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 		st = "succeeded"
 	}
 	settled, _ := raw["worker_settled"].(bool)
-	var errCode string
+	var errCode, errMsg, errStage string
+	var errRetryable *bool
 	if eObj, ok := raw["error"].(map[string]any); ok {
 		errCode = asStr(eObj["code"])
+		errMsg = asStr(eObj["message"])
+		errStage = asStr(eObj["stage"])
+		if r, ok := eObj["retryable"].(bool); ok {
+			errRetryable = &r
+		}
 	} else if eStr := asStr(raw["error"]); eStr != "" {
 		errCode = eStr
 	}
@@ -610,10 +667,13 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 		c.mu.Unlock()
 	}
 	res := StageResult{
-		Status:        st,
-		ArtifactID:    asStr(raw["artifact_id"]),
-		WorkerSettled: settled || st == "succeeded" || st == "failed" || st == "cancelled",
-		ErrorCode:     errCode,
+		Status:         st,
+		ArtifactID:     asStr(raw["artifact_id"]),
+		WorkerSettled:  settled || st == "succeeded" || st == "failed" || st == "cancelled",
+		ErrorCode:      errCode,
+		ErrorMessage:   errMsg,
+		ErrorStage:     errStage,
+		ErrorRetryable: errRetryable,
 	}
 	if w.StageID == "motion_transfer" {
 		res.WorkerSettled = settled

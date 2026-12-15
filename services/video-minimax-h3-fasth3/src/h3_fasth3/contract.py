@@ -186,7 +186,41 @@ def check_weights_health(
             except (OSError, KeyError, AttributeError, ValueError, TypeError):
                 raise RuntimeErrorCode("weight_index_invalid:" + repo) from None
         if not weights or any(not file.is_file() or file.stat().st_size == 0 for file in weights):
-            raise RuntimeErrorCode("weight_missing:" + repo)
+            raise RuntimeErrorCode("weight_missing:" + repo, retryable=False)
+
+    qad_snapshot = hub / "models--FastVideo--FastH3-Omni-NVFP4-QAD" / "snapshots" / revisions["FastH3-Omni-NVFP4-QAD"]
+    base_ref = None
+    for meta_name, key in (("fastvideo_inference.json", "base_model_revision"), ("provenance.json", "base_model")):
+        meta_file = qad_snapshot / meta_name
+        if meta_file.is_file():
+            try:
+                candidate = json.loads(meta_file.read_text(encoding="utf8")).get(key)
+            except (OSError, ValueError, TypeError, AttributeError):
+                raise RuntimeErrorCode("weight_index_invalid:FastH3-Omni-NVFP4-QAD", retryable=False) from None
+            if isinstance(candidate, str) and candidate.strip():
+                base_ref = candidate.strip()
+                break
+    if base_ref is not None:
+        prefix = "hf://MiniMaxAI/MiniMax-H3@"
+        if not base_ref.startswith(prefix):
+            raise RuntimeErrorCode("weight_revision_invalid:MiniMax-H3", retryable=False)
+        base_rev = base_ref[len(prefix):]
+        if not re.fullmatch("[a-f0-9]{40}", base_rev):
+            raise RuntimeErrorCode("weight_revision_invalid:MiniMax-H3", retryable=False)
+        revisions["MiniMax-H3"] = base_rev
+        base_snapshot = hub / "models--MiniMaxAI--MiniMax-H3" / "snapshots" / base_rev / "Ref2VA"
+        for sub in ("video_vae", "audio_vae"):
+            sub_dir = base_snapshot / sub
+            sub_weights = list(sub_dir.rglob("*.safetensors")) if sub_dir.is_dir() else []
+            for index in (sub_dir.rglob("*.safetensors.index.json") if sub_dir.is_dir() else ()):
+                try:
+                    shards = set(json.loads(index.read_text(encoding="utf8"))["weight_map"].values())
+                    if not shards or any(index.parent / name not in sub_weights for name in shards):
+                        raise ValueError
+                except (OSError, KeyError, AttributeError, ValueError, TypeError):
+                    raise RuntimeErrorCode(f"weight_index_invalid:MiniMax-H3-{sub}", retryable=False) from None
+            if not sub_weights or any(not file.is_file() or file.stat().st_size == 0 for file in sub_weights):
+                raise RuntimeErrorCode(f"weight_missing:MiniMax-H3-{sub}", retryable=False)
 
     version = os.environ.get("FASTH3_RUNTIME_VERSION", f"video-minimax-h3-fasth3-v{__version__}")
     return {

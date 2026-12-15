@@ -257,6 +257,84 @@ class FastH3ServiceTests(unittest.TestCase):
             finally:
                 queue.close()
 
+    def test_health_validates_pinned_minimax_h3_base_vaes(self):
+        base_rev = "9bfb6693f2cf6de171db46d1aa586f67d773a1da"
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp)
+            _populate_fasth3_sparse_weights(hub)
+            qad = hub / "models--FastVideo--FastH3-Omni-NVFP4-QAD" / "snapshots" / ("a" * 40)
+            (qad / "fastvideo_inference.json").write_text(
+                '{"base_model_revision": "hf://MiniMaxAI/MiniMax-H3@' + base_rev + '"}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeErrorCode, "weight_missing:MiniMax-H3-video_vae"):
+                check_weights_health(model_root=hub)
+
+            ref2va = hub / "models--MiniMaxAI--MiniMax-H3" / "snapshots" / base_rev / "Ref2VA"
+            (ref2va / "video_vae").mkdir(parents=True)
+            (ref2va / "video_vae" / "model.safetensors").write_bytes(b"vae")
+            with self.assertRaisesRegex(RuntimeErrorCode, "weight_missing:MiniMax-H3-audio_vae"):
+                check_weights_health(model_root=hub)
+
+            (ref2va / "audio_vae").mkdir(parents=True)
+            (ref2va / "audio_vae" / "model.safetensors").write_bytes(b"avae")
+            info = check_weights_health(model_root=hub)
+            self.assertTrue(info["ready"])
+            self.assertEqual(info["weight_revisions"]["MiniMax-H3"], base_rev)
+
+    def test_omni_service_captures_stderr_detail_and_queue_formats_error(self):
+        from h3_fasth3 import omni
+
+        class FakeProc:
+            def __init__(self):
+                self.stderr = [
+                    "INFO loading weights\n",
+                    "huggingface_hub.errors.LocalEntryNotFoundError: Cannot find MiniMaxAI/MiniMax-H3\n",
+                ]
+
+            def poll(self):
+                return 1
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 1
+
+        with patch("h3_fasth3.omni.subprocess.Popen", return_value=FakeProc()):
+            with self.assertRaises(RuntimeErrorCode) as ctx:
+                with omni.service():
+                    pass
+        exc = ctx.exception
+        self.assertEqual(exc.code, "omni_start_failed")
+        self.assertIn("LocalEntryNotFoundError", exc.detail or "")
+        self.assertIn("code 1", exc.detail or "")
+        self.assertFalse(exc.retryable)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            q = Queue(tmp)
+            try:
+                rec = q.submit(_make_video_payload("f"))
+                q.update(
+                    rec["id"],
+                    status="failed",
+                    stage="engine_failed",
+                    error=exc.code,
+                    runtime_metrics={
+                        "failure_stage": "warming",
+                        "error_detail": exc.detail,
+                        "error_retryable": exc.retryable,
+                    },
+                    worker_settled=1,
+                )
+                got = q.get(rec["id"])
+                self.assertEqual(got["error"]["code"], "omni_start_failed")
+                self.assertEqual(got["error"]["stage"], "warming")
+                self.assertFalse(got["error"]["retryable"])
+                self.assertIn("LocalEntryNotFoundError", got["error"]["message"])
+            finally:
+                q.close()
+
 
 if __name__ == "__main__":
     unittest.main()

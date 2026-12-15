@@ -26,10 +26,15 @@ CHARSWAP = "video-minimax-h3-character-swap"
 MOTION_TRANSFER = "video-minimax-h3-motion-transfer"
 
 OPERATORS: dict[str, dict[str, str]] = {
-    MOTION_TRANSFER: {"env": "H3_MOTION_TRANSFER_OPERATOR_MCP_URL", "status_tool": "h3motion.status", "prefix": "hmt-"},
-    ENGINE_CLUSTER: {"env": "VIDEO_ENGINE_CLUSTER_MCP_URL", "status_tool": "videoh3.status", "prefix": "vec-"},
-    LIPSYNC: {"env": "VIDEO_LIPSYNC_OPERATOR_MCP_URL", "status_tool": "videolipsync.status", "prefix": "vls-"},
-    CHARSWAP: {"env": "H3_CHARSWAP_OPERATOR_MCP_URL", "status_tool": "h3charswap.status", "prefix": "hcs-"},
+    MOTION_TRANSFER: {"env": "H3_MOTION_TRANSFER_OPERATOR_MCP_URL", "status_tool": "h3motion.status", "cancel_tool": "h3motion.cancel", "prefix": "hmt-"},
+    ENGINE_CLUSTER: {"env": "VIDEO_ENGINE_CLUSTER_MCP_URL", "status_tool": "videoh3.status", "cancel_tool": "videoh3.cancel", "prefix": "vec-"},
+    LIPSYNC: {"env": "VIDEO_LIPSYNC_OPERATOR_MCP_URL", "status_tool": "videolipsync.status", "cancel_tool": "videolipsync.cancel", "prefix": "vls-"},
+    CHARSWAP: {"env": "H3_CHARSWAP_OPERATOR_MCP_URL", "status_tool": "h3charswap.status", "cancel_tool": "h3charswap.cancel", "prefix": "hcs-"},
+}
+
+ROUTE_WORKLOAD: dict[str, str] = {
+    "h3-fasth3": "video-minimax-h3-fasth3",
+    "h3-singularity": "video-minimax-h3-singularity",
 }
 
 # Video MCP service name -> owning operator app.
@@ -91,7 +96,7 @@ def call_tool(app_id: str, tool: str, arguments: dict, *, project_id: str, idemp
     request_id = (idempotency_key or "").strip() or uuid.uuid4().hex
     args = {k: v for k, v in arguments.items() if v is not None}
     args["project_id"] = project_id
-    if not tool.endswith((".status", ".preflight", ".result", ".preview")):
+    if not tool.endswith((".status", ".preflight", ".result", ".preview", ".cancel")):
         args["request_id"] = request_id
     headers = {
         "Content-Type": "application/json",
@@ -176,12 +181,7 @@ def motion_preflight(arguments: dict, *, project_id: str) -> dict:
     return _shape(status_code, body, canonical_tool=tool, app_id=MOTION_TRANSFER, alias=False)
 
 
-def h3_preflight_admission(*, project_id: str) -> dict:
-    """Read the owning control plane's stop gate without warming a GPU worker.
-
-    A scaled-to-zero worker is expected between operator tasks. The operator,
-    not this preflight, owns the lease/warm/submit/reclaim sequence.
-    """
+def _fetch_engine_cluster_profile(*, project_id: str = "", timeout: float = 30.0) -> tuple[int, dict | None]:
     url = operator_url(ENGINE_CLUSTER)
     if not url:
         raise RuntimeError("operator_not_configured")
@@ -191,37 +191,122 @@ def h3_preflight_admission(*, project_id: str) -> dict:
     profile_url = urlunsplit((parts.scheme, parts.netloc, profile_path, "", ""))
     caller = _caller()
     headers = {
-        "X-User-Id": str(caller.get("user_id") or ""),
-        "X-Organization-Id": str(caller.get("organization_id") or ""),
+        "X-User-Id": str(caller.get("user_id") or "video-mcp-probe"),
+        "X-Organization-Id": str(caller.get("organization_id") or "system"),
         "X-Project-Id": project_id,
     }
+    client = _client or httpx.Client(timeout=timeout, trust_env=False)
+    try:
+        response = client.get(profile_url, headers=headers, follow_redirects=False)
+        if response.status_code != 200:
+            return response.status_code, None
+        data = response.json()
+        return 200, data if isinstance(data, dict) else None
+    except (httpx.HTTPError, ValueError):
+        return 0, None
+    finally:
+        if _client is None:
+            client.close()
 
+
+def _summarize_engine_cluster_queue(profile: dict, route: str | None) -> dict:
+    extra: dict[str, object] = {}
+    queue_state = profile.get("queueState")
+    if not isinstance(queue_state, dict):
+        return extra
+    extra["queue_state"] = queue_state
+    wl = ROUTE_WORKLOAD.get(route or "", "")
+    recent = queue_state.get("recent_failures")
+    last_failure = recent.get(wl) if isinstance(recent, dict) and wl else None
+    if isinstance(last_failure, dict) and last_failure.get("error_code"):
+        extra["runtime_readiness"] = "degraded"
+        extra["last_error"] = last_failure
+        extra["engine_notice"] = (
+            f"视频引擎 {wl} 最近启动失败（{last_failure['error_code']}），"
+            "提交后将尝试唤醒恢复并允许在排队期取消"
+        )
+    elif queue_state.get("busy"):
+        active = str(queue_state.get("active_task_id") or "").strip()
+        extra["engine_notice"] = (
+            f"当前执行槽正被前置任务 {active} 占用，提交后将进入排队并允许取消"
+            if active else "当前执行槽繁忙，提交后将进入排队并允许取消"
+        )
+    return extra
+
+
+def h3_preflight_admission(*, project_id: str, route: str | None = None) -> dict:
+    """Read the owning control plane's stop gate without warming a GPU worker.
+
+    A scaled-to-zero worker is expected between operator tasks. The operator,
+    not this preflight, owns the lease/warm/submit/reclaim sequence.
+    """
     def failed(code: str, message: str, retryable: bool = False) -> dict:
         return {"status": "failed", "operator_app_id": ENGINE_CLUSTER,
                 "error": {"code": code, "message": message, "retryable": retryable}}
 
-    client = _client or httpx.Client(timeout=30, trust_env=False)
-    try:
-        response = client.get(profile_url, headers=headers, follow_redirects=False)
-        if response.status_code != 200:
-            # Do not expose arbitrary upstream bodies or accept a redirect to
-            # another service. In particular, a live worker cannot override an
-            # unavailable or unauthorized owning control plane.
-            code = "PERMISSION_DENIED" if response.status_code in (401, 403) else "operator_unavailable"
-            return failed(code, "H3 operator admission could not be verified.", response.status_code >= 500)
-        profile = response.json()
-    except (httpx.HTTPError, ValueError):
-        return failed("operator_unavailable", "H3 operator admission could not be verified.", True)
-    finally:
-        if _client is None:
-            client.close()
+    status_code, profile = _fetch_engine_cluster_profile(project_id=project_id, timeout=30.0)
+    if status_code != 200:
+        if status_code in (401, 403):
+            return failed("PERMISSION_DENIED", "H3 operator admission could not be verified.", False)
+        return failed("operator_unavailable", "H3 operator admission could not be verified.", status_code == 0 or status_code >= 500)
     if (not isinstance(profile, dict) or profile.get("appId") != ENGINE_CLUSTER
             or type(profile.get("stopped")) is not bool):
         return failed("operator_unavailable", "H3 operator returned an invalid admission response.", True)
     if profile["stopped"]:
         return failed("APP_STOPPED", "APP_STOPPED: video-engine-cluster application is stopped")
-    return {"operator_app_id": ENGINE_CLUSTER, "runtime_readiness": "operator_managed",
-            "wake_on_task": True, "runtime_verified": False}
+    out: dict[str, object] = {
+        "operator_app_id": ENGINE_CLUSTER,
+        "runtime_readiness": "operator_managed",
+        "wake_on_task": True,
+        "runtime_verified": False,
+        "cancellable_while_queued": True,
+    }
+    out.update(_summarize_engine_cluster_queue(profile, route))
+    return out
+
+
+def h3_operator_route_health(route: str) -> dict | None:
+    """Classify a cold/unreachable direct H3 worker through its owning operator profile."""
+    if not operator_url(ENGINE_CLUSTER) or route not in ROUTE_WORKLOAD:
+        return None
+    status_code, profile = _fetch_engine_cluster_profile(timeout=5.0)
+    if status_code != 200 or not isinstance(profile, dict) or profile.get("appId") != ENGINE_CLUSTER:
+        return {
+            "readiness": "unreachable",
+            "operator_managed": True,
+            "wake_on_task": False,
+            "notice": "video-engine-cluster 控制面不可达",
+        }
+    if profile.get("stopped") is True:
+        return {
+            "readiness": "stopped",
+            "operator_managed": True,
+            "wake_on_task": False,
+            "notice": "video-engine-cluster 应用当前已停用",
+        }
+    wl = ROUTE_WORKLOAD[route]
+    queue_state = profile.get("queueState") if isinstance(profile.get("queueState"), dict) else {}
+    recent = queue_state.get("recent_failures") if isinstance(queue_state.get("recent_failures"), dict) else {}
+    last_failure = recent.get(wl)
+    if isinstance(last_failure, dict) and last_failure.get("error_code"):
+        return {
+            "readiness": "degraded",
+            "operator_managed": True,
+            "wake_on_task": True,
+            "last_error": last_failure,
+            "notice": f"视频引擎 {wl} 最近启动失败（{last_failure['error_code']}），提交后将尝试唤醒恢复",
+        }
+    out: dict[str, object] = {
+        "readiness": "scaled_to_zero",
+        "operator_managed": True,
+        "wake_on_task": True,
+        "notice": "视频引擎按需零副本冷待机，提交任务时自动唤醒",
+    }
+    if queue_state.get("busy"):
+        out["queue_busy"] = True
+        if queue_state.get("active_task_id"):
+            out["active_task_id"] = queue_state["active_task_id"]
+    return out
 
 
 def status(task_id: str, *, project_id: str = "", action: str = "status") -> dict:
@@ -229,7 +314,9 @@ def status(task_id: str, *, project_id: str = "", action: str = "status") -> dic
     if app_id is None:
         raise KeyError(task_id)
     tool = OPERATORS[app_id]["status_tool"]
-    if app_id == MOTION_TRANSFER and action in {"result", "preview", "cancel"}:
+    if action == "cancel":
+        tool = OPERATORS[app_id]["cancel_tool"]
+    elif app_id == MOTION_TRANSFER and action in {"result", "preview"}:
         tool = f"h3motion.{action}"
     status_code, body = call_tool(app_id, tool, {"task_id": task_id}, project_id=project_id)
     return _shape(status_code, body, canonical_tool=tool, app_id=app_id, alias=False)
@@ -246,5 +333,6 @@ def capabilities() -> dict:
             tools = sorted([*tools, "h3motion.preflight", "h3motion.cancel", "h3motion.status", "h3motion.result", "h3motion.preview"])
         aliases = sorted(a for a, t in CANONICAL_TOOLS.items() if t in tools)
         out[app_id] = {"configured": configured, "tools": tools, "aliases": aliases,
+                       "cancel_tool": OPERATORS[app_id]["cancel_tool"],
                        "services": sorted(s for s, owner in OPERATOR_FOR_SERVICE.items() if owner == app_id)}
     return out

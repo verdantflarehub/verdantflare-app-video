@@ -21,8 +21,8 @@ func (r *Runner) ResumeMotion(ctx context.Context, id string) error {
 		r.Execute(ctx, id)
 		return nil
 	}
-	r.slot.Lock()
-	defer r.slot.Unlock()
+	r.lockSlot()
+	defer r.unlockSlot()
 	task, err = r.Ledger.Get("", id)
 	if err != nil || task.Terminal() && task.LeaseID == "" {
 		return err

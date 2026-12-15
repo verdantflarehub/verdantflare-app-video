@@ -1164,7 +1164,7 @@ def video_preflight(project_id: str, prompt: str = "",
         duration_seconds, aspect_ratio or "16:9", references, selected, effective_profile, audio_guidance, image_guidance,
         image_guides=image_guides)
     if operator_managed:
-        runtime_admission = operator_forward.h3_preflight_admission(project_id=project_id)
+        runtime_admission = operator_forward.h3_preflight_admission(project_id=project_id, route=selected)
         if "error" in runtime_admission:
             result = _result(runtime_admission)
             result.is_error = True
@@ -1357,8 +1357,8 @@ def video_cancel(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
     tid = video_task_id or task_id
     if not tid:
         return _result({"error": "task_id is required"})
-    if operator_forward.operator_for_task(tid) == operator_forward.MOTION_TRANSFER:
-        return _result(operator_forward.status(tid, action="cancel"))
+    if (forwarded := _operator_task(tid, action="cancel")) is not None:
+        return forwarded
     t_store = _active_tasks()
     existing = t_store.get(tid)
     if _is_task_nsfw(existing):

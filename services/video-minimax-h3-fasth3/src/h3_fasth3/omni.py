@@ -1,12 +1,16 @@
 """Lease-local vLLM-Omni process and the FastH3 multipart contract."""
+from collections import deque
 from contextlib import contextmanager, ExitStack
 from fractions import Fraction
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
+import sys
+import threading
 import time
 
 import httpx
@@ -124,6 +128,35 @@ def multipart(request, files, geometry):
         yield data, uploads
 
 
+_NON_RETRYABLE_PATTERNS = (
+    "LocalEntryNotFoundError",
+    "weight_missing",
+    "FileNotFoundError",
+    "unsupported FastH3",
+    "ModuleNotFoundError",
+    "ImportError",
+)
+
+
+def _summarize_omni_stderr(lines: list[str], returncode: int) -> tuple[str, bool]:
+    cleaned = [line.strip() for line in lines if line and line.strip()]
+    picked = ""
+    for line in reversed(cleaned):
+        if any(tok in line for tok in ("Error:", "Exception:", "LocalEntryNotFoundError", "OutOfMemoryError", "ValueError", "RuntimeError", "OSError")):
+            picked = line
+            break
+    if not picked and cleaned:
+        picked = cleaned[-1]
+    picked = re.sub(r"(?i)(bearer\s+|token[=:]\s*)[^\s,;]+", r"\1[redacted]", picked)
+    if len(picked) > 260:
+        picked = picked[:257] + "..."
+    joined = "\n".join(cleaned[-20:])
+    retryable = not any(pat in joined for pat in _NON_RETRYABLE_PATTERNS)
+    if picked:
+        return f"vllm-omni exited with code {returncode}: {picked}", retryable
+    return f"vllm-omni exited with code {returncode} before becoming ready", retryable
+
+
 @contextmanager
 def service():
     # Inherit the supervisor's process group so lease revocation reaps descendants.
@@ -137,13 +170,42 @@ def service():
             "--host", "127.0.0.1", "--port", str(port)]
     if env.get("FASTH3_MODEL_REVISION"):
         args.extend(["--revision", env["FASTH3_MODEL_REVISION"]])
-    proc = subprocess.Popen(args, env=env)
+    proc = subprocess.Popen(
+        args,
+        env=env,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    tail: deque[str] = deque(maxlen=40)
+
+    def _drain_stderr():
+        if proc.stderr is None:
+            return
+        try:
+            for line in proc.stderr:
+                tail.append(line.rstrip("\r\n"))
+                try:
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    reader = threading.Thread(target=_drain_stderr, name="omni-stderr", daemon=True)
+    reader.start()
     try:
         with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=7200) as client:
             deadline = time.monotonic() + 3600
             while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    raise RuntimeErrorCode("omni_start_failed")
+                rc = proc.poll()
+                if rc is not None:
+                    reader.join(timeout=1.0)
+                    detail, retryable = _summarize_omni_stderr(list(tail), rc)
+                    raise RuntimeErrorCode("omni_start_failed", detail=detail, retryable=retryable)
                 try:
                     if client.get("/health", timeout=3).status_code == 200:
                         break
@@ -151,7 +213,11 @@ def service():
                     pass
                 time.sleep(1)
             else:
-                raise RuntimeErrorCode("omni_start_timeout")
+                raise RuntimeErrorCode(
+                    "omni_start_timeout",
+                    detail="vllm-omni did not become healthy before startup timeout",
+                    retryable=True,
+                )
             yield client
     finally:
         if proc.poll() is None:
@@ -161,6 +227,7 @@ def service():
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=10)
+        reader.join(timeout=1.0)
 
 
 def run(request, files, output: Path, stage):

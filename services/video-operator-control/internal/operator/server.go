@@ -110,6 +110,32 @@ type Executor interface {
 	Execute(ctx context.Context, taskID string)
 }
 
+// FailureSnapshot summarizes the latest startup or execution failure observed for a workload.
+type FailureSnapshot struct {
+	Workload  string `json:"workload"`
+	ErrorCode string `json:"error_code"`
+	Message   string `json:"message"`
+	Stage     string `json:"stage,omitempty"`
+	Retryable bool   `json:"retryable"`
+	FailedAt  string `json:"failed_at"`
+}
+
+// QueueSnapshot is the read-only scheduling view exposed via /api/v1/profile and submit notices.
+type QueueSnapshot struct {
+	Busy           bool                       `json:"busy"`
+	ActiveTaskID   string                     `json:"active_task_id,omitempty"`
+	ActiveRoute    string                     `json:"active_route,omitempty"`
+	ActiveWorkload string                     `json:"active_workload,omitempty"`
+	ActiveStage    string                     `json:"active_stage,omitempty"`
+	InFlight       int                        `json:"in_flight"`
+	RecentFailures map[string]FailureSnapshot `json:"recent_failures,omitempty"`
+}
+
+// RuntimeObserver is optionally implemented by Executor to expose queue and engine health context.
+type RuntimeObserver interface {
+	QueueSnapshot() QueueSnapshot
+}
+
 // WorkloadController implements the ▶ start / ■ scale-to-zero operations.
 type WorkloadController interface {
 	Start(ctx context.Context, workload string) error
@@ -315,6 +341,18 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
+func (s *Server) queueSnapshot() (QueueSnapshot, bool) {
+	obs, ok := s.Exec.(RuntimeObserver)
+	if !ok || obs == nil {
+		return QueueSnapshot{}, false
+	}
+	snap := obs.QueueSnapshot()
+	if s.Ledger != nil && snap.InFlight == 0 {
+		snap.InFlight = s.Ledger.InFlight()
+	}
+	return snap, true
+}
+
 func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.principalOf(r)
 	if !ok {
@@ -325,10 +363,14 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	for _, t := range s.Profile.Tools {
 		tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "inputSchema": t.InputSchema})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"appId": s.Profile.AppID, "appVersion": s.Profile.AppVersion, "displayName": s.Profile.DisplayName, "mediaKind": s.Profile.MediaKind,
 		"tools": tools, "workloads": s.Profile.Workloads, "artifactBase": firstCode(s.Profile.ArtifactBase, "/video/artifacts/"), "canManage": p.CanManage, "stopped": s.stopped(r.Context()),
-	})
+	}
+	if snap, ok := s.queueSnapshot(); ok {
+		payload["queueState"] = snap
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 // ---- engine monitor (Runtime operator-engine proxy, scoped to own workloads) ----
@@ -545,19 +587,26 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// cancel only applies before a lease was obtained; running tasks are reclaimed.
+// cancel cancels unleased queued tasks immediately, or records cancellation for warming/waiting tasks.
 func (s *Server) cancel(orgID, id string) (Task, error) {
 	if _, err := s.Ledger.Get(orgID, id); err != nil {
 		return Task{}, err
 	}
 	var refused bool
 	t, err := s.Ledger.Update(id, func(t *Task) {
-		if t.Status != "queued" || t.LeaseID != "" {
+		if t.Terminal() {
 			refused = true
 			return
 		}
-		t.Status = "cancelled"
-		t.Trace = append(t.Trace, "cancelled:before-lease")
+		if t.Status == "queued" && t.LeaseID == "" {
+			t.RequestCancellation()
+			return
+		}
+		if t.Status == "queued" || t.Status == "warming" {
+			t.RequestCancellation()
+			return
+		}
+		refused = true
 	})
 	if err != nil {
 		return Task{}, err
@@ -653,10 +702,35 @@ func (s *Server) submit(ctx context.Context, source string, p principal, toolNam
 		params["resolved_recipe"] = "hmt-14s-v2"
 	}
 	route, _ := params["route"].(string)
+	initialWaitReason, initialWaitDetail, blockingTaskID := "", "", ""
+	if snap, ok := s.queueSnapshot(); ok {
+		if snap.Busy && snap.ActiveTaskID != "" {
+			initialWaitReason = "waiting_slot"
+			blockingTaskID = snap.ActiveTaskID
+			desc := snap.ActiveWorkload
+			if desc == "" {
+				desc = snap.ActiveRoute
+			}
+			if snap.ActiveStage != "" {
+				desc = desc + "/" + snap.ActiveStage
+			}
+			if desc != "" {
+				initialWaitDetail = fmt.Sprintf("等待前置任务 %s（%s）释放执行槽", snap.ActiveTaskID, desc)
+			} else {
+				initialWaitDetail = fmt.Sprintf("等待前置任务 %s 释放执行槽", snap.ActiveTaskID)
+			}
+		} else if targetWl := s.targetWorkloadName(tool.Name, route); targetWl != "" {
+			if failSnap, degraded := snap.RecentFailures[targetWl]; degraded {
+				initialWaitReason = "waiting_engine_recovery"
+				initialWaitDetail = fmt.Sprintf("等待视频引擎 %s 恢复（上次启动失败：%s）", targetWl, failSnap.ErrorCode)
+			}
+		}
+	}
 	task, replayed, err := s.Ledger.CreateOrReplay(Task{
 		AppID: s.Profile.AppID, Tool: tool.Name, Source: source, UserID: p.UserID, OrganizationID: p.OrgID,
 		ProjectID: projectID, IdempotencyKey: idemKey, ParamsDigest: Digest(tool.Name, params), Params: params,
 		InputArtifact: input, Route: route,
+		WaitReason: initialWaitReason, WaitDetail: initialWaitDetail, BlockingTaskID: blockingTaskID,
 	})
 	if err != nil {
 		return Task{}, false, http.StatusConflict, err
@@ -792,10 +866,45 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) targetWorkloadName(toolName, route string) string {
+	switch toolName {
+	case "videoh3.generate":
+		if route == "h3-singularity" {
+			return "video-minimax-h3-singularity"
+		}
+		return "video-minimax-h3-fasth3"
+	case "videoh3.regenerate2k":
+		return "video-minimax-h3-regenerate-2k"
+	case "videoh3.interpolate":
+		return "video-frame-interpolation"
+	case "videoh3.depth":
+		return "video-depth-anything"
+	}
+	if len(s.Profile.Workloads) == 1 {
+		return s.Profile.Workloads[0].Name
+	}
+	return ""
+}
+
 func publicTask(t Task) map[string]any {
 	out := map[string]any{
 		"task_id": t.TaskID, "app_id": t.AppID, "canonical_tool": t.Tool, "status": t.Status, "stage": t.Stage,
 		"request_id": t.IdempotencyKey, "project_id": t.ProjectID, "created_at": t.CreatedAt, "updated_at": t.UpdatedAt,
+	}
+	if !t.Terminal() {
+		out["cancellable"] = t.Cancellable()
+		if t.WaitReason != "" {
+			out["wait_reason"] = t.WaitReason
+		}
+		if t.WaitDetail != "" {
+			out["wait_detail"] = t.WaitDetail
+		}
+		if t.BlockingTaskID != "" {
+			out["blocking_task_id"] = t.BlockingTaskID
+		}
+		if t.CancelRequested {
+			out["cancel_requested"] = true
+		}
 	}
 	if t.Tool == "videoh3.generate" {
 		if guidance, exists := t.Params["image_guidance"]; exists {
@@ -854,7 +963,15 @@ func publicTask(t Task) map[string]any {
 	}
 	if t.ErrorCode != "" {
 		out["error_code"] = t.ErrorCode
-		out["error"] = map[string]any{"code": t.ErrorCode, "message": t.ErrorMessage}
+		errObj := map[string]any{"code": t.ErrorCode, "message": t.ErrorMessage}
+		if t.FailedStage != "" {
+			out["failed_stage"] = t.FailedStage
+			errObj["stage"] = t.FailedStage
+		}
+		if t.ErrorRetryable != nil {
+			errObj["retryable"] = *t.ErrorRetryable
+		}
+		out["error"] = errObj
 	}
 	return out
 }

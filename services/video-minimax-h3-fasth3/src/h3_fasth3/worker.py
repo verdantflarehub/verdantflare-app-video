@@ -116,19 +116,26 @@ def run_worker_task(task_id: str, task_root: Path | None = None) -> int:
 
         download_started = time.perf_counter()
         download_seconds = None
+        current_stage = "downloading"
+
+        def _set_stage(next_stage: str) -> None:
+            nonlocal current_stage
+            current_stage = next_stage
+            queue.update(task_id, stage=next_stage, worker_settled=0)
+
         try:
             directory.mkdir(parents=True, exist_ok=False)
-            queue.update(task_id, stage="downloading", worker_settled=0)
+            _set_stage("downloading")
             files = _download_references(directory, request.get("conditions", []))
             download_seconds = time.perf_counter() - download_started
+            current_stage = "vram_check"
             gpu_uuid, free_mib = check_free_vram()
             profile = request.get("quality_profile", DEFAULT_QUALITY_PROFILE)
             if profile != DEFAULT_QUALITY_PROFILE:
-                raise RuntimeErrorCode("quality_profile_not_available")
-            queue.update(task_id, stage="warming", worker_settled=0)
+                raise RuntimeErrorCode("quality_profile_not_available", retryable=False)
+            _set_stage("warming")
             from .omni import run
-            result = run(request, files, directory / "output.mp4",
-                         lambda stage: queue.update(task_id, stage=stage, worker_settled=0))
+            result = run(request, files, directory / "output.mp4", _set_stage)
             metrics = dict(result.pop("runtime_metrics", {}) or {})
             metrics["reference_download_seconds"] = download_seconds
             metrics.setdefault("gpu_uuid", gpu_uuid)
@@ -149,6 +156,13 @@ def run_worker_task(task_id: str, task_root: Path | None = None) -> int:
             metrics = dict(getattr(exc, "runtime_metrics", None) or {})
             if download_seconds is None:
                 metrics["reference_download_seconds"] = time.perf_counter() - download_started
+            metrics["failure_stage"] = current_stage
+            detail = getattr(exc, "detail", None)
+            if isinstance(detail, str) and detail.strip():
+                metrics["error_detail"] = detail.strip()
+            retryable = getattr(exc, "retryable", None)
+            if isinstance(retryable, bool):
+                metrics["error_retryable"] = retryable
             queue.update(
                 task_id,
                 status="failed",

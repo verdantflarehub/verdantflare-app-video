@@ -213,6 +213,63 @@ class OperatorForwardTests(unittest.TestCase):
         out = server.video_lipsync_status("vls-20261209000000-0001").structured_content
         self.assertEqual(out["canonical_tool"], "videolipsync.status")
 
+    def test_operator_task_cancel_is_forwarded_for_engine_cluster_and_siblings(self):
+        for tid, expected_tool in (
+            ("vec-20261215020422-0243", "videoh3.cancel"),
+            ("vls-20261215020422-0001", "videolipsync.cancel"),
+            ("hcs-20261215020422-0002", "h3charswap.cancel"),
+            ("hmt-20261215020422-0003", "h3motion.cancel"),
+        ):
+            with self.subTest(task_id=tid):
+                out = server.video_cancel(task_id=tid).structured_content
+                self.assertEqual(out["canonical_tool"], expected_tool)
+                self.assertEqual(self.payload()["params"]["name"], expected_tool)
+                self.assertEqual(self.payload()["params"]["arguments"]["task_id"], tid)
+                self.assertNotIn("request_id", self.payload()["params"]["arguments"])
+        self.assert_no_local_execution()
+
+    def test_h3_operator_route_health_distinguishes_scaled_to_zero_degraded_and_stopped(self):
+        profile_payload: dict = {"appId": "video-engine-cluster", "stopped": False, "queueState": {"busy": False}}
+
+        def respond_profile(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/api/v1/profile"):
+                return httpx.Response(200, json=profile_payload)
+            return httpx.Response(404)
+
+        prof_client = httpx.Client(transport=httpx.MockTransport(respond_profile))
+        operator_forward.set_client(prof_client)
+        self.addCleanup(prof_client.close)
+
+        cold = operator_forward.h3_operator_route_health("h3-fasth3")
+        self.assertEqual(cold["readiness"], "scaled_to_zero")
+        self.assertTrue(cold["wake_on_task"])
+
+        profile_payload["queueState"] = {
+            "busy": True,
+            "active_task_id": "vec-20261215020202-0242",
+            "recent_failures": {
+                "video-minimax-h3-fasth3": {
+                    "workload": "video-minimax-h3-fasth3",
+                    "error_code": "omni_start_failed",
+                    "message": "LocalEntryNotFoundError",
+                    "retryable": False,
+                }
+            },
+        }
+        degraded = operator_forward.h3_operator_route_health("h3-fasth3")
+        self.assertEqual(degraded["readiness"], "degraded")
+        self.assertEqual(degraded["last_error"]["error_code"], "omni_start_failed")
+
+        preflight = operator_forward.h3_preflight_admission(project_id="prj-1", route="h3-fasth3")
+        self.assertEqual(preflight["runtime_readiness"], "degraded")
+        self.assertIn("omni_start_failed", preflight["engine_notice"])
+        self.assertTrue(preflight["cancellable_while_queued"])
+
+        profile_payload["stopped"] = True
+        stopped = operator_forward.h3_operator_route_health("h3-fasth3")
+        self.assertEqual(stopped["readiness"], "stopped")
+        self.assertFalse(stopped["wake_on_task"])
+
     def test_motion_task_reads_use_original_task(self):
         for query, tool in ((server.video_result, "h3motion.result"),
                             (server.video_motion_transfer_preview, "h3motion.preview")):

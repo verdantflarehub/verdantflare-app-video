@@ -132,6 +132,17 @@ class Queue:
 
     @staticmethod
     def _format_video(row: sqlite3.Row) -> dict:
+        runtime_metrics = json.loads(row["runtime_metrics"]) if row["runtime_metrics"] else None
+        error_obj: dict[str, object] | None = None
+        if row["error"]:
+            error_obj = {"code": row["error"]}
+            if isinstance(runtime_metrics, dict):
+                if isinstance(runtime_metrics.get("error_detail"), str) and runtime_metrics["error_detail"].strip():
+                    error_obj["message"] = runtime_metrics["error_detail"].strip()
+                if isinstance(runtime_metrics.get("failure_stage"), str) and runtime_metrics["failure_stage"].strip():
+                    error_obj["stage"] = runtime_metrics["failure_stage"].strip()
+                if isinstance(runtime_metrics.get("error_retryable"), bool):
+                    error_obj["retryable"] = runtime_metrics["error_retryable"]
         return {
             "id": row["id"],
             "object": "video",
@@ -145,9 +156,9 @@ class Queue:
             "worker_settled": bool(row["worker_settled"]),
             "cancel_requested": bool(row["cancel_requested"]),
             "execution_instance_id": row["execution_instance_id"],
-            "runtime_metrics": json.loads(row["runtime_metrics"]) if row["runtime_metrics"] else None,
+            "runtime_metrics": runtime_metrics,
             "result": json.loads(row["result"]) if row["result"] else None,
-            "error": {"code": row["error"]} if row["error"] else None,
+            "error": error_obj,
         }
 
     def get(self, task_id: str) -> dict:

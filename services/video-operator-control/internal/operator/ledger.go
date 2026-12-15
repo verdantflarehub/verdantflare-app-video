@@ -28,14 +28,19 @@ type Task struct {
 	Params          map[string]any `json:"params"`
 	Status          string         `json:"status"` // queued | warming | running | succeeded | failed | cancelled
 	Stage           string         `json:"stage,omitempty"`
+	WaitReason      string         `json:"wait_reason,omitempty"`
+	WaitDetail      string         `json:"wait_detail,omitempty"`
+	BlockingTaskID  string         `json:"blocking_task_id,omitempty"`
 	Route           string         `json:"route,omitempty"`
 	InputArtifact   string         `json:"inputArtifactId,omitempty"`
 	OutputArtifact  string         `json:"outputArtifactId,omitempty"`
 	StageOutputs    map[string]any `json:"stageOutputs,omitempty"`
 	LeaseID         string         `json:"leaseId,omitempty"`
 	Trace           []string       `json:"trace,omitempty"`
+	FailedStage     string         `json:"failed_stage,omitempty"`
 	ErrorCode       string         `json:"errorCode,omitempty"`
 	ErrorMessage    string         `json:"errorMessage,omitempty"`
+	ErrorRetryable  *bool          `json:"error_retryable,omitempty"`
 	CreatedAt       string         `json:"createdAt"`
 	UpdatedAt       string         `json:"updatedAt"`
 }
@@ -47,10 +52,22 @@ func (t *Task) RequestCancellation() {
 	}
 	t.CancelRequested = true
 	t.Version++
-	if t.Status == "queued" && t.Stage == "" && t.LeaseID == "" {
+	if t.Status == "queued" && (t.Stage == "" || t.Stage == "waiting_slot") && t.LeaseID == "" {
 		t.Status = "cancelled"
 		t.Stage = "cancelled"
+		t.WaitReason = ""
+		t.WaitDetail = ""
+		t.BlockingTaskID = ""
+		t.Trace = append(t.Trace, "cancelled:before-lease")
 	}
+}
+
+// Cancellable reports whether a caller may cancel this task in its current state.
+func (t Task) Cancellable() bool {
+	if t.Terminal() {
+		return false
+	}
+	return t.Status == "queued" || t.Status == "warming" || t.Tool == "h3motion.transfer"
 }
 
 // Terminal reports whether the task finished.

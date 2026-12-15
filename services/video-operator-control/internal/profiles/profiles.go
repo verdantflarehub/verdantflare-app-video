@@ -21,7 +21,7 @@ const (
 
 	// Market appVersions the embedded Studio declarations are exported for
 	// (cmd/studio-export); must equal Chart.yaml appVersion of each chart.
-	EngineClusterAppVersion = "0.1.14"
+	EngineClusterAppVersion = "0.1.15"
 	LipSyncAppVersion       = "0.1.7"
 	CharSwapAppVersion      = "0.1.3"
 
@@ -346,6 +346,12 @@ func EngineClusterProfile() operator.Profile {
 					return map[string]any{"source_artifact_id": src, "model": "video-depth-anything", "output_format": f}, src, nil
 				},
 			},
+			{
+				Name:        "videoh3.cancel",
+				Description: "Cancel a queued or warming video-engine-cluster task.",
+				InputSchema: operator.StatusToolSchema(),
+				TaskCancel:  true,
+			},
 		},
 	}
 }
@@ -446,6 +452,11 @@ func LipSyncProfile() operator.Profile {
 				return map[string]any{"source_video_artifact_id": src, "audio_artifact_id": audio, "inference_steps": steps,
 					"guidance_scale": g, "seed": seed, "audio_mix_mode": mix, "model": "latentsync-1.6"}, src, nil
 			},
+		}, {
+			Name:        "videolipsync.cancel",
+			Description: "Cancel a queued or warming LipSync task.",
+			InputSchema: operator.StatusToolSchema(),
+			TaskCancel:  true,
 		}},
 	}
 }
@@ -517,6 +528,11 @@ func CharSwapProfile() operator.Profile {
 				return map[string]any{"source_artifact_id": src, "character_image_artifact_id": img, "prompt": prompt, "seed": seed,
 					"character_lora_version": lv, "lora_strength": ls, "turbo_variant": tv, "resolution_preset": rp, "seed_mode": sm}, src, nil
 			},
+		}, {
+			Name:        "h3charswap.cancel",
+			Description: "Cancel a queued or warming character-swap task.",
+			InputSchema: operator.StatusToolSchema(),
+			TaskCancel:  true,
 		}},
 	}
 }
