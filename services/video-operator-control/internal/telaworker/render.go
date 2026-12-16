@@ -161,9 +161,13 @@ func (r Renderer) Run(ctx context.Context, body map[string]any) (res Result, err
 	res.Execution["arguments"] = args
 	cmd := exec.CommandContext(ctx, "tela", args...)
 	cmd.Dir = dir
+	var evidence windowEvidence
+	cmd.Stdout, cmd.Stderr = &evidence, &evidence
 	err = cmd.Run()
+	res.Execution["windows"] = evidence.observed()
 	if cmd.ProcessState != nil {
 		res.Execution["exit_code"] = cmd.ProcessState.ExitCode()
+		res.Execution["cpu_ms"] = (cmd.ProcessState.SystemTime() + cmd.ProcessState.UserTime()).Milliseconds()
 	}
 	if err != nil {
 		return res, err

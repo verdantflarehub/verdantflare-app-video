@@ -723,6 +723,7 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 	}
 	if w.Endpoint == "tela" {
 		res.ArtifactID = ""
+		res.Output = map[string]any{"execution": raw["execution"]}
 		res.WorkerSettled = settled
 		if res.Terminal() && !settled {
 			return StageResult{Status: "collecting"}, nil

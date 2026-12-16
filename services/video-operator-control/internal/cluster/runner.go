@@ -633,6 +633,17 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 		}
 		res, err := r.runEngine(ctx, taskID, w, stageTask, payload, &cur, ident)
 		r.mark(w.Name, -1)
+		if err != nil && w.Endpoint == "tela" && res.Output["execution"] != nil {
+			_, saveErr := r.Ledger.Update(taskID, func(t *operator.Task) {
+				if t.StageOutputs == nil {
+					t.StageOutputs = map[string]any{}
+				}
+				t.StageOutputs["execution"] = res.Output["execution"]
+			})
+			if saveErr != nil {
+				err = errors.Join(err, saveErr)
+			}
+		}
 		if err != nil {
 			if releaseErr := release(w, ident, res.WorkerSettled, nil, 0); releaseErr != nil {
 				return releaseErr
