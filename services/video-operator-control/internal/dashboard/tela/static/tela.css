@@ -1818,3 +1818,40 @@ body {
   padding: 8px;
   color: var(--danger);
 }
+
+.material-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+  gap: 10px;
+  max-height: 48vh;
+  overflow: auto;
+}
+.material-card {
+  display: grid;
+  text-align: left;
+  gap: 4px;
+  min-width: 0;
+  padding: 6px;
+  border-radius: 8px;
+}
+.material-card:hover,
+.material-card:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.material-card img,
+.material-card video {
+  width: 100%;
+  aspect-ratio: 16/10;
+  object-fit: contain;
+  background: #101115;
+  border-radius: 5px;
+}
+.material-card span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.material-card small {
+  color: var(--muted);
+}

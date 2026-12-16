@@ -248,6 +248,7 @@ type Server struct {
 	Exec                    Executor
 	Controller              WorkloadController
 	ProjectACL              ProjectVerifier
+	Materials               func(context.Context, string) ([]engine.Material, error)
 	VerifyInput             func(project, artifactID, kind string) (string, error)
 	ProbeMotion             func(context.Context, string, string) (map[string]any, error)
 	IsStopped               func(ctx context.Context) bool
@@ -313,6 +314,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "appId": s.Profile.AppID})
 	case path == "/mcp" && r.Method == http.MethodPost:
 		s.handleMCP(w, r)
+	case s.Profile.AppID == "tela" && path == "/api/v1/materials" && r.Method == http.MethodGet:
+		p, ok := s.principalOf(r)
+		if !ok {
+			writeErr(w, 401, "UNAUTHENTICATED", "missing identity headers")
+			return
+		}
+		if code, err := s.taskProjectAccess(r.Context(), p, p.ProjectID, ""); err != nil {
+			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
+		if s.Materials == nil {
+			writeErr(w, 503, "UNAVAILABLE", "项目素材服务不可用")
+			return
+		}
+		items, err := s.Materials(r.Context(), p.ProjectID)
+		if err != nil {
+			writeErr(w, 503, "UNAVAILABLE", "项目素材读取失败")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, 200, map[string]any{"items": items})
 	case path == "/api/v1/profile" && r.Method == http.MethodGet:
 		s.handleProfile(w, r)
 	case strings.HasPrefix(path, "/api/v1/engine/"):
@@ -699,6 +721,22 @@ func (s *Server) validateInputs(ctx context.Context, p principal, toolName strin
 }
 
 func (s *Server) submit(ctx context.Context, source string, p principal, toolName, idemKey string, args map[string]any) (Task, bool, int, error) {
+	var parentID, relation string
+	if s.Profile.AppID == "tela" {
+		if raw, has := args["parent_task_id"]; has {
+			parentID, _ = raw.(string)
+			if parentID == "" || len(parentID) > 128 {
+				return Task{}, false, http.StatusBadRequest, errors.New("INVALID_ARGUMENT: parent_task_id")
+			}
+			clean := make(map[string]any, len(args))
+			for k, v := range args {
+				if k != "parent_task_id" {
+					clean[k] = v
+				}
+			}
+			args = clean
+		}
+	}
 	tool, projectID, params, input, code, err := s.validateInputs(ctx, p, toolName, args)
 	if err != nil {
 		return Task{}, false, code, err
@@ -711,6 +749,22 @@ func (s *Server) submit(ctx context.Context, source string, p principal, toolNam
 			return Task{}, false, http.StatusConflict, errors.New("RECIPE_NOT_READY: motion recipe unverified")
 		}
 		params["resolved_recipe"] = "hmt-14s-v2"
+	}
+	if parentID != "" {
+		parent, e := s.Ledger.Get(p.OrgID, parentID)
+		if e != nil || parent.ProjectID != projectID || parent.AppID != s.Profile.AppID || parent.Tool != tool.Name {
+			return Task{}, false, http.StatusNotFound, errors.New("NOT_FOUND: parent task unavailable")
+		}
+		if !parent.Terminal() {
+			return Task{}, false, http.StatusConflict, errors.New("PARENT_TASK_ACTIVE")
+		}
+		relation = "variant"
+		if parent.ParamsDigest == Digest(tool.Name, params) {
+			relation = "rerun"
+			if parent.Status == "failed" || parent.Status == "cancelled" {
+				relation = "retry"
+			}
+		}
 	}
 	route, _ := params["route"].(string)
 	initialWaitReason, initialWaitDetail, blockingTaskID := "", "", ""
@@ -738,6 +792,7 @@ func (s *Server) submit(ctx context.Context, source string, p principal, toolNam
 		}
 	}
 	task, replayed, err := s.Ledger.CreateOrReplay(Task{
+		ParentTaskID: parentID, Relation: relation,
 		AppID: s.Profile.AppID, Tool: tool.Name, Source: source, UserID: p.UserID, OrganizationID: p.OrgID,
 		ProjectID: projectID, IdempotencyKey: idemKey, ParamsDigest: Digest(tool.Name, params), Params: params,
 		InputArtifact: input, Route: route,

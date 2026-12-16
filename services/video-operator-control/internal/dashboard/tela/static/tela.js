@@ -115,7 +115,25 @@ $("example").onclick = () => {
     label.append(input);
     form.append(label);
   }
-  form.append(el("button", "载入案例", "btn primary"));
+  const note = el("small", "正在核对项目中的案例素材…");
+  form.append(note, el("button", "载入案例", "btn primary"));
+  api("materials")
+    .then(({ items }) => {
+      const missing = [];
+      for (const name of ["source", "reference"]) {
+        const sha = c.crushInputs?.[name];
+        const found = sha && items.find((x) => x.sha256 === sha);
+        if (!found) missing.push(labels[name]);
+        else if (!form.elements[name].value)
+          form.elements[name].value = found.id;
+      }
+      note.textContent = missing.length
+        ? "未匹配到" + missing.join("、") + "，可填写项目素材 ID"
+        : "两项素材摘要匹配，提交时将复核文件";
+    })
+    .catch((e) => {
+      note.textContent = e.message;
+    });
   form.onsubmit = (e) => {
     e.preventDefault();
     load(null);
@@ -174,6 +192,65 @@ function check() {
     args.seed +
     (args.example ? " · Crush 近似复现" : "");
 }
+async function pickMaterial(k) {
+  const search = el("input"),
+    grid = el("div", null, "material-grid"),
+    feedback = el("p", "加载项目素材…");
+  search.type = "search";
+  search.placeholder = "搜索文件名或素材 ID";
+  const choose = (id) => {
+    args[k] = id;
+    $("modal").close();
+    material();
+  };
+  modal(
+    labels[k],
+    search,
+    feedback,
+    grid,
+    ...(args[k] ? [btn("移除素材", () => choose(""))] : []),
+  );
+  try {
+    const { items } = await api("materials");
+    if (!grid.isConnected) return;
+    const list = items.filter((x) =>
+      k === "source"
+        ? x.mediaType === "video/mp4"
+        : k === "mask"
+          ? ["image/png", "video/mp4"].includes(x.mediaType)
+          : x.mediaType.startsWith("image/"),
+    );
+    function show() {
+      const q = search.value.trim().toLowerCase();
+      const matched = list.filter((x) =>
+        (x.name + " " + x.id).toLowerCase().includes(q),
+      );
+      feedback.textContent = matched.length
+        ? "匹配 " + matched.length + " 项，显示前 24 项"
+        : "没有匹配的项目素材";
+      grid.replaceChildren(
+        ...matched.slice(0, 24).map((x) => {
+          const card = btn("", () => choose(x.id), "material-card");
+          const thumb = x.mediaType.startsWith("image/")
+            ? el("img")
+            : video(x.id);
+          if (thumb.tagName === "IMG") {
+            thumb.src = url(x.id);
+            thumb.loading = "lazy";
+            thumb.alt = x.name;
+          }
+          card.title = x.id;
+          card.append(thumb, el("span", x.name), el("small", x.id.slice(-8)));
+          return card;
+        }),
+      );
+    }
+    search.oninput = show;
+    show();
+  } catch (e) {
+    feedback.textContent = e.message;
+  }
+}
 function material() {
   const keys = slotList[mode()];
   $("materials").hidden = !keys.length;
@@ -183,18 +260,7 @@ function material() {
       const b = btn(
         args[k] ? "✓" : "＋",
         () => {
-          const input = el("input");
-          input.placeholder = "项目素材 ID";
-          input.value = args[k] || "";
-          modal(
-            labels[k],
-            input,
-            btn("确认", () => {
-              args[k] = input.value.trim();
-              $("modal").close();
-              material();
-            }),
-          );
+          pickMaterial(k);
         },
         "ref",
       );
@@ -461,6 +527,8 @@ async function submit() {
     data.example = "crush";
     data.prompt = $("desc").value;
   }
+  if (task && ["succeeded", "failed", "cancelled"].includes(task.status))
+    data.parent_task_id = task.taskId;
   const body = JSON.stringify(data);
   if (lastBody !== body) {
     lastKey = crypto.randomUUID();
@@ -644,15 +712,41 @@ $("detail").onclick = () => {
     items = [
       el("p", statuses[t.status] || t.status),
       el("p", t.errorCode || ""),
-      el("strong","请求参数"),
+      el("strong", "请求参数"),
       el("pre", JSON.stringify(t.params, null, 2)),
-      el("strong","执行与成片"),
-      el("pre",t.stageOutputs ? JSON.stringify(t.stageOutputs,null,2):"暂无执行记录"),
-      btn("回填原参数", () => {
-        load(t);
-        $("modal").close();
-      }),
+      el("strong", "执行与成片"),
+      el(
+        "pre",
+        t.stageOutputs
+          ? JSON.stringify(t.stageOutputs, null, 2)
+          : "暂无执行记录",
+      ),
+      btn(
+        ["failed", "cancelled"].includes(t.status)
+          ? "回填并准备重试"
+          : "回填原参数",
+        () => {
+          load(t);
+          $("modal").close();
+        },
+      ),
     ];
+  if (t.parentTaskId) {
+    const parent = tasks.find((row) => row.taskId === t.parentTaskId);
+    const verb =
+      { retry: "重试", rerun: "复跑", variant: "参数变更" }[t.relation] ||
+      "来源";
+    const label = verb + " · " + t.parentTaskId;
+    items.unshift(
+      parent
+        ? btn(label, () => {
+            $("modal").close();
+            load(parent);
+          })
+        : el("p", label),
+    );
+  }
+
   if (t.status === "queued")
     items.push(
       btn("取消排队", async () => {

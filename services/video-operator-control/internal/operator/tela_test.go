@@ -1,7 +1,11 @@
 package operator_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/engine"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/operator"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/profiles"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/tela"
 	"os"
@@ -19,8 +23,9 @@ func TestTelaAdmission(t *testing.T) {
 	s.VerifyInput = func(project, id, kind string) (string, error) { t.Fatalf("unexpected input %s", id); return "", nil }
 	hdr := map[string]string{"X-User-Id": "u1", "X-Organization-Id": "org-1", "X-Project-Id": "prj"}
 	args := map[string]any{"version": "0.5.22", "mode": "T2VA", "width": 1280, "height": 704, "seed": 42, "prompt": "A boat", "seconds": 5}
+	key := "sample-key"
 	post := func(want int, field string) {
-		body, e := json.Marshal(map[string]any{"tool": "tela.render", "idempotencyKey": "sample-key", "arguments": args})
+		body, e := json.Marshal(map[string]any{"tool": "tela.render", "idempotencyKey": key, "arguments": args})
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -58,5 +63,57 @@ func TestTelaAdmission(t *testing.T) {
 	post(200, "tela.render")
 	if len(j.Snapshot()) == 0 {
 		t.Fatal("runner not invoked")
+	}
+
+	original := s.Ledger.List("org-1", "prj")[0]
+	_, err := s.Ledger.Update(original.TaskID, func(t *operator.Task) { t.Status = "failed"; t.ErrorCode = "RENDER_FAILED" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	args["parent_task_id"] = original.TaskID
+	post(409, "IDEMPOTENCY_CONFLICT")
+	key = "test-retry"
+	hdr["X-Project-Id"] = "other"
+	post(404, "NOT_FOUND")
+	hdr["X-Project-Id"] = "prj"
+	post(201, `"relation":"retry"`)
+	post(200, original.TaskID)
+	if len(s.Ledger.List("org-1", "prj")) != 2 {
+		t.Fatal("duplicate retry")
+	}
+	key = "test-variant"
+	args["seed"] = 43
+	post(201, `"relation":"variant"`)
+	parent, e := s.Ledger.Get("org-1", original.TaskID)
+	if e != nil || parent.ErrorCode != "RENDER_FAILED" || parent.ParamsDigest != original.ParamsDigest || parent.Status != "failed" {
+		t.Fatal("original modified")
+	}
+}
+
+type denyTelaProject struct{}
+
+func (denyTelaProject) VerifyProject(context.Context, string, string, string) error {
+	return errors.New("denied")
+}
+func TestTelaMaterialAccess(t *testing.T) {
+	profile := profiles.TelaProfile("")
+	stopped := false
+	s, _ := newServer(profile, profiles.SingleStagePlanner(profile.Workloads[0]), &stopped)
+	hdr := map[string]string{"X-User-Id": "u", "X-Organization-Id": "org", "X-Project-Id": "project"}
+	calls := 0
+	s.Materials = func(_ context.Context, id string) ([]engine.Material, error) {
+		calls++
+		if id != "project" {
+			t.Fatal(id)
+		}
+		return []engine.Material{{ID: "art_visible"}}, nil
+	}
+	s.ProjectACL = denyTelaProject{}
+	if got := do(s, "GET", "/api/v1/materials", "", hdr); got.Code != 403 || calls != 0 {
+		t.Fatal(got.Code, calls)
+	}
+	s.ProjectACL = allowProject{}
+	if got := do(s, "GET", "/api/v1/materials", "", hdr); got.Code != 200 || calls != 1 || !strings.Contains(got.Body.String(), "art_visible") {
+		t.Fatal(got.Code, calls)
 	}
 }

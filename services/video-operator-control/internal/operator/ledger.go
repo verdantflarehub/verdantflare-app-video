@@ -14,6 +14,8 @@ import (
 
 // Task is one card in the unified ledger shared by UI trial runs and MCP calls.
 type Task struct {
+	ParentTaskID    string         `json:"parentTaskId,omitempty"`
+	Relation        string         `json:"relation,omitempty"`
 	Version         uint64         `json:"version,omitempty"`
 	CancelRequested bool           `json:"cancel_requested,omitempty"`
 	TaskID          string         `json:"taskId"`
@@ -94,6 +96,9 @@ func Digest(tool string, params map[string]any) string {
 
 // MatchesSubmission keeps retries bound to the recipe selected on first submission.
 func (cur Task) MatchesSubmission(t Task) bool {
+	if cur.ParentTaskID != t.ParentTaskID {
+		return false
+	}
 	if cur.ParamsDigest == t.ParamsDigest {
 		return true
 	}

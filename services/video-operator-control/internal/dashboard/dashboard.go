@@ -237,6 +237,10 @@ func Registration(r Release) []byte {
 		Service string   `json:"service"`
 		Tools   []string `json:"tools"`
 	}
+	rules := Rules()
+	if r.AppID == "tela" {
+		rules = append(rules, same("GET", "/api/v1/materials", 0, 15, false))
+	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -252,7 +256,7 @@ func Registration(r Release) []byte {
 		Backend: backend{Origin: Origin(r.ServiceName), TokenEnv: TokenEnv(r.AppID), DeclarationPath: DeclarationPath,
 			IndexPath: IndexPath, AssetPath: AssetPath, AssetPrefix: AssetPrefix},
 		Grants: Grants,
-		Rules:  Rules(),
+		Rules:  rules,
 		MCP:    mcp{Service: r.ServiceName, Tools: r.Tools},
 	})
 	if err != nil {
