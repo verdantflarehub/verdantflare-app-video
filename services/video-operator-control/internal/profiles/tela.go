@@ -22,7 +22,7 @@ func TelaProfile(path string) operator.Profile {
 	}
 	schema := map[string]any{"type": "object", "properties": fields, "additionalProperties": false, "required": []string{"project_id", "revision", "version", "mode", "prompt", "seed"}}
 	return operator.Profile{AppID: "tela", DisplayName: "Tela", AppVersion: "0.1.0", TaskPrefix: "tela", MediaKind: "video", ProjectScopedReads: true, StatusTool: "tela.status",
-		Workloads: []engine.Workload{{Name: "tela-worker", DisplayName: "Tela", StageID: "render", ConsumerKind: "video.tela", ReclaimMode: "epoch_unload", Endpoint: "tela", TokenEnv: "TELA_WORKER_TOKEN", URL: env("TELA_WORKER_URL", "http://tela-worker:8080"), IdleScaleToZero: true, IdleSeconds: 300}},
+		Workloads: []engine.Workload{{Name: "tela-worker", DisplayName: "Tela", StageID: "render", ConsumerKind: "h3", ReclaimMode: "epoch_unload", Endpoint: "tela", TokenEnv: "TELA_WORKER_TOKEN", URL: env("TELA_WORKER_URL", "http://tela-worker:8080"), IdleScaleToZero: true, IdleSeconds: 300}},
 		Tools: []operator.ToolSpec{{Name: "tela.render", Description: "Create a single Tela video in a project.", InputKinds: kinds, InputSchema: schema,
 			Normalize: func(a map[string]any) (map[string]any, string, error) {
 				inv, err := tela.Read(path)

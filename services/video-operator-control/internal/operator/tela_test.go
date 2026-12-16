@@ -117,3 +117,10 @@ func TestTelaMaterialAccess(t *testing.T) {
 		t.Fatal(got.Code, calls)
 	}
 }
+
+func TestTelaStationProfile(t *testing.T) {
+	p := profiles.TelaProfile("")
+	if p.AppID != "tela" || len(p.Workloads) != 1 || p.Workloads[0].ConsumerKind != "h3" || p.Workloads[0].Name != "tela-worker" {
+		t.Fatal("expected independent Tela identity and Station H3 exclusive reservation")
+	}
+}
