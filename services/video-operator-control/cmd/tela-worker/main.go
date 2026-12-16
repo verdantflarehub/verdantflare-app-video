@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/lease"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/tela"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/telaworker"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -28,14 +30,14 @@ func main() {
 	if e != nil || len(ids) != 1 || !strings.HasPrefix(ids[0], "GPU-") {
 		log.Fatal("expected one visible GPU")
 	}
-	d := tela.DeviceIdentity{Pod: required("POD_UID"), Container: required("CONTAINER_ID"), Boot: required("BOOT_ID"), GPU: ids[0]}
+	d := tela.DeviceIdentity{Pod: required("POD_UID"), Container: required("CONTAINER_ID"), Boot: rand.Text(), GPU: ids[0]}
 	r := telaworker.Renderer{Inventory: required("TELA_INVENTORY"), Artifacts: required("VIDEO_ARTIFACT_ROOT"), Work: required("TELA_WORK_DIR")}
 	inv, e := tela.Read(r.Inventory)
 	if e != nil {
 		log.Fatal(e)
 	}
 	v, e := exec.CommandContext(ctx, "tela", "--version").CombinedOutput()
-	if e != nil || !strings.Contains(string(v), inv.Version) {
+	if e != nil || regexp.MustCompile("[0-9]+[.][0-9]+[.][0-9]+").FindString(string(v)) != inv.Version {
 		log.Fatal("Tela version mismatch")
 	}
 	if _, e := exec.LookPath("ffprobe"); e != nil {

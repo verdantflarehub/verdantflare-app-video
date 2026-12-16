@@ -56,6 +56,10 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /v1/tela/{id}/cancel", s.lookup)
 	m.HandleFunc("GET /v1/tela/{id}/content", s.lookup)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && r.URL.Path == "/readyz" && len(s.Token) >= 32 {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if len(s.Token) < 32 || subtle.ConstantTimeCompare([]byte("Bearer "+s.Token), []byte(r.Header.Get("Authorization"))) != 1 {
 			w.WriteHeader(401)
 			return

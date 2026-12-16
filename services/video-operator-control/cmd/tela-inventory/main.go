@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -90,6 +91,12 @@ func run() error {
 		inv.RightsRef = *rights
 	}
 	for k, p := range paths {
+		if *p == "" && os.Getenv("TELA_MODELS") != "" {
+			full := filepath.Join(os.Getenv("TELA_MODELS"), tela.ModelFiles[k])
+			if _, statErr := os.Stat(full); !os.IsNotExist(statErr) {
+				*p = full
+			}
+		}
 		m, err := inspect(*p)
 		if err != nil {
 			return fmt.Errorf("%s: %w", k, err)

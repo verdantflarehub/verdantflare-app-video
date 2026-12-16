@@ -69,3 +69,14 @@ func TestControlWorker(t *testing.T) {
 		server.Close()
 	}
 }
+
+func TestProbeIsolation(t *testing.T) {
+	h := (&Server{Token: strings.Repeat("a", 32)}).Handler()
+	for path, status := range map[string]int{"/readyz": 204, "/health": 401, "/v1/tela/task": 401} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != status || w.Body.Len() != 0 {
+			t.Fatal(path, w.Code)
+		}
+	}
+}

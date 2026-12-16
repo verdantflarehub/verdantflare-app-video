@@ -119,6 +119,11 @@ func (r Renderer) Run(ctx context.Context, body map[string]any) (res Result, err
 	if e = tela.VerifyExample(params, digests); e != nil {
 		return res, e
 	}
+	weights, _ := params["weights"].(map[string]string)
+	if e = tela.VerifyModels(ctx, os.Getenv("TELA_MODELS"), weights); e != nil {
+		res.Execution["failure"] = "MODEL_DIGEST_MISMATCH"
+		return res, e
+	}
 	dir, e := os.MkdirTemp(r.Work, "tela-")
 	if e != nil {
 		return res, e

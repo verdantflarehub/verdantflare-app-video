@@ -1,7 +1,9 @@
 package tela
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -137,5 +139,22 @@ func TestExtendNeedsFLWeights(t *testing.T) {
 	delete(inv.Models, "fl2va_lora")
 	if _, err := inv.Weights("Extend"); err == nil {
 		t.Fatal("missing extension LoRA")
+	}
+}
+
+func TestModelReplacement(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, ModelFiles["ref2va"])
+	if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
+		t.Fatal(e)
+	}
+	weights := map[string]string{"ref2va": fmt.Sprintf("%x", sha256.Sum256([]byte("a")))}
+	for _, v := range []string{"a", "b"} {
+		if e := os.WriteFile(path, []byte(v), 0600); e != nil {
+			t.Fatal(e)
+		}
+		if e := VerifyModels(t.Context(), root, weights); (e == nil) != (v == "a") {
+			t.Fatal(e)
+		}
 	}
 }
