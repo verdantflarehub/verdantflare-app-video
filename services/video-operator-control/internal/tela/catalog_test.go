@@ -1,0 +1,141 @@
+package tela
+
+import (
+	"encoding/json"
+	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func fixture() Inventory {
+	inv := Inventory{Version: "0.5.22", GPU: "RTX 5090", Driver: "test", Models: map[string]Model{}}
+	for _, k := range []string{"fl2va_lora", "ref2va_lora", "fl2va", "ref2va", "video_vae", "audio_vae", "text_encoder"} {
+		inv.Models[k] = Model{strings.Repeat("a", 64), true}
+	}
+	return inv
+}
+func TestModes(t *testing.T) {
+	for _, mode := range Modes {
+		t.Run(mode, func(t *testing.T) {
+			a := map[string]any{"revision": fixture().Revision(), "version": "0.5.22", "mode": mode, "seed": 42, "prompt": "A boat"}
+			switch mode {
+			case "Dub":
+				a["source"] = "clip"
+			case "FaceFix", "Inpaint":
+				a["source"] = "clip"
+				a["mask"] = "mask"
+				a["denoise"] = .55
+			default:
+				a["width"] = 1344
+				a["height"] = 768
+				a["seconds"] = 5
+				switch mode {
+				case "FL2VA":
+					a["last"] = "end"
+					fallthrough
+				case "I2VA":
+					a["first"] = "start"
+				case "REF2VA":
+					a["reference"] = "picture"
+				case "Extend":
+					a["source"] = "clip"
+				}
+			}
+			out, _, err := Validate(fixture(), a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			argv, err := RenderArgs(out, true, 73)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := strings.Join(argv, " ")
+			if !strings.Contains(cmd, "--prompt @prompt.txt -o output.mp4") || strings.Contains(cmd, "A boat") {
+				t.Fatal(cmd)
+			}
+			if mode == "Extend" && !strings.Contains(cmd, "--frames 209") {
+				t.Fatal(cmd)
+			}
+			if mode == "FaceFix" && (!strings.Contains(cmd, "--mask mask.png") || strings.Count(cmd, "--denoise") != 1) {
+				t.Fatal(cmd)
+			}
+			if a["seconds"] != nil && out["frames"] != 124 {
+				t.Fatal(out)
+			}
+			for _, k := range required[mode] {
+				bad := maps.Clone(a)
+				delete(bad, k)
+				if _, _, err := Validate(fixture(), bad); err == nil {
+					t.Fatal("accepted missing", k)
+				}
+			}
+		})
+	}
+}
+func TestBoundary(t *testing.T) {
+	inv := fixture()
+	a := map[string]any{"revision": fixture().Revision(), "version": inv.Version, "mode": "T2VA", "prompt": "A boat", "width": 1280, "height": 704, "seconds": 3, "seed": 1}
+	for sec, want := range map[int]int{3: 73, 5: 124, 10: 243, 15: 362} {
+		a["seconds"] = sec
+		got, _, err := Validate(inv, a)
+		if err != nil || got["frames"] != want {
+			t.Fatal(sec, got, err)
+		}
+	}
+	for k, v := range map[string]any{"version": "0.5.18", "width": 1281, "height": 0, "seed": 1.2, "prompt": "@file", "unknown": 1, "seconds": -1, "source": "../path", "mode": "unsupported"} {
+		b := maps.Clone(a)
+		b[k] = v
+		if _, _, e := Validate(inv, b); e == nil {
+			t.Fatal(k)
+		}
+	}
+	delete(inv.Models, "fl2va")
+	if _, _, e := Validate(inv, a); e == nil || !strings.Contains(e.Error(), "fl2va") {
+		t.Fatal(e)
+	}
+}
+func TestInventory(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "catalog.json")
+	if _, e := Read(p); e == nil {
+		t.Fatal("missing manifest")
+	}
+	b, _ := json.Marshal(fixture())
+	if err := os.WriteFile(p, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if inv, e := Read(p); e != nil || inv.Version != "0.5.22" {
+		t.Fatal(e)
+	}
+}
+
+func TestCrushInputs(t *testing.T) {
+	params := map[string]any{"example": "crush"}
+	inputs := map[string]any{"source": CrushVideo, "reference": CrushSheet}
+	if err := VerifyExample(params, inputs); err != nil {
+		t.Fatal(err)
+	}
+	for k := range inputs {
+		bad := maps.Clone(inputs)
+		bad[k] = strings.Repeat("a", 64)
+		if err := VerifyExample(params, bad); err == nil || !strings.Contains(err.Error(), k) {
+			t.Fatal(k)
+		}
+	}
+	if fixture().ExampleProblem() == "" {
+		t.Fatal("allowed case without permission or prompt")
+	}
+}
+
+func TestExtendNeedsFLWeights(t *testing.T) {
+	inv := fixture()
+	delete(inv.Models, "ref2va")
+	if _, err := inv.Weights("Extend"); err != nil {
+		t.Fatal(err)
+	}
+	delete(inv.Models, "fl2va_lora")
+	if _, err := inv.Weights("Extend"); err == nil {
+		t.Fatal("missing extension LoRA")
+	}
+}

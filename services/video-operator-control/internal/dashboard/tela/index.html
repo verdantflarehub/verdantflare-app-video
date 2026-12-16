@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <title>Tela</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="stylesheet" href="static/tela.css" />
+  </head>
+  <body>
+    <div class="operator-app">
+      <header class="app-header">
+        <div class="app-title-group">
+          <h1 class="app-title">Tela</h1>
+          <span class="app-crumb" id="headerBreadcrumb"></span>
+        </div>
+
+        <nav class="page-nav" role="tablist" aria-label="算子主页面导航">
+          <button
+            type="button"
+            class="page-tab active"
+            id="navTabWorks"
+            data-page="works"
+          >
+            我的作品 <span class="tab-badge num" id="navWorksCount">0</span>
+          </button>
+          <button
+            type="button"
+            class="page-tab"
+            id="navTabStudio"
+            data-page="studio"
+          >
+            创建与编辑
+          </button>
+          <button
+            type="button"
+            class="page-tab"
+            id="navTabEngine"
+            data-page="engine"
+          >
+            引擎监控
+          </button>
+        </nav>
+      </header>
+      <div id="notice" role="alert" hidden></div>
+      <section id="works">
+        <div class="row">
+          <div class="filters actions" id="filters"></div>
+          <div class="actions">
+            <input
+              id="query"
+              type="search"
+              placeholder="搜索作品或提示词"
+              aria-label="搜索作品"
+            />
+            <div class="group" id="layout">
+              <button class="on">网格</button><button>大图流</button>
+            </div>
+            <button class="btn primary" id="create">＋ 新建视频</button>
+          </div>
+        </div>
+        <div id="wall"></div>
+      </section>
+      <section id="studio" hidden>
+        <div class="rail">
+          <div class="row">
+            <strong>MiniMax H3</strong
+            ><button id="example" class="soft">官方案例</button>
+          </div>
+          <label
+            >能力<select id="modes">
+              <optgroup label="视频生成">
+                <option value="0">T2VA · 文生视频</option>
+                <option value="3">I2VA · 首帧生视频</option>
+                <option value="4">FL2VA · 首尾帧生视频</option>
+                <option value="1">REF2VA · 多参考生视频</option>
+              </optgroup>
+              <optgroup label="视频处理">
+                <option value="5">Extend · 视频续写</option>
+                <option value="6">Dub · 视频配音</option>
+                <option value="7">Inpaint · 局部重绘</option>
+                <option value="2">FaceFix · 面部修复</option>
+              </optgroup>
+            </select></label
+          >
+          <div id="materials">
+            <div class="row" style="margin-bottom: 8px">
+              <b>参考素材</b
+              ><button id="fromWorks" class="mut">从作品选择</button>
+            </div>
+            <div class="lineup" id="slots"></div>
+          </div>
+          <label
+            >提示词<textarea
+              id="desc"
+              placeholder="描述人物、动作、运镜和光线…"
+              maxlength="8192"
+            ></textarea>
+          </label>
+          <div id="spec">
+            <div class="row">
+              <strong>输出规格</strong
+              ><button class="mut" id="more">高级参数 ⌄</button>
+            </div>
+            <div class="specrow">
+              <label
+                >分辨率<select id="size">
+                  <option>1280×704</option>
+                  <option>1920×1088</option>
+                  <option>2048×1152</option>
+                  <option>跟随原片</option>
+                  <option>704×1280</option>
+                  <option>768×1344</option>
+                  <option>1344×768</option>
+                  <option>1024×1024</option>
+                  <option>自定义…</option>
+                </select></label
+              >
+              <label
+                ><span id="durLabel">时长</span
+                ><select id="length">
+                  <option value="5">5 秒</option>
+                  <option value="10">10 秒</option>
+                  <option value="15">15 秒</option>
+                  <option value="0">跟随原片</option>
+                  <option value="3">3 秒</option>
+                  <option value="-1">自定义…</option>
+                </select></label
+              >
+            </div>
+            <div id="summarySpec" class="num" aria-live="polite"></div>
+          </div>
+          <div style="margin-top: auto">
+            <div class="row mut">
+              <span id="runInfo"></span><span id="source"></span>
+            </div>
+            <button class="btn primary" id="submit">创建任务</button>
+          </div>
+        </div>
+        <div class="viewer">
+          <div class="row">
+            <strong id="workName"></strong>
+            <div class="actions">
+              <button class="soft" id="detail">任务详情</button
+              ><a id="download" class="soft" download>↓ 下载</a>
+            </div>
+          </div>
+          <div id="screen"></div>
+          <div class="row">
+            <strong style="font-size: 13px">最近作品</strong
+            ><button class="mut" id="allWorks">查看全部 →</button>
+          </div>
+          <div id="strip"></div>
+        </div>
+      </section>
+      <dialog id="modal">
+        <div class="row">
+          <h3 id="head"></h3>
+          <button id="closeModal" aria-label="关闭">✕</button>
+        </div>
+        <div id="inside"></div>
+      </dialog>
+      <div id="toast" hidden role="status"></div>
+      <section id="pageEngine" hidden>
+        <div class="engine-wrap">
+          <div class="engine-card" id="models"></div>
+          <div id="stats" class="engine-kpis"></div>
+          <div class="engine-card">
+            <div class="row">
+              <strong>工作负载</strong
+              ><button id="refresh" title="刷新">↻</button>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  <th>名称</th>
+                  <th>状态</th>
+                  <th>资源</th>
+                  <th>运行时长</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="workers"></tbody>
+            </table>
+          </div>
+          <div class="engine-card">
+            <strong>最近事件</strong>
+            <div id="events"></div>
+            <div class="row">
+              <button id="prev">上一页</button><small id="pagination"></small
+              ><button id="next">下一页</button>
+            </div>
+          </div>
+          <div class="engine-card">
+            <div class="row">
+              <strong>日志</strong
+              ><select id="container"></select>
+            </div>
+            <pre id="logs" class="log-box"></pre>
+          </div>
+        </div>
+      </section>
+    </div>
+    <script src="static/tela.js"></script>
+  </body>
+</html>

@@ -1,0 +1,21 @@
+# syntax=docker/dockerfile:1.7
+FROM golang:1.24-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+RUN CGO_ENABLED=0 go build -trimpath -o /out/tela-worker ./cmd/tela-worker && CGO_ENABLED=0 go build -trimpath -o /out/tela-inventory ./cmd/tela-inventory
+
+FROM debian:bookworm-slim AS upstream
+ADD --checksum=sha256:b3bcdfdaec08f4148c8a8e7e1228def7788dd4d0a893421bc4e14ba1d374ecc9 https://github.com/sfumato-ai/tela/releases/download/v0.5.22/tela-linux-x86_64-cu128.tar.gz /tmp/tela.tar.gz
+RUN mkdir /opt/tela && tar -xzf /tmp/tela.tar.gz -C /opt/tela && test -x /opt/tela/bin/tela
+
+FROM debian:bookworm-slim AS tela-worker
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg tini libgomp1 && rm -rf /var/lib/apt/lists/*
+COPY --from=upstream /opt/tela /opt/tela
+COPY --from=build /out/ /usr/local/bin/
+ENV PATH="/opt/tela/bin:$PATH" VIDEO_ARTIFACT_ROOT=/data/projects/video TELA_WORK_DIR=/work
+WORKDIR /work
+EXPOSE 8080
+ENTRYPOINT ["tini", "-g", "--", "tela-worker"]

@@ -569,6 +569,9 @@ func All() []operator.Profile {
 
 // ByAppID returns one profile.
 func ByAppID(appID string) (operator.Profile, bool) {
+	if appID == "tela" {
+		return TelaProfile(os.Getenv("TELA_INVENTORY")), true
+	}
 	for _, p := range All() {
 		if p.AppID == appID {
 			return p, true

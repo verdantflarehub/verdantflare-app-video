@@ -45,7 +45,14 @@ func (c *HTTPClient) VerifyInputDigest(project, id, kind string) (string, error)
 	if json.Unmarshal(raw, &meta) != nil || meta.ArtifactID != id || meta.ProjectID != project {
 		return "", missing
 	}
-	if !strings.HasPrefix(meta.MediaType, kind+"/") || !filepath.IsLocal(meta.Filename) || filepath.Base(meta.Filename) != meta.Filename || meta.Filename == "metadata.json" || meta.Size <= 0 || meta.Size > 1<<30 {
+	validType := strings.HasPrefix(meta.MediaType, kind+"/")
+	if kind == "tela-video" {
+		validType = meta.MediaType == "video/mp4"
+	}
+	if kind == "tela-mask" {
+		validType = meta.MediaType == "image/png" || meta.MediaType == "video/mp4"
+	}
+	if !validType || !filepath.IsLocal(meta.Filename) || filepath.Base(meta.Filename) != meta.Filename || meta.Filename == "metadata.json" || meta.Size <= 0 || meta.Size > 1<<30 {
 		return "", invalid
 	}
 	path := filepath.Join(dir, meta.Filename)

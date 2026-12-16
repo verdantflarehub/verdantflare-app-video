@@ -86,7 +86,7 @@ func main() {
 			}
 			fmt.Printf("wrote    %s/%s sha256=%s\n", p.AppID, name, sum(want))
 		}
-		fmt.Printf("         %s %s artifactDigest=%s\n", p.AppID, p.AppVersion, dashboard.ArtifactDigest())
+		fmt.Printf("         %s %s artifactDigest=%s\n", p.AppID, p.AppVersion, "sha256:"+sum(bundle["asset-index.json"]))
 	}
 	if drift {
 		os.Exit(1)

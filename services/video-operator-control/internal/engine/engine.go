@@ -367,6 +367,35 @@ func asStr(v any) string {
 func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload map[string]any) (map[string]any, string, error) {
 	proj := asStr(payload["project_id"])
 	switch w.Endpoint {
+	case "tela":
+		if proj == "" {
+			return nil, "", errors.New("project ID required for Tela")
+		}
+		admitted, ok := payload["input_sha256"].(map[string]any)
+		if !ok {
+			return nil, "", errors.New("missing input digest inventory")
+		}
+		body := map[string]any{"project_id": proj, "idempotency_key": engineKey, "input_sha256": admitted}
+		for _, k := range []string{"mode", "version", "weights", "seed", "prompt", "width", "height", "seconds", "frames", "denoise", "example", "dataset", "recipe", "rightsRef"} {
+			if v, present := payload[k]; present {
+				body[k] = v
+			}
+		}
+		for field, kind := range map[string]string{"source": "tela-video", "mask": "tela-mask", "reference": "image", "first": "image", "last": "image"} {
+			id, exists := payload[field]
+			if !exists {
+				continue
+			}
+			hash, err := c.VerifyInputDigest(proj, asStr(id), kind)
+			if err != nil {
+				return nil, "", err
+			}
+			if hash != admitted[field] {
+				return nil, "", fmt.Errorf("INVALID_ARGUMENT: %s content changed after admission", field)
+			}
+			body[field] = id
+		}
+		return body, proj, nil
 	case "motion-transfer":
 		if proj == "" {
 			return nil, "", fmt.Errorf("project ID required for motion transfer")
@@ -564,6 +593,11 @@ func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload ma
 }
 
 func (c *HTTPClient) Submit(ctx context.Context, w Workload, taskID string, payload map[string]any, grant map[string]string) error {
+	if w.Endpoint == "tela" {
+		if auth(w, nil)["Authorization"] == "" || grant["X-GPU-Holder-App-Id"] != "tela" || grant["X-VF-GPU-Lease-ID"] == "" || grant["X-VF-GPU-Fencing-Token"] == "" {
+			return errors.New("missing Tela service credential or GPU grant")
+		}
+	}
 	engineKey := deterministicVideoTaskKey(taskID)
 	body, proj, err := c.buildEnginePayload(w, engineKey, payload)
 	if err != nil {
@@ -618,7 +652,7 @@ func (c *HTTPClient) Cancel(ctx context.Context, w Workload, stageTask string) e
 	}
 	c.mu.Unlock()
 	var response map[string]any
-	if w.StageID == "motion_transfer" {
+	if w.StageID == "motion_transfer" || w.Endpoint == "tela" {
 		return c.call(ctx, http.MethodPost, strings.TrimRight(w.URL, "/")+"/v1/"+w.Endpoint+"/"+url.PathEscape(remoteID)+"/cancel", nil, auth(w, nil), &response)
 	}
 	if w.Endpoint == "videos" {
@@ -663,6 +697,9 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 	} else if eStr := asStr(raw["error"]); eStr != "" {
 		errCode = eStr
 	}
+	if w.Endpoint == "tela" && (asStr(raw["project_id"]) != proj || asStr(raw["id"]) != remoteID) {
+		return StageResult{}, errors.New("Tela result identity mismatch")
+	}
 	if proof, ok := raw["reclaim_proof"].(map[string]any); ok {
 		var epoch int64
 		if ep, ok := raw["gpu_epoch"].(float64); ok {
@@ -683,6 +720,25 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 		ErrorMessage:   errMsg,
 		ErrorStage:     errStage,
 		ErrorRetryable: errRetryable,
+	}
+	if w.Endpoint == "tela" {
+		res.ArtifactID = ""
+		res.WorkerSettled = settled
+		if res.Terminal() && !settled {
+			return StageResult{Status: "collecting"}, nil
+		}
+		if st == "succeeded" {
+			saved, err := c.collectMotionFile(ctx, w, proj, taskID, remoteID, "output", "content", asStr(raw["output_sha256"]))
+			if errors.Is(err, errMotionDigest) {
+				return StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "ARTIFACT_DIGEST_MISMATCH"}, nil
+			}
+			if err != nil {
+				return StageResult{}, err
+			}
+			res.ArtifactID = saved.ArtifactID
+			res.Output = map[string]any{"output_artifact_id": saved.ArtifactID, "output_sha256": saved.SHA256, "execution": raw["execution"]}
+		}
+		return res, nil
 	}
 	if w.StageID == "motion_transfer" {
 		res.WorkerSettled = settled

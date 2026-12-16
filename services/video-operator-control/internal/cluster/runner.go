@@ -667,6 +667,10 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 			if t.StageOutputs == nil {
 				t.StageOutputs = map[string]any{}
 			}
+			if w.Endpoint == "tela" {
+				t.StageOutputs["execution"] = res.Output["execution"]
+				t.StageOutputs["output_sha256"] = res.Output["output_sha256"]
+			}
 			t.StageOutputs[w.StageID] = res.ArtifactID
 			t.OutputArtifact = res.ArtifactID
 		})
@@ -720,7 +724,7 @@ func (r *Runner) releaseStage(ctx context.Context, taskID string, cur lease.Leas
 	if podUID == "" {
 		// A failed warm may already have created a pod before target binding.
 		// Keep the motion reservation until Runtime confirms scale-to-zero.
-		if w.StageID == "motion_transfer" {
+		if w.StageID == "motion_transfer" || w.Endpoint == "tela" {
 			if err := r.reclaimWorkload(ctx, taskID, w.Name, &cur); err != nil {
 				return err
 			}
@@ -730,7 +734,7 @@ func (r *Runner) releaseStage(ctx context.Context, taskID string, cur lease.Leas
 		if errors.As(err, &schedulerErr) && (schedulerErr.Status == 400 || schedulerErr.Status == 409) {
 			_, err = r.Leases.Release(ctx, cur, lease.ReleaseRequest{WorkerSettled: true})
 		}
-		if w.Name != "" && w.StageID != "motion_transfer" {
+		if w.Name != "" && w.StageID != "motion_transfer" && w.Endpoint != "tela" {
 			_ = r.reclaimWorkload(ctx, taskID, w.Name, nil)
 		}
 		if err != nil {
@@ -759,7 +763,7 @@ func (r *Runner) releaseStage(ctx context.Context, taskID string, cur lease.Leas
 	if w.Name != "" {
 		if err := r.reclaimWorkload(ctx, taskID, w.Name, &cur); err == nil {
 			settled = true
-		} else if w.StageID == "motion_transfer" {
+		} else if w.StageID == "motion_transfer" || w.Endpoint == "tela" {
 			return err
 		}
 	}
@@ -841,7 +845,7 @@ func (r *Runner) acquire(ctx context.Context, taskID string, w engine.Workload, 
 		return l, failDetailed(firstCode(lease.CodeOf(err), "GPU_SCHEDULER_UNAVAILABLE"), "waiting_gpu", true, "%v", err)
 	}
 	deadline := r.now().Add(dur(r.QueueTimeout, 20*time.Minute))
-	if w.StageID == "motion_transfer" {
+	if w.StageID == "motion_transfer" || w.Endpoint == "tela" {
 		if _, err := r.Ledger.Update(taskID, func(t *operator.Task) { t.LeaseID = l.LeaseID }); err != nil {
 			_, releaseErr := r.Leases.Release(ctx, l, lease.ReleaseRequest{ReclaimMode: "abort_unstarted"})
 			return l, errors.Join(err, releaseErr)
@@ -1085,7 +1089,7 @@ func (r *Runner) pollEngine(ctx context.Context, taskID string, w engine.Workloa
 		if err := ctx.Err(); err != nil {
 			return engine.StageResult{}, err
 		}
-		if w.StageID == "motion_transfer" {
+		if w.StageID == "motion_transfer" || w.Endpoint == "tela" {
 			task, err := r.Ledger.Get("", taskID)
 			if err == nil && task.CancelRequested {
 				if canceller, ok := r.Engines.(interface {

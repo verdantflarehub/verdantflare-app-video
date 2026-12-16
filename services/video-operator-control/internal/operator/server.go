@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/tela"
 	"io"
 	"net/http"
 	"net/url"
@@ -41,8 +42,9 @@ type ToolSpec struct {
 
 // Profile is the per-operator manifest.
 type Profile struct {
-	ProjectScopedReads bool   `json:"-"`
-	AppID              string `json:"appId"`
+	Capabilities       func() any `json:"-"`
+	ProjectScopedReads bool       `json:"-"`
+	AppID              string     `json:"appId"`
 	// AppVersion is the Market appVersion the embedded Studio declaration is
 	// exported for (overridable at runtime with VF_APP_VERSION).
 	AppVersion string `json:"appVersion"`
@@ -330,7 +332,7 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/" {
 		name = "index.html"
 	}
-	raw, ok := dashboard.File(name)
+	raw, ok := dashboard.AppFile(s.Profile.AppID, name)
 	ct := dashboard.ContentType(name)
 	if !ok || ct == "" {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "asset not found")
@@ -366,6 +368,9 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{
 		"appId": s.Profile.AppID, "appVersion": s.Profile.AppVersion, "displayName": s.Profile.DisplayName, "mediaKind": s.Profile.MediaKind,
 		"tools": tools, "workloads": s.Profile.Workloads, "artifactBase": firstCode(s.Profile.ArtifactBase, "/video/artifacts/"), "canManage": p.CanManage, "stopped": s.stopped(r.Context()),
+	}
+	if s.Profile.Capabilities != nil {
+		payload["capabilities"] = s.Profile.Capabilities()
 	}
 	if snap, ok := s.queueSnapshot(); ok {
 		payload["queueState"] = snap
@@ -671,6 +676,12 @@ func (s *Server) validateInputs(ctx context.Context, p principal, toolName strin
 	}
 	if len(tool.InputKinds) > 0 {
 		params["input_sha256"] = digests
+		if s.Profile.AppID == "tela" {
+			if e := tela.VerifyExample(params, digests); e != nil {
+				return ToolSpec{}, "", nil, "", http.StatusBadRequest, errors.New("INVALID_ARGUMENT: " + e.Error())
+			}
+			return tool, projectID, params, input, http.StatusOK, nil
+		}
 		if s.ProbeMotion == nil {
 			return ToolSpec{}, "", nil, "", http.StatusServiceUnavailable, errors.New("PROBE_UNAVAILABLE")
 		}
@@ -695,7 +706,7 @@ func (s *Server) submit(ctx context.Context, source string, p principal, toolNam
 	if tool.Preflight {
 		return Task{}, false, http.StatusBadRequest, errors.New("INVALID_ARGUMENT: preflight cannot create a task")
 	}
-	if len(tool.InputKinds) > 0 {
+	if len(tool.InputKinds) > 0 && s.Profile.AppID != "tela" {
 		if s.MotionValidationProject == "" || projectID != s.MotionValidationProject {
 			return Task{}, false, http.StatusConflict, errors.New("RECIPE_NOT_READY: motion recipe unverified")
 		}
