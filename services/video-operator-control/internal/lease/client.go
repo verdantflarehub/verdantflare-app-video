@@ -119,11 +119,16 @@ func (l Lease) GrantHeadersWithIdentity(holderAppID, parentTaskID, podUID, conta
 
 // AcquireRequest asks :5056 for a new lease for one stage of a task.
 type AcquireRequest struct {
-	TaskID        string
-	AttemptID     string
-	StageID       string
-	ConsumerKind  string
-	CandidateGPUs []string
+	TaskID              string
+	AttemptID           string
+	StageID             string
+	ConsumerKind        string
+	CandidateGPUs       []string
+	CardCount           int
+	PeakBudgetMiB       int64
+	StartupFreeMinMiB   int64
+	HeadroomOverrideMiB *int64
+	PriorityClass       string
 }
 
 // TransitionRequest moves a granted lease to the next pipeline stage on the same card.
@@ -251,6 +256,34 @@ func (c *HTTPClient) Acquire(ctx context.Context, r AcquireRequest) (Lease, erro
 		"attempt_id":      r.AttemptID,
 		"stage_id":        r.StageID,
 		"ttl_seconds":     c.ttl(),
+	}
+	peak := r.PeakBudgetMiB
+	startupMin := r.StartupFreeMinMiB
+	cardCount := r.CardCount
+	headroom := r.HeadroomOverrideMiB
+	priority := r.PriorityClass
+	if peak <= 0 && (r.ConsumerKind == "video.lipsync" || r.ConsumerKind == "lipsync") {
+		hdr := int64(1024)
+		cardCount = 1
+		peak = 29696
+		startupMin = 28672
+		headroom = &hdr
+		priority = "exclusive_batch"
+	}
+	if cardCount > 0 {
+		body["card_count"] = cardCount
+	}
+	if peak > 0 {
+		body["peak_budget_mib"] = peak
+	}
+	if startupMin > 0 {
+		body["startup_free_min_mib"] = startupMin
+	}
+	if headroom != nil {
+		body["headroom_override_mib"] = *headroom
+	}
+	if priority != "" {
+		body["priority_class"] = priority
 	}
 	if len(r.CandidateGPUs) > 0 {
 		// Canonicalize both key and payload without changing the caller's slice.

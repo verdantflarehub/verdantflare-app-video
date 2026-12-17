@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from fractions import Fraction
 import argparse
 import json
 import math
 import os
 from pathlib import Path
+import subprocess
 
 from accelerate.utils import set_seed
 import cv2
@@ -25,7 +27,9 @@ from torchvision import transforms
 from video_lipsync.paste_back import (
     PasteBackStats,
     extract_align_landmarks3,
+    loop_frames_pingpong,
     paste_back_frame,
+    restore_onto_native_frames,
     smooth_landmarks_sequence,
 )
 
@@ -132,7 +136,7 @@ class SeamlessLipsyncPipeline(LipsyncPipeline):
     def restore_video(self, faces: torch.Tensor, video_frames: np.ndarray, boxes: list, affine_matrices: list):
         video_frames = video_frames[: len(faces)]
         self.paste_back_stats = PasteBackStats()
-        out_frames = []
+        inferred_faces_rgb: list[np.ndarray] = []
         for index, face in enumerate(faces):
             x1, y1, x2, y2 = boxes[index]
             height = int(y2 - y1)
@@ -142,21 +146,62 @@ class SeamlessLipsyncPipeline(LipsyncPipeline):
             )
             face_rgb = rearrange(face_resized, "c h w -> h w c")
             face_rgb = ((face_rgb / 2.0 + 0.5).clamp(0.0, 1.0) * 255.0).to(torch.uint8).cpu().numpy()
+            inferred_faces_rgb.append(face_rgb)
 
-            mat = affine_matrices[index]
-            if isinstance(mat, torch.Tensor):
-                mat = mat.detach().cpu().numpy()
-            frame_landmarks = getattr(self, "_frame_landmarks", [])
-            lmk = frame_landmarks[index] if index < len(frame_landmarks) else None
-
-            out_frame = paste_back_frame(
-                video_frames[index],
-                face_rgb,
-                mat,
-                lmk,
+        native_src = getattr(self, "_native_source_frames", None)
+        native_fps = float(getattr(self, "_native_fps", 25.0) or 25.0)
+        if native_src is not None and len(native_src) > 0 and abs(native_fps - 25.0) > 1e-3:
+            target_native_count = max(1, int(round(len(inferred_faces_rgb) * native_fps / 25.0)))
+            native_seq = loop_frames_pingpong(native_src, target_native_count)
+            raw_native_lmk: list[np.ndarray | None] = []
+            for frame in native_seq:
+                bbox, lmk_106 = self.image_processor.face_detector(frame)
+                if bbox is None or lmk_106 is None:
+                    raw_native_lmk.append(None)
+                else:
+                    raw_native_lmk.append(np.asarray(lmk_106, dtype=np.float32))
+            smoothed_native_lmk = smooth_landmarks_sequence(raw_native_lmk)
+            first_valid = next((lmk for lmk in smoothed_native_lmk if lmk is not None), None)
+            native_affines: list[np.ndarray] = []
+            if first_valid is None:
+                ident = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+                native_affines = [ident for _ in range(len(native_seq))]
+            else:
+                last_valid = first_valid
+                for frame, lmk in zip(native_seq, smoothed_native_lmk):
+                    if lmk is not None:
+                        last_valid = lmk
+                    landmarks3 = np.round(extract_align_landmarks3(last_valid))
+                    _, affine_mat = _align_warp_face_border(self.image_processor.restorer, frame, landmarks3)
+                    native_affines.append(affine_mat)
+            stacked = restore_onto_native_frames(
+                inferred_faces_rgb,
+                native_seq,
+                smoothed_native_lmk,
+                native_affines,
+                native_fps=native_fps,
+                inferred_fps=25.0,
                 stats=self.paste_back_stats,
             )
-            out_frames.append(out_frame)
+            self._native_restored_frames = stacked
+        else:
+            out_frames = []
+            for index, face_rgb in enumerate(inferred_faces_rgb):
+                mat = affine_matrices[index]
+                if isinstance(mat, torch.Tensor):
+                    mat = mat.detach().cpu().numpy()
+                frame_landmarks = getattr(self, "_frame_landmarks", [])
+                lmk = frame_landmarks[index] if index < len(frame_landmarks) else None
+                out_frame = paste_back_frame(
+                    video_frames[index],
+                    face_rgb,
+                    mat,
+                    lmk,
+                    stats=self.paste_back_stats,
+                )
+                out_frames.append(out_frame)
+            stacked = np.stack(out_frames, axis=0)
+            self._native_restored_frames = None
 
         stats_dict = self.paste_back_stats.to_dict()
         if stats_dict["high_yaw_degraded_frames"] > 0 or stats_dict["high_yaw_fallback_frames"] > 0 or stats_dict["faces_missing_frames"] > 0:
@@ -167,7 +212,55 @@ class SeamlessLipsyncPipeline(LipsyncPipeline):
                 f"high_yaw_fallback={stats_dict['high_yaw_fallback_frames']}",
                 flush=True,
             )
-        return np.stack(out_frames, axis=0)
+        return stacked
+
+
+def _read_native_rgb_frames(video_path: str, source_fps_str: str = "") -> tuple[np.ndarray, float, str]:
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open source video: {video_path}")
+    fps_val = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+    frames_rgb: list[np.ndarray] = []
+    try:
+        while True:
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                break
+            frames_rgb.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    finally:
+        cap.release()
+    if not frames_rgb:
+        raise RuntimeError(f"No video frames decoded from {video_path}")
+    if source_fps_str:
+        frac = Fraction(source_fps_str)
+        fps_val = float(frac)
+        fps_str = f"{frac.numerator}/{frac.denominator}"
+    else:
+        frac = Fraction(fps_val).limit_denominator(1001)
+        fps_str = f"{frac.numerator}/{frac.denominator}"
+    return np.stack(frames_rgb, axis=0), fps_val, fps_str
+
+
+def _write_native_rgb_video(video_out_path: str, frames_rgb: np.ndarray, fps_str: str) -> None:
+    h, w = int(frames_rgb.shape[1]), int(frames_rgb.shape[2])
+    ffmpeg_bin = os.environ.get("FFMPEG_BIN", "ffmpeg")
+    cmd = [
+        ffmpeg_bin, "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24",
+        "-s", f"{w}x{h}", "-framerate", fps_str,
+        "-i", "-",
+        "-c:v", "libx264", "-crf", "10", "-preset", "fast", "-pix_fmt", "yuv420p",
+        video_out_path,
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    try:
+        for frame in frames_rgb:
+            proc.stdin.write(np.ascontiguousarray(frame, dtype=np.uint8).tobytes())
+    finally:
+        proc.stdin.close()
+    if proc.wait() != 0:
+        raise RuntimeError("Failed to encode native-FPS restored video")
 
 
 def main() -> int:
@@ -181,6 +274,7 @@ def main() -> int:
     parser.add_argument("--inference_steps", type=int, default=20)
     parser.add_argument("--guidance_scale", type=float, default=1.5)
     parser.add_argument("--seed", type=int, default=1247)
+    parser.add_argument("--source_fps", type=str, default="")
     parser.add_argument("--enable_deepcache", action="store_true")
     args = parser.parse_args()
 
@@ -233,7 +327,11 @@ def main() -> int:
         unet=unet,
         scheduler=scheduler,
     )
+    native_frames, native_fps, native_fps_str = _read_native_rgb_frames(args.video_path, args.source_fps)
     pipeline._frame_landmarks = []
+    pipeline._native_source_frames = native_frames
+    pipeline._native_fps = native_fps
+    pipeline._native_restored_frames = None
     pipeline.paste_back_stats = PasteBackStats()
     if os.environ.get("LIPSYNC_ENABLE_CPU_OFFLOAD", "1") == "1":
         try:
@@ -266,6 +364,9 @@ def main() -> int:
         mask_image_path=config.data.mask_image_path,
         temp_dir=str(temp_dir),
     )
+    native_restored = getattr(pipeline, "_native_restored_frames", None)
+    if native_restored is not None:
+        _write_native_rgb_video(args.video_out_path, native_restored, native_fps_str)
     stats_obj = getattr(pipeline, "paste_back_stats", None)
     if stats_obj is not None:
         stats_json = json.dumps(stats_obj.to_dict())

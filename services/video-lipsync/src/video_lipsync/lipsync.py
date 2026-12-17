@@ -242,7 +242,7 @@ def run_lipsync(
     latentsync_root = Path(os.environ.get("LATENTSYNC_ROOT", "/opt/latentsync"))
     model_root = Path(os.environ.get("LIPSYNC_MODEL_ROOT", "/models/LatentSync-1.6"))
     ffmpeg_bin = os.environ.get("FFMPEG_BIN", "ffmpeg")
-    raw_out = task_dir / "_latentsync_raw_25fps.mp4"
+    raw_out = task_dir / "_latentsync_raw_native.mp4"
     final_out = task_dir / "output.mp4"
     preview_out = task_dir / "preview.mp4"
 
@@ -255,6 +255,7 @@ def run_lipsync(
         "--inference_steps", str(request["inference_steps"]),
         "--guidance_scale", str(request["guidance_scale"]),
         "--seed", str(request["seed"]),
+        "--source_fps", str(v_meta["fps_str"]),
         "--enable_deepcache",
         "--video_path", str(video_path),
         "--audio_path", str(audio_path),

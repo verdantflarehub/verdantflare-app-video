@@ -667,6 +667,13 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 			if t.StageOutputs == nil {
 				t.StageOutputs = map[string]any{}
 			}
+			if w.Endpoint == "lipsync" && res.Output != nil {
+				for _, k := range []string{"output_sha256", "runtime_metrics", "media"} {
+					if v, ok := res.Output[k]; ok && v != nil {
+						t.StageOutputs[k] = v
+					}
+				}
+			}
 			t.StageOutputs[w.StageID] = res.ArtifactID
 			t.OutputArtifact = res.ArtifactID
 		})

@@ -22,7 +22,7 @@ const (
 	// Market appVersions the embedded Studio declarations are exported for
 	// (cmd/studio-export); must equal Chart.yaml appVersion of each chart.
 	EngineClusterAppVersion = "0.1.18"
-	LipSyncAppVersion       = "0.1.7"
+	LipSyncAppVersion       = "0.1.8"
 	CharSwapAppVersion      = "0.1.3"
 
 	WorkloadFastH3      = "video-minimax-h3-fasth3"
@@ -422,7 +422,7 @@ func EngineClusterPlanner(ws []engine.Workload) cluster.Planner {
 // LipSyncWorkloads is the single heavy workload of the LipSync operator.
 func LipSyncWorkloads() []engine.Workload {
 	return []engine.Workload{{Name: WorkloadLipSync, DisplayName: "LatentSync 1.6", StageID: "lipsync", ConsumerKind: "video.lipsync",
-		ReclaimMode: "epoch_unload", Endpoint: "lipsync", URL: env("VIDEO_LIPSYNC_RUNTIME_URL", svc(WorkloadLipSync)),
+		ReclaimMode: "epoch_unload", Endpoint: "lipsync", URL: env("VIDEO_LIPSYNC_RUNTIME_URL", svc(WorkloadLipSync)), TokenEnv: "LIPSYNC_RUNTIME_TOKEN",
 		IdleScaleToZero: true, IdleSeconds: 600}}
 }
 
