@@ -410,12 +410,11 @@ class TestVideoMcpAndHttpContentRating(unittest.TestCase):
             "card-more-btn",
             "card-action-menu",
             'data-task-action="edit"',
-            'data-task-action="toggle-nsfw"',
             'data-task-action="delete"',
-            "标记为 18+ (NSFW)",
-            "移除 18+ 标记",
         ):
             self.assertIn(token, js_text)
+        self.assertNotIn("toggle-nsfw", js_text)
+        self.assertNotIn("/content-rating", js_text)
 
 
 if __name__ == "__main__":
