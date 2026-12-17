@@ -572,6 +572,44 @@ func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload ma
 			"output_format":      "mp4",
 		}, proj, nil
 
+	case "lipsync":
+		if proj == "" {
+			return nil, "", errors.New("project ID required for lipsync")
+		}
+		srcVid := asStr(payload["source_video_artifact_id"])
+		vidMeta, err := c.readArtifactMeta(srcVid)
+		if err != nil {
+			return nil, "", err
+		}
+		audioArt := asStr(payload["audio_artifact_id"])
+		audMeta, err := c.readArtifactMeta(audioArt)
+		if err != nil {
+			return nil, "", err
+		}
+		guidance := 1.5
+		switch g := payload["guidance_scale"].(type) {
+		case float64:
+			guidance = g
+		case int:
+			guidance = float64(g)
+		}
+		mix := asStr(payload["audio_mix_mode"])
+		if mix == "" {
+			mix = "driver_wav"
+		}
+		return map[string]any{
+			"project_id":               proj,
+			"idempotency_key":          engineKey,
+			"source_video_artifact_id": srcVid,
+			"source_video_sha256":      vidMeta.SHA256,
+			"audio_artifact_id":        audioArt,
+			"audio_sha256":             audMeta.SHA256,
+			"inference_steps":          asInt(payload["inference_steps"], 20),
+			"guidance_scale":           guidance,
+			"seed":                     asInt(payload["seed"], 1247),
+			"audio_mix_mode":           mix,
+		}, proj, nil
+
 	default:
 		p := map[string]any{}
 		for k, v := range payload {
@@ -655,7 +693,7 @@ func (c *HTTPClient) Cancel(ctx context.Context, w Workload, stageTask string) e
 	if w.StageID == "motion_transfer" || w.Endpoint == "tela" {
 		return c.call(ctx, http.MethodPost, strings.TrimRight(w.URL, "/")+"/v1/"+w.Endpoint+"/"+url.PathEscape(remoteID)+"/cancel", nil, auth(w, nil), &response)
 	}
-	if w.Endpoint == "videos" {
+	if w.Endpoint == "videos" || w.Endpoint == "lipsync" {
 		return c.call(ctx, http.MethodDelete, strings.TrimRight(w.URL, "/")+"/v1/"+w.Endpoint+"/"+url.PathEscape(remoteID), nil, auth(w, nil), &response)
 	}
 	return fmt.Errorf("cancel unsupported for %s", w.StageID)
@@ -772,11 +810,24 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 		if dlErr != nil {
 			return StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "CONTENT_DOWNLOAD_FAILED"}, nil
 		}
-		saved, sErr := c.saveArtifactBytes(proj, "videoh3."+w.StageID, remoteID+".mp4", "video/mp4", mp4)
+		opPrefix := "videoh3."
+		if w.Endpoint == "lipsync" {
+			opPrefix = "videolipsync."
+		}
+		saved, sErr := c.saveArtifactBytes(proj, opPrefix+w.StageID, remoteID+".mp4", "video/mp4", mp4)
 		if sErr != nil {
 			return StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "ARTIFACT_STORE_WRITE_FAILED"}, nil
 		}
 		res.ArtifactID = saved.ArtifactID
+		if w.Endpoint == "lipsync" {
+			res.Output = map[string]any{"output_sha256": saved.SHA256}
+			if rm, ok := raw["runtime_metrics"]; ok && rm != nil {
+				res.Output["runtime_metrics"] = rm
+			}
+			if md, ok := raw["media"]; ok && md != nil {
+				res.Output["media"] = md
+			}
+		}
 	}
 	return res, nil
 }

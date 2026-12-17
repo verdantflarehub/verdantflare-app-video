@@ -1026,6 +1026,13 @@ func publicTask(t Task) map[string]any {
 		if comparison, ok := t.StageOutputs["comparison_artifact_id"].(string); ok && comparison != "" {
 			out["comparison_artifact_id"] = comparison
 		}
+		for _, k := range []string{"runtime_metrics", "media", "output_sha256"} {
+			if v, ok := t.StageOutputs[k]; ok && v != nil {
+				if _, exists := out[k]; !exists {
+					out[k] = v
+				}
+			}
+		}
 	}
 	if t.ErrorCode != "" {
 		out["error_code"] = t.ErrorCode
