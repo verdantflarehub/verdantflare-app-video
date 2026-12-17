@@ -391,6 +391,9 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 		"appId": s.Profile.AppID, "appVersion": s.Profile.AppVersion, "displayName": s.Profile.DisplayName, "mediaKind": s.Profile.MediaKind,
 		"tools": tools, "workloads": s.Profile.Workloads, "artifactBase": firstCode(s.Profile.ArtifactBase, "/video/artifacts/"), "canManage": p.CanManage, "stopped": s.stopped(r.Context()),
 	}
+	if s.Profile.AppID == "tela" {
+		payload["projectRequired"] = p.ProjectID == ""
+	}
 	if s.Profile.Capabilities != nil {
 		payload["capabilities"] = s.Profile.Capabilities()
 	}
@@ -537,6 +540,12 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/tasks"), "/")
 	switch {
 	case rest == "" && r.Method == http.MethodGet:
+		// Studio's app-center launch can have no project. Never pass that
+		// empty scope to List, where it means all projects in the organization.
+		if s.Profile.AppID == "tela" && p.ProjectID == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"items": []Task{}, "projectRequired": true})
+			return
+		}
 		if code, err := s.taskProjectAccess(r.Context(), p, p.ProjectID, ""); err != nil {
 			writeErr(w, code, errCode(err), err.Error())
 			return

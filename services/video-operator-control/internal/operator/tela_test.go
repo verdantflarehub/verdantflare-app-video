@@ -66,6 +66,22 @@ func TestTelaAdmission(t *testing.T) {
 	}
 
 	original := s.Ledger.List("org-1", "prj")[0]
+	delete(hdr, "X-Project-Id")
+	for _, path := range []string{"/api/v1/tasks", "/api/v1/tasks?project_id=prj"} {
+		got := do(s, "GET", path, "", hdr)
+		if got.Code != 200 || !strings.Contains(got.Body.String(), `"projectRequired":true`) || !strings.Contains(got.Body.String(), `"items":[]`) || strings.Contains(got.Body.String(), original.TaskID) {
+			t.Fatalf("unbound list %d %s", got.Code, got.Body.String())
+		}
+	}
+	hdr["X-Project-Id"] = "prj"
+	s.ProjectACL = denyTelaProject{}
+	if got := do(s, "GET", "/api/v1/tasks", "", hdr); got.Code != 403 {
+		t.Fatal(got.Code)
+	}
+	s.ProjectACL = allowProject{}
+	if got := do(s, "GET", "/api/v1/tasks", "", hdr); got.Code != 200 || !strings.Contains(got.Body.String(), original.TaskID) {
+		t.Fatal(got.Code)
+	}
 	_, err := s.Ledger.Update(original.TaskID, func(t *operator.Task) { t.Status = "failed"; t.ErrorCode = "RENDER_FAILED" })
 	if err != nil {
 		t.Fatal(err)

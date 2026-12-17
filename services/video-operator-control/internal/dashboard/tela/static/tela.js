@@ -32,7 +32,8 @@ function btn(text, fn, cls = "soft") {
   b.onclick = fn;
   return b;
 }
-function warn(e) {
+function warn(e, source = "") {
+  $("notice").dataset.source = source;
   $("notice").hidden = !e;
   $("notice").textContent = e?.message || e || "";
 }
@@ -103,6 +104,7 @@ $("example").onclick = () => {
   );
   const problem =
     c?.exampleProblem || (!c?.inventory?.crushPrompt ? "官方提示词不可用" : "");
+  if (!problem && profile.projectRequired) return modal("Crush · REF2VA", info, el("p", "当前未关联项目，无法读取素材。"));
   if (problem) return modal("Crush · REF2VA", info, el("p", problem));
   const form = el("form");
   for (const [name, title] of [
@@ -157,7 +159,7 @@ function mode() {
 function check() {
   const m = mode(),
     c = profile.capabilities,
-    problem = profile.stopped
+    problem = profile.projectRequired ? "当前未关联项目，暂时无法生成视频。" : profile.stopped
       ? "应用已停止"
       : !c?.available
         ? "环境清单不可用"
@@ -211,6 +213,7 @@ async function pickMaterial(k) {
     ...(args[k] ? [btn("移除素材", () => choose(""))] : []),
   );
   try {
+    if (profile.projectRequired) throw Error("当前未关联项目，无法读取素材。");
     const { items } = await api("materials");
     if (!grid.isConnected) return;
     const list = items.filter((x) =>
@@ -458,7 +461,7 @@ function gallery() {
       return card;
     });
   $("wall").replaceChildren(
-    ...(nodes.length ? nodes : [el("p", "暂无匹配的作品")]),
+    ...(nodes.length ? nodes : [el("p", profile.projectRequired ? "当前未关联项目，无法查看作品。" : tasks.length ? "暂无匹配的作品" : "暂无作品")]),
   );
 }
 async function refresh() {
@@ -466,6 +469,8 @@ async function refresh() {
   try {
     const data = await api("tasks");
     if (seq !== serial) return;
+    if ($("notice").dataset.source === "tasks") warn("");
+    if (typeof data.projectRequired === "boolean") profile.projectRequired = data.projectRequired;
     tasks = data.items || [];
     gallery();
     const latest = task && tasks.find((t) => t.taskId === task.taskId);
@@ -474,7 +479,7 @@ async function refresh() {
       result();
     }
   } catch (e) {
-    warn(e);
+    if (seq === serial) warn(e, "tasks");
   }
 }
 
