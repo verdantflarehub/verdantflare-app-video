@@ -15,6 +15,8 @@ LEFT_BROW_INDICES = (43, 48, 49, 51, 50)
 RIGHT_BROW_INDICES = (101, 102, 103, 104, 105)
 NOSE_CENTER_INDICES = (74, 77, 83, 86)
 JAW_CONTOUR_INDICES = tuple(range(0, 33))
+CHIN_CENTER_INDICES = (5, 6, 7, 8, 0, 24, 23, 22, 21)
+OUTER_MOUTH_CORNER_INDICES = (52, 61)
 MOUTH_INDICES = tuple(range(52, 72))
 
 # Yaw asymmetry thresholds (|d_right - d_left| / (d_right + d_left))
@@ -188,40 +190,56 @@ def build_mouth_jaw_masks(
         cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (contour_inset, contour_inset)),
     )
 
-    # Lower-face polygon points: mouth + lower jaw points below y_upper + subtle chin drop margin
-    # so wide-open vowels ("a") do not clip the moving chin.
-    mouth_w = float(max(np.max(mouth_x) - np.min(mouth_x), face_width * 0.25))
-    mouth_center_x = float(0.5 * (np.min(mouth_x) + np.max(mouth_x)))
-    half_upper_w = min(mouth_w * 0.68, face_width * 0.36)
+    # Lower-face polygon points: strictly bounded around outer mouth corners (+/- 0.45 * mouth_w)
+    # and central chin contour points so ~15-deg head turns never include outer cheeks.
+    mouth_min_x = float(np.min(mouth_x))
+    mouth_max_x = float(np.max(mouth_x))
+    mouth_w = float(max(mouth_max_x - mouth_min_x, face_width * 0.25))
+    mouth_center_x = float(0.5 * (mouth_min_x + mouth_max_x))
 
-    # Clamp upper shoulder points inside the jaw width at that height.
     jaw_min_x = float(np.min(jaw_x)) + face_width * 0.06
     jaw_max_x = float(np.max(jaw_x)) - face_width * 0.06
-    left_shoulder_x = max(jaw_min_x, mouth_center_x - half_upper_w)
-    right_shoulder_x = min(jaw_max_x, mouth_center_x + half_upper_w)
+    lateral_pad = mouth_w * 0.45
+    lateral_min_x = max(jaw_min_x, mouth_min_x - lateral_pad)
+    lateral_max_x = min(jaw_max_x, mouth_max_x + lateral_pad)
+    if lateral_min_x >= lateral_max_x:
+        lateral_min_x = mouth_min_x - lateral_pad * 0.5
+        lateral_max_x = mouth_max_x + lateral_pad * 0.5
+
+    half_upper_w = min(mouth_w * 0.45, face_width * 0.30)
+    left_shoulder_x = max(lateral_min_x, mouth_center_x - half_upper_w)
+    right_shoulder_x = min(lateral_max_x, mouth_center_x + half_upper_w)
 
     upper_left = nose + left_shoulder_x * u_x + y_upper * u_y
     upper_right = nose + right_shoulder_x * u_x + y_upper * u_y
 
-    # Select jaw points below y_upper and pull them slightly inward laterally, while giving
-    # the chin bottom a tiny downward margin for wide mouth openings.
+    # Only include central chin landmarks (excluding lateral jawline / outer cheeks), clamped to lateral bounds.
+    chin_pts_raw = pts[list(CHIN_CENTER_INDICES)]
+    chin_x = (chin_pts_raw - nose) @ u_x
+    chin_y = (chin_pts_raw - nose) @ u_y
     selected_jaw = []
     chin_margin = face_height * 0.04
-    for pt, jx, jy in zip(jaw_pts, jaw_x, jaw_y):
-        if jy < y_upper:
+    for cx_val, cy_val in zip(chin_x, chin_y):
+        if cy_val < y_upper:
             continue
-        # Pull lateral jaw slightly inward toward mouth center
-        pulled_x = mouth_center_x + (jx - mouth_center_x) * 0.90
-        pulled_y = jy + (chin_margin if jy >= y_mouth_bottom else 0.0)
+        if cx_val < lateral_min_x or cx_val > lateral_max_x:
+            continue
+        pulled_x = float(np.clip(mouth_center_x + (cx_val - mouth_center_x) * 0.88, lateral_min_x, lateral_max_x))
+        pulled_y = float(cy_val) + (chin_margin if cy_val >= y_mouth_bottom else 0.0)
         selected_jaw.append(nose + pulled_x * u_x + pulled_y * u_y)
 
-    # Also include lower mouth corners expanded slightly outward for natural nasolabial transition.
     mouth_y_mid = 0.5 * (y_mouth_top + y_mouth_bottom)
-    mid_left = nose + max(jaw_min_x, float(np.min(mouth_x)) - mouth_w * 0.20) * u_x + mouth_y_mid * u_y
-    mid_right = nose + min(jaw_max_x, float(np.max(mouth_x)) + mouth_w * 0.20) * u_x + mouth_y_mid * u_y
-    chin_center = nose + mouth_center_x * u_x + (y_chin + chin_margin) * u_y
+    mid_left = nose + max(lateral_min_x, mouth_min_x - mouth_w * 0.32) * u_x + mouth_y_mid * u_y
+    mid_right = nose + min(lateral_max_x, mouth_max_x + mouth_w * 0.32) * u_x + mouth_y_mid * u_y
+    lower_y = min(y_chin, y_mouth_bottom + max(mouth_w * 0.72, (y_chin - y_mouth_bottom) * 0.85))
+    chin_left = nose + max(lateral_min_x, mouth_min_x - mouth_w * 0.18) * u_x + (lower_y + chin_margin * 0.5) * u_y
+    chin_right = nose + min(lateral_max_x, mouth_max_x + mouth_w * 0.18) * u_x + (lower_y + chin_margin * 0.5) * u_y
+    chin_center = nose + float(np.clip(mouth_center_x, lateral_min_x, lateral_max_x)) * u_x + (y_chin + chin_margin) * u_y
 
-    poly_points = [mouth_pts, np.stack([upper_left, upper_right, mid_left, mid_right, chin_center], axis=0)]
+    poly_points = [
+        mouth_pts,
+        np.stack([upper_left, upper_right, mid_left, mid_right, chin_left, chin_right, chin_center], axis=0),
+    ]
     if selected_jaw:
         poly_points.append(np.stack(selected_jaw, axis=0))
     all_pts = np.concatenate(poly_points, axis=0)
@@ -265,8 +283,10 @@ def build_mouth_jaw_masks(
     lip_soft = cv2.GaussianBlur(lip_u8.astype(np.float32) / 255.0, (lip_blur_k, lip_blur_k), lip_sigma)
     soft_mask = np.maximum(soft_mask, lip_soft)
 
-    # Strictly zero out pixels outside the valid warped region and outside the upper-face cutoff.
-    soft_mask = np.clip(soft_mask * valid_soft, 0.0, 1.0)
+    # Strictly zero out pixels outside the valid warped region, inner face contour, and lateral mouth-chin band.
+    face_inner_soft_k = _odd_ksize(face_width * 0.05, minimum=3)
+    face_inner_soft = cv2.GaussianBlur(face_inner_u8.astype(np.float32) / 255.0, (face_inner_soft_k, face_inner_soft_k), 0.0)
+    soft_mask = np.clip(soft_mask * valid_soft * face_inner_soft, 0.0, 1.0)
     # Zero out negligible feather tail (< 1/255) so pixels outside the mouth region are bit-exact original.
     soft_mask[soft_mask < (1.0 / 255.0)] = 0.0
 
@@ -407,3 +427,73 @@ def paste_back_frame(
     zero_region = soft_mask == 0.0
     out[zero_region] = source_rgb[zero_region]
     return out
+
+
+def loop_frames_pingpong(frames: np.ndarray, target_count: int) -> np.ndarray:
+    """Slice or ping-pong loop native video frames to target_count without temporal resampling."""
+    if target_count <= 0:
+        return frames[:0]
+    n = len(frames)
+    if n == 0:
+        raise ValueError("frames must be non-empty")
+    if target_count <= n:
+        return frames[:target_count]
+    num_loops = math.ceil(target_count / n)
+    chunks = [frames if (i % 2 == 0) else frames[::-1] for i in range(num_loops)]
+    return np.concatenate(chunks, axis=0)[:target_count]
+
+
+def map_native_to_inferred_indices(
+    native_count: int,
+    native_fps: float,
+    inferred_count: int,
+    inferred_fps: float = 25.0,
+) -> list[int]:
+    """Map each native-FPS frame timestamp t_k = k / native_fps to the nearest inferred 25-FPS mouth crop."""
+    if native_count <= 0 or inferred_count <= 0:
+        return []
+    if native_fps <= 0 or inferred_fps <= 0:
+        raise ValueError("FPS values must be positive")
+    indices: list[int] = []
+    for k in range(native_count):
+        t_sec = k / float(native_fps)
+        j = int(math.floor(t_sec * float(inferred_fps) + 0.5))
+        indices.append(min(inferred_count - 1, max(0, j)))
+    return indices
+
+
+def restore_onto_native_frames(
+    inferred_faces_rgb: Sequence[np.ndarray],
+    native_frames: np.ndarray,
+    native_landmarks: Sequence[np.ndarray | None],
+    native_affine_matrices: Sequence[np.ndarray],
+    *,
+    native_fps: float,
+    inferred_fps: float = 25.0,
+    stats: PasteBackStats | None = None,
+) -> np.ndarray:
+    """Paste 25-FPS canonical inferred mouth crops directly onto unresampled native-FPS frames.
+
+    Eliminates the 24 -> 25 -> 24 FPS round-trip resampling phase shift so non-mouth regions
+    (eye blinks, hair, background) remain 100% frame-for-frame bit-exact with the source video.
+    """
+    mapped = map_native_to_inferred_indices(
+        len(native_frames),
+        native_fps=native_fps,
+        inferred_count=len(inferred_faces_rgb),
+        inferred_fps=inferred_fps,
+    )
+    out_frames: list[np.ndarray] = []
+    for k, j in enumerate(mapped):
+        lmk = native_landmarks[k] if k < len(native_landmarks) else None
+        mat = native_affine_matrices[k]
+        out_frames.append(
+            paste_back_frame(
+                native_frames[k],
+                inferred_faces_rgb[j],
+                mat,
+                lmk,
+                stats=stats,
+            )
+        )
+    return np.stack(out_frames, axis=0)

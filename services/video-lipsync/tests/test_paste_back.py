@@ -17,7 +17,10 @@ from video_lipsync.paste_back import (
     PasteBackStats,
     build_mouth_jaw_masks,
     estimate_yaw_asymmetry,
+    loop_frames_pingpong,
+    map_native_to_inferred_indices,
     paste_back_frame,
+    restore_onto_native_frames,
     smooth_landmarks_sequence,
 )
 
@@ -215,3 +218,70 @@ def test_seamless_pipeline_does_not_override_diffusers_init_signature():
     method_names = {n.name for n in cls_nodes[0].body if isinstance(n, ast.FunctionDef)}
     assert "__init__" not in method_names
     assert {"affine_transform_video", "loop_video", "restore_video"} <= method_names
+
+
+def test_15deg_yaw_excludes_outer_cheek_beyond_mouth_corners():
+    """On a ~15-deg head turn exposing the broad outer cheek, soft_mask must stay 0 on outer cheek."""
+    src = _make_textured_frame(512, 512)
+    # Turn head left (nose_shift_x = -22 -> character's left cheek on right side x=295..335 is exposed)
+    lmk_turn = _make_synthetic_landmarks(cx=256.0, cy=256.0, face_w=160.0, face_h=200.0, nose_shift_x=-22.0)
+    soft_mask, _, _ = build_mouth_jaw_masks(src.shape[:2], lmk_turn)
+
+    mouth_pts = lmk_turn[list(MOUTH_INDICES)]
+    mouth_right_x = float(np.max(mouth_pts[:, 0]))
+    mouth_w = float(np.max(mouth_pts[:, 0]) - np.min(mouth_pts[:, 0]))
+    # Outer left cheek band (beyond mouth_right_x + 0.65 * mouth_w, inside jaw x ~ 336) must be strictly 0.0
+    outer_cheek_x = int(math.ceil(mouth_right_x + 0.68 * mouth_w))
+    assert outer_cheek_x < 330
+    assert float(np.max(soft_mask[270:345, outer_cheek_x:336])) == 0.0
+
+    # Corrupt outer cheek in generated crop with dark muddy brown; output cheek must stay bit-exact source
+    gen = src.copy()
+    gen[265:350, outer_cheek_x:340, :] = np.array([65, 58, 52], dtype=np.uint8)
+    identity_affine = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+    out = paste_back_frame(src, gen, identity_affine, lmk_turn)
+    assert np.array_equal(out[265:350, outer_cheek_x:340, :], src[265:350, outer_cheek_x:340, :])
+
+
+def test_restore_onto_native_24fps_preserves_eye_blink_phase_bit_exact():
+    """Mapping 25-FPS mouth crops directly onto 24-FPS native frames eliminates 24->25->24 blink shift."""
+    native_count = 48  # 2.0s @ 24 FPS
+    inferred_count = 50  # 2.0s @ 25 FPS
+    base_frame = _make_textured_frame(256, 256)
+    lmk = _make_synthetic_landmarks(cx=128.0, cy=128.0, face_w=96.0, face_h=120.0)
+    identity_affine = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+
+    native_frames = np.stack([base_frame.copy() for _ in range(native_count)], axis=0)
+    # Stamp distinct single-frame eye blinks on frame 17 and frame 42
+    native_frames[17, 70:92, 90:166, :] = 12
+    native_frames[42, 70:92, 90:166, :] = 19
+
+    inferred_faces = []
+    for j in range(inferred_count):
+        crop = base_frame.copy()
+        # Simulate mouth animation at 25 FPS
+        cv2.ellipse(crop, (128, 156), (14, 4 + (j % 6)), 0, 0, 360, (170, 68, 72), -1)
+        inferred_faces.append(crop)
+
+    mapped = map_native_to_inferred_indices(native_count, 24.0, inferred_count, 25.0)
+    assert len(mapped) == native_count
+    assert mapped[0] == 0 and mapped[-1] in (48, 49)
+
+    stats = PasteBackStats()
+    restored = restore_onto_native_frames(
+        inferred_faces,
+        native_frames,
+        [lmk for _ in range(native_count)],
+        [identity_affine for _ in range(native_count)],
+        native_fps=24.0,
+        inferred_fps=25.0,
+        stats=stats,
+    )
+    assert restored.shape == native_frames.shape
+    assert stats.total_frames == native_count
+    # Eye region across ALL 48 frames (including blink frames 17 & 42 and neighbors 16, 18, 41, 43) is bit-exact!
+    assert np.array_equal(restored[:, :115, :, :], native_frames[:, :115, :, :])
+    # Ping-pong helper preserves exact frame count without resampling
+    looped = loop_frames_pingpong(native_frames[:10], 25)
+    assert len(looped) == 25
+    assert np.array_equal(looped[10], native_frames[9])
