@@ -20,15 +20,35 @@ import (
 type Renderer struct{ Inventory, Artifacts, Work string }
 
 func probe(ctx context.Context, path string) (map[string]any, int, error) {
-	raw, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=width,height,avg_frame_rate,nb_read_frames,duration", "-of", "json", path).Output()
+	raw, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=codec_type,width,height,avg_frame_rate,nb_read_frames,duration,sample_rate,channels", "-of", "json", path).Output()
 	if err != nil {
 		return nil, 0, err
 	}
+	return parseProbe(raw)
+}
+
+func parseProbe(raw []byte) (map[string]any, int, error) {
 	var data struct{ Streams []map[string]any }
-	if json.Unmarshal(raw, &data) != nil || len(data.Streams) != 1 {
+	if json.Unmarshal(raw, &data) != nil {
+		return nil, 0, errors.New("invalid media probe")
+	}
+	var s map[string]any
+	audio := make([]map[string]any, 0)
+	for _, stream := range data.Streams {
+		switch stream["codec_type"] {
+		case "video":
+			if s == nil {
+				s = stream
+			}
+		case "audio":
+			delete(stream, "avg_frame_rate")
+			audio = append(audio, stream)
+		}
+	}
+	if s == nil {
 		return nil, 0, errors.New("missing video stream")
 	}
-	s := data.Streams[0]
+	s["audio_streams"] = audio
 	n, err := strconv.Atoi(fmt.Sprint(s["nb_read_frames"]))
 	if err != nil || n < 1 {
 		return nil, 0, errors.New("no decoded frames")

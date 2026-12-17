@@ -19,3 +19,24 @@ func TestWindowEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestProbeSeparatesVideoAndAudio(t *testing.T) {
+	raw := []byte(`{"streams":[{"codec_type":"audio","nb_read_frames":"142","channels":2,"sample_rate":"48000","duration":"3.029333"},{"codec_type":"video","nb_read_frames":"73","duration":"3.041667","width":720},{"codec_type":"video","nb_read_frames":"1"}]}`)
+	v, n, err := parseProbe(raw)
+	if err != nil || n != 73 || v["duration"] != "3.041667" || v["width"] != float64(720) {
+		t.Fatal(v, n, err)
+	}
+	a := v["audio_streams"].([]map[string]any)
+	if len(a) != 1 || a[0]["sample_rate"] != "48000" || a[0]["duration"] != "3.029333" || a[0]["channels"] != float64(2) {
+		t.Fatal(a)
+	}
+	v, _, err = parseProbe([]byte(`{"streams":[{"codec_type":"video","nb_read_frames":"1"}]}`))
+	if err != nil || len(v["audio_streams"].([]map[string]any)) != 0 {
+		t.Fatal(v, err)
+	}
+	for _, bad := range []string{`{}`, `{"streams":[{"codec_type":"audio","nb_read_frames":"142"}]}`, `{"streams":[{"codec_type":"video","nb_read_frames":"0"}]}`} {
+		if _, _, err := parseProbe([]byte(bad)); err == nil {
+			t.Fatal(bad)
+		}
+	}
+}
