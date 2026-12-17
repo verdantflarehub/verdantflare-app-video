@@ -119,7 +119,12 @@ func (c *HTTPClient) TelaOutputPart(project, id string, index int) (map[string]a
 	}
 	defer root.Close()
 	dir := filepath.Join("artifacts", id)
-	raw, err := root.ReadFile(filepath.Join(dir, "metadata.json"))
+	meta, err := root.Open(filepath.Join(dir, "metadata.json"))
+	if err != nil {
+		return nil, err
+	}
+	defer meta.Close()
+	raw, err := io.ReadAll(io.LimitReader(meta, 65536))
 	var m artifactMetadata
 	if err != nil || json.Unmarshal(raw, &m) != nil || m.ArtifactID != id || m.ProjectID != project || m.Operation != "tela.output" || m.Filename != "output.mp4" || m.MediaType != "video/mp4" || m.Size <= 0 || index > (m.Size-1)/block {
 		return nil, errMotionDigest
