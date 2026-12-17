@@ -73,6 +73,19 @@ func TestTelaAdmission(t *testing.T) {
 			t.Fatalf("unbound list %d %s", got.Code, got.Body.String())
 		}
 	}
+	s.TelaValidationProject = "prj"
+	s.ProjectACL = nil
+	post(503, "PROJECT_UNAVAILABLE")
+	s.ProjectACL = denyTelaProject{}
+	if got := do(s, "GET", "/api/v1/tasks", "", hdr); got.Code != 403 {
+		t.Fatal(got.Code)
+	}
+	s.ProjectACL = allowProject{}
+	if got := do(s, "GET", "/api/v1/tasks?project_id=other", "", hdr); got.Code != 200 || !strings.Contains(got.Body.String(), original.TaskID) {
+		t.Fatal(got.Code)
+	}
+	post(200, "tela.render")
+	s.TelaValidationProject = "other"
 	hdr["X-Project-Id"] = "prj"
 	s.ProjectACL = denyTelaProject{}
 	if got := do(s, "GET", "/api/v1/tasks", "", hdr); got.Code != 403 {

@@ -241,6 +241,7 @@ func (v *AppProjectVerifier) VerifyProject(ctx context.Context, userID, orgID, p
 
 // Server is the HTTP handler of one operator control plane.
 type Server struct {
+	TelaValidationProject   string
 	MotionValidationProject string
 	Profile                 Profile
 	Ledger                  TaskLedger
@@ -280,6 +281,9 @@ func (s *Server) principalOf(r *http.Request) (principal, bool) {
 		OrgID:     strings.TrimSpace(r.Header.Get("X-Organization-Id")),
 		ProjectID: strings.TrimSpace(r.Header.Get("X-Project-Id")),
 		CanManage: bearer || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-App-Manage")), "true"),
+	}
+	if s.Profile.AppID == "tela" && p.ProjectID == "" && strings.HasPrefix(r.URL.Path, "/api/v1/") {
+		p.ProjectID = s.TelaValidationProject
 	}
 	return p, p.UserID != "" && p.OrgID != ""
 }
@@ -668,6 +672,9 @@ func (s *Server) validateInputs(ctx context.Context, p principal, toolName strin
 	}
 	if p.ProjectID != "" && p.ProjectID != projectID {
 		return ToolSpec{}, "", nil, "", http.StatusForbidden, errors.New("PERMISSION_DENIED: project mismatch")
+	}
+	if s.Profile.AppID == "tela" && s.ProjectACL == nil {
+		return ToolSpec{}, "", nil, "", http.StatusServiceUnavailable, errors.New("PROJECT_UNAVAILABLE: project verifier unavailable")
 	}
 	if len(tool.InputKinds) > 0 && (s.ProjectACL == nil || s.VerifyInput == nil) {
 		return ToolSpec{}, "", nil, "", http.StatusServiceUnavailable, errors.New("PROJECT_UNAVAILABLE: input verifier unavailable")
