@@ -19,10 +19,28 @@ from ..media_validation import validate_reference_media
 from ..channel_errors import ChannelError, check_response, channel_error
 
 HAPPY_WAN_LIMITS = {"images": 50, "videos": 10, "audios": 10}
+KLING_PREVIEW = "kling_4_5_preview"
 MODELS = {"grok_video_v15_lite": (2, 15), "seedance_2_5": (4, 15), "magi_2": (2, 30), "happy_wan": (2, 45), "wan3_0": (2, 15),
-          "seedance_2_5_draft": (4, 15), "minimax_h3": (4, 15)}
+          "seedance_2_5_draft": (4, 15), "minimax_h3": (4, 15), KLING_PREVIEW: (3, 45)}
 RATIOS = {"16:9", "9:16", "4:3", "3:4", "1:1"}
+DEFAULT_RESOLUTIONS = {"magi_2": "1080p", "seedance_2_5_draft": "480p", "minimax_h3": "2K", KLING_PREVIEW: "1080p"}
 
+
+def ratios(model):
+    if model in {"magi_2", "happy_wan", "seedance_2_5", "seedance_2_5_draft", "minimax_h3", KLING_PREVIEW}:
+        return RATIOS | {"21:9"}
+    return RATIOS
+
+
+def resolutions(model):
+    return {
+        "magi_2": ("1080p",),
+        "happy_wan": ("480p", "720p", "1080p"),
+        KLING_PREVIEW: ("480p", "1080p"),
+        "seedance_2_5_draft": ("480p",),
+        "minimax_h3": ("2K",),
+        "seedance_2_5": ("480p", "720p", "1080p"),
+    }.get(model, ("480p", "720p"))
 
 
 class HiggsfieldAdapter(MembershipAccess):
@@ -51,13 +69,15 @@ class HiggsfieldAdapter(MembershipAccess):
         return [{"route": "higgsfield", "provider": "higgsfield", "model": model,
                  "enabled": self.enabled, "configured": self.configured(), "readiness": "not_checked",
                  "limit_scope": "adapter", "duration_seconds": {"minimum": bounds[0], "maximum": bounds[1]},
-                 "resolutions": (["1080p"] if model == "magi_2" else ["480p"] if model == "seedance_2_5_draft" else ["2K"] if model == "minimax_h3" else ["480p", "720p", "1080p"] if model in {"happy_wan", "seedance_2_5"} else ["480p", "720p"]),
-                 "aspect_ratios": sorted(RATIOS | ({"21:9"} if model in {"magi_2", "happy_wan", "seedance_2_5", "seedance_2_5_draft", "minimax_h3"} else set())),
-                 "modes": (["reference_to_video"] if model == "seedance_2_5_draft" else
+                 "resolutions": list(resolutions(model)),
+                 "aspect_ratios": sorted(ratios(model)),
+                 "modes": (["text_to_video", "image_to_video", "first_last_frame_to_video"] if model == KLING_PREVIEW else
+                           ["reference_to_video"] if model == "seedance_2_5_draft" else
                            ["text_to_video", "image_to_video", "first_last_frame_to_video", "reference_to_video"] if model == "minimax_h3" else
                            ["text_to_video", "reference_to_video"] if model in {"magi_2", "happy_wan", "wan3_0", "seedance_2_5"} else
                            ["text_to_video"]),
-                 "reference_limits": (dict(HAPPY_WAN_LIMITS) if model == "happy_wan" else
+                 "reference_limits": ({"images": 2, "videos": 0, "audios": 0} if model == KLING_PREVIEW else
+                                      dict(HAPPY_WAN_LIMITS) if model == "happy_wan" else
                                       {"images": 9, "videos": 3, "audios": 0} if model == "minimax_h3" else
                                       {"images": 4, "videos": 1, "audios": 0} if model in {"magi_2", "wan3_0", "seedance_2_5", "seedance_2_5_draft"} else None),
                  "poll": True, "cancel": False, "callback": False, "verification_status": "not_recorded"}
@@ -86,8 +106,8 @@ class HiggsfieldAdapter(MembershipAccess):
         if any(not isinstance(v, list) for v in refs.values()):
             raise ValueError("unsupported_references")
         mixed = model in {"magi_2", "happy_wan", "wan3_0", "seedance_2_5", "seedance_2_5_draft", "minimax_h3"}
-        frame_capable = model == "minimax_h3"
-        max_images = 9 if model == "minimax_h3" else (4 if mixed else 1)
+        frame_capable = model in {"minimax_h3", KLING_PREVIEW}
+        max_images = 9 if model == "minimax_h3" else (4 if mixed else 2 if frame_capable else 1)
         max_videos = 3 if model == "minimax_h3" else (1 if mixed else 0)
         limits = HAPPY_WAN_LIMITS if model == "happy_wan" else {
             "images": max_images, "videos": max_videos, "audios": 0}
@@ -139,21 +159,21 @@ class HiggsfieldAdapter(MembershipAccess):
         if mode is not None and mode != resolved_mode:
             raise ValueError("mode_reference_mismatch")
         if source and aspect_ratio is None:
-            aspect_ratio = next((ratio for ratio in sorted(RATIOS) if
+            aspect_ratio = next((ratio for ratio in sorted(ratios(model)) if
                 abs(source["width"] * int(ratio.split(":")[1]) - source["height"] * int(ratio.split(":")[0])) <=
                 max(map(int, ratio.split(":")))), None)
             if aspect_ratio is None:
                 raise ValueError("unsupported_source_aspect_ratio")
         aspect_ratio = aspect_ratio or "16:9"
-        if aspect_ratio not in RATIOS | ({"21:9"} if model in {"magi_2", "happy_wan", "seedance_2_5", "seedance_2_5_draft", "minimax_h3"} else set()):
+        if aspect_ratio not in ratios(model):
             raise ValueError("unsupported_aspect_ratio")
         for frame_info in (source, end_source):
             if frame_info:
                 a, b = map(int, aspect_ratio.split(":"))
                 if abs(frame_info["width"] * b - frame_info["height"] * a) > max(a, b):
                     raise ValueError("aspect_ratio_conflict")
-        resolution = resolution or ("1080p" if model == "magi_2" else "480p" if model == "seedance_2_5_draft" else "2K" if model == "minimax_h3" else "720p")
-        allowed_resolutions = {"1080p"} if model == "magi_2" else {"480p"} if model == "seedance_2_5_draft" else {"2K"} if model == "minimax_h3" else {"480p", "720p", "1080p"} if model in {"happy_wan", "seedance_2_5"} else {"480p", "720p"}
+        resolution = resolution or DEFAULT_RESOLUTIONS.get(model, "720p")
+        allowed_resolutions = resolutions(model)
         if resolution not in allowed_resolutions:
             raise ValueError("unsupported_resolution")
         value = dict(project_id=project_id, model=model, prompt=prompt, duration_seconds=duration_seconds,

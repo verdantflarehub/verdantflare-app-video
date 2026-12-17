@@ -512,6 +512,38 @@ class HiggsfieldTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
 
+    def test_kling_preview_frames_and_duration(self):
+        import io
+        from PIL import Image
+        from app.dashboard import Submission
+        adapter = self.executor.higgsfield
+        args = dict(project_id=PROJECT, model="kling_4_5_preview", prompt="turn", duration_seconds=45,
+                    aspect_ratio=None, references={})
+        form = dict(args, route="higgsfield", idempotency_key="one")
+        Submission(**form)
+        req, _ = adapter.normalize(**args)
+        self.assertEqual((req["mode"], req["resolution"]), ("text_to_video", "1080p"))
+        frames = []
+        for purpose, color in (("first_frame", "blue"), ("last_frame", "green")):
+            buf = io.BytesIO()
+            Image.new("RGB", (560, 240), color).save(buf, format="PNG")
+            asset = self.executor.artifacts.create_from_chunks(project_id=PROJECT, operation="import",
+                filename=purpose + ".png", media_type="image/png", chunks=[buf.getvalue()])
+            frames.append({"artifact_id": asset.artifact_id, "purpose": purpose})
+        start, _ = adapter.normalize(**dict(args, references={"images": frames[:1]}, duration_seconds=3))
+        self.assertEqual((start["mode"], start["aspect_ratio"]), ("image_to_video", "21:9"))
+        both, _ = adapter.normalize(**dict(args, references={"images": frames[::-1]}, resolution="480p"))
+        payload = adapter.generation_payload(both)
+        self.assertEqual(payload["mode"], "first_last_frame_to_video")
+        self.assertEqual(payload["source"], adapter.generation_payload(start)["source"])
+        self.assertNotEqual(payload["end_source"], payload["source"])
+        for overrides in (dict(duration_seconds=2), dict(duration_seconds=46), dict(resolution="720p"),
+                          dict(mode="reference_to_video"), dict(references={"videos": [frames[0]]}),
+                          dict(references={"images": frames[1:]}), dict(references={"images": [frames[0]]*2}),
+                          dict(references={"images": frames}, aspect_ratio="9:16")):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                adapter.normalize(**dict(args, **overrides))
+
     def test_minimax_h3_modes_frames_and_mcp_schema(self):
         from PIL import Image
         import io
