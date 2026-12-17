@@ -50,7 +50,9 @@ class MembershipAccess:
     def reference_source(self, project_id, artifact_id, kind):
         asset = self.executor.artifacts.get(artifact_id, project_id)
         allowed = {"image/png": "png", "image/jpeg": "jpeg", "image/webp": "webp"} if kind == "image" else {"video/mp4": "mp4"}
-        if asset.media_type not in allowed or not 0 < asset.size <= (10 if kind == "image" else 128) * 1024 * 1024:
+        if kind == "audio":
+            allowed = {"audio/wav": "wav", "audio/mpeg": "mp3"}
+        if asset.media_type not in allowed or not 0 < asset.size <= (10 if kind in {"image", "audio"} else 128) * 1024 * 1024:
             raise ValueError("unsupported_reference_media")
         path = self.executor.artifacts.content_path(asset)
         if path.stat().st_size != asset.size:

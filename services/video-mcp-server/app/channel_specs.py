@@ -59,7 +59,25 @@ def reference_limits(route, model):
         if model in {'happy_wan', 'magi_2'}:
             from .providers.higgsfield import MODELS
             value['duration_seconds'] = {'videos': {'minimum': 2, 'maximum': MODELS[model][1]}}
-        if model == 'minimax_h3':
+        if model == 'happy_wan':
+            from .providers.higgsfield import HAPPY_WAN_LIMITS
+            limits = dict(HAPPY_WAN_LIMITS, total=sum(HAPPY_WAN_LIMITS.values()))
+            value['duration_seconds']['audios'] = {'minimum': 2, 'maximum': 15}
+            value.update(**limits, minimum_total=0,
+                max_bytes={'images': 10 * mib, 'videos': 128 * mib, 'audios': 10 * mib},
+                formats={'images': ['PNG', 'JPEG', 'WebP'], 'videos': ['MP4'], 'audios': ['WAV/PCM', 'MP3']},
+                by_mode={'reference_to_video': dict(limits, minimum_total=1),
+                         'text_to_video': {'images': 0, 'videos': 0, 'audios': 0, 'total': 0}})
+        elif model == 'kling_4_5_preview':
+            value.update(images=2, videos=0, audios=0, total=2, minimum_total=0,
+                max_bytes={'images': 10 * mib, 'videos': 0, 'audios': 0},
+                formats={'images': ['PNG', 'JPEG', 'WebP'], 'videos': [], 'audios': []},
+                by_mode={
+                    'text_to_video': {'images': 0, 'videos': 0, 'audios': 0, 'total': 0},
+                    'image_to_video': {'images': 1, 'videos': 0, 'audios': 0, 'total': 1, 'minimum_total': 1},
+                    'first_last_frame_to_video': {'images': 2, 'videos': 0, 'audios': 0, 'total': 2, 'minimum_total': 2},
+                })
+        elif model == 'minimax_h3':
             value.update(images=9, videos=3, audios=0, total=12, minimum_total=0,
                 max_bytes={'images': 10 * mib, 'videos': 128 * mib, 'audios': 0},
                 formats={'images': ['PNG', 'JPEG', 'WebP'], 'videos': ['MP4'], 'audios': []},
@@ -70,7 +88,7 @@ def reference_limits(route, model):
                     'reference_to_video': {'images': 9, 'videos': 3, 'audios': 0, 'total': 12, 'minimum_total': 1},
                 })
         else:
-            mixed = model in {'magi_2', 'happy_wan', 'wan3_0', 'seedance_2_5', 'seedance_2_5_draft'}
+            mixed = model in {'magi_2', 'wan3_0', 'seedance_2_5', 'seedance_2_5_draft'}
             value.update(images=4 if mixed else 0, videos=1 if mixed else 0, audios=0, total=5 if mixed else 0,
                 minimum_total=1 if model == 'seedance_2_5_draft' else 0,
                 max_bytes={'images': 10 * mib if mixed else 0, 'videos': 128 * mib if mixed else 0, 'audios': 0},
@@ -79,7 +97,7 @@ def reference_limits(route, model):
             if mixed:
                 value['by_mode'] = {'reference_to_video': {'images': 4, 'videos': 1, 'audios': 0,
                                                           'total': 5, 'minimum_total': 1}}
-                if model in {'magi_2', 'happy_wan', 'wan3_0', 'seedance_2_5'}:
+                if model in {'magi_2', 'wan3_0', 'seedance_2_5'}:
                     value['by_mode']['text_to_video'] = {'images': 0, 'videos': 0, 'audios': 0, 'total': 0}
     return value
 
@@ -125,7 +143,7 @@ def effective_route(template, declaration, entry):
         kind: {'type': 'array', 'maxItems': limits[kind]} for kind in ('images', 'videos', 'audios')}}
     value['channel_parameter_schema'] = channel_schema
     value['parameter_schema'] = {'type': 'object', 'properties': effective}
-    value['defaults'] = {'resolution': '480p' if model == 'seedance_2_5_draft' else '2K' if model == 'minimax_h3' else '720p'}
+    value['defaults'] = {'resolution': '720p'}
     if route == 'google-flow':
         from .providers.google_flow import MODEL_SPECS
         value['defaults'] = {'aspect_ratio': '16:9'}
@@ -133,8 +151,8 @@ def effective_route(template, declaration, entry):
     elif route in {'google', 'grok'}:
         value['defaults']['by_mode'] = {'text_to_video': {'aspect_ratio': '16:9'}}
     elif route == 'higgsfield':
-        if model == 'magi_2':
-            value['defaults']['resolution'] = '1080p'
+        from .providers.higgsfield import DEFAULT_RESOLUTIONS
+        value['defaults']['resolution'] = DEFAULT_RESOLUTIONS.get(model, '720p')
         value['defaults']['aspect_ratio'] = '16:9'
     elif route == 'fal':
         value['defaults']['mode'] = 'reference_to_video'
