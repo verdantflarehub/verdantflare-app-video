@@ -23,7 +23,7 @@ export interface StudioAppSDK {
   navigation?: {
     get?: () => string | { path?: string; subPath?: string }
     subscribe?: (cb: (next: unknown) => void) => (() => void) | void
-    request?: (input: { target: 'app'; path: string; replace?: boolean }) => Promise<unknown> | void
+    request?: (input: { target: 'app' | 'appcenter'; path: string; replace?: boolean }) => Promise<unknown> | void
   }
   contentPreferences?: {
     get?: () => { showNsfw?: boolean; includeNsfw?: boolean } | unknown
