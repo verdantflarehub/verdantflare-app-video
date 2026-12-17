@@ -106,6 +106,7 @@ const detailTaskId = ref<string | null>(null)
 const detailTask = ref<Task | null>(null)
 const detailLoading = ref(false)
 const detailError = ref('')
+const detailCrumb = computed(() => detailTask.value?.title || (detailLoading.value ? '加载中' : detailError.value ? '未找到任务' : '视频任务'))
 const detailVideoUrl = ref('')
 const detailVideoLoading = ref(false)
 const detailVideoError = ref('')
@@ -517,6 +518,7 @@ async function openTaskById(taskId: string, pushNav = true) {
     void loadTaskDetailMedia(detail, rev)
   } catch (cause) {
     if (rev !== detailRevision) return
+    detailTask.value = null
     detailError.value = cause instanceof Error ? cause.message : '任务详情读取失败'
   } finally {
     if (rev === detailRevision) {
@@ -815,7 +817,20 @@ onBeforeUnmount(() => {
   <div ref="rootRef" class="video-app-shell">
     <header v-if="!isWujie" class="site-header"><div class="nav"><a class="brand" href="#"><span class="brand-mark" /><span>VerdantFlare</span><span class="brand-tag">VIDEO MCP</span></a><div class="nav-actions"><span class="pill-badge">{{ connected ? '已连接' : '等待连接' }}</span><button class="button" @click="token ? clearToken() : undefined">{{ token ? '清除 Token' : '未配置 Token' }}</button></div></div></header>
     <div class="workspace">
-      <nav v-if="isWujie" class="wujie-tab-bar" role="tablist" aria-label="业务页签">
+      <div v-if="isWujie && detailTaskId" class="video-detail-heading">
+        <nav aria-label="面包屑" class="video-crumbs">
+          <button type="button" @click="appSDK?.navigation?.request?.({ target: 'appcenter', path: '/' })">应用中心</button>
+          <span aria-hidden="true">/</span>
+          <button type="button" @click="closeTaskDetail()">Video MCP</button>
+          <span aria-hidden="true">/</span>
+          <button type="button" @click="closeTaskDetail()">任务</button>
+          <span aria-hidden="true">/</span>
+          <span aria-current="page" :title="detailCrumb">{{ detailCrumb }}</span>
+        </nav>
+        <h1>Video MCP</h1>
+        <p>视频任务、模型与 MCP 服务工作台</p>
+      </div>
+      <nav v-else-if="isWujie" class="wujie-tab-bar" role="tablist" aria-label="业务页签">
         <button v-for="item in ([['tasks','任务'],['models','模型'],['mcp','MCP']] as const)" :key="item[0]" type="button" role="tab" class="wujie-tab-btn" :class="{ active: active === item[0] }" :aria-selected="active === item[0] ? 'true' : 'false'" @click="selectTab(item[0])">{{ item[1] }}</button>
       </nav>
       <aside v-else class="workspace-nav" aria-label="业务导航"><p>WORKSPACE</p><button v-for="item in ([['tasks','01 / TASKS'],['models','02 / MODELS'],['mcp','03 / MCP']] as const)" :key="item[0]" class="nav-link" :class="{ selected: active === item[0] }" @click="selectTab(item[0])">{{ item[1] }}</button></aside>
@@ -1003,6 +1018,13 @@ onBeforeUnmount(() => {
 <style scoped>
 .token-form { display:flex; gap:12px; max-width:560px; margin-top:24px }
 .token-form input { flex:1; min-width:0; border:1px solid var(--line); border-radius:8px; padding:10px 12px; background:var(--subtle); color:var(--ink) }
+.video-detail-heading { margin-bottom:16px }
+.video-detail-heading h1 { margin:6px 0 0; font-size:24px; line-height:1.35 }
+.video-detail-heading p { margin:4px 0 0; font-size:13px; color:var(--muted) }
+.video-crumbs { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 8px; font-size:13px; color:var(--muted) }
+.video-crumbs button { padding:0; background:none; border:0; font:inherit; color:inherit; cursor:pointer }
+.video-crumbs button:hover, .video-crumbs button:focus-visible { color:var(--green); text-decoration:underline }
+.video-crumbs [aria-current] { color:var(--ink); overflow-wrap:anywhere; min-width:0 }
 .wujie-tab-bar { display:flex; align-items:center; gap:24px; margin:0 0 14px; padding:0; border-bottom:1px solid var(--line) }
 .wujie-tab-btn { appearance:none; background:none; border:0; border-bottom:2px solid transparent; padding:8px 4px 12px; font-size:14px; font-weight:500; color:var(--muted); cursor:pointer; transition:color 0.15s ease,border-color 0.15s ease }
 .wujie-tab-btn:hover { color:var(--paper,var(--ink)) }
