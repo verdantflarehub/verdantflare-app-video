@@ -106,3 +106,36 @@ func (c *HTTPClient) collectMotionFile(ctx context.Context, w Workload, project,
 	}
 	return meta, nil
 }
+
+// TelaOutputPart accepts only the immutable output referenced by an authorized task.
+func (c *HTTPClient) TelaOutputPart(project, id string, index int) (map[string]any, error) {
+	const block = 384 * 1024
+	if project == "" || !projectArtifactID.MatchString(id) || index < 0 {
+		return nil, errMotionDigest
+	}
+	root, err := os.OpenRoot(c.artifactRoot())
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	dir := filepath.Join("artifacts", id)
+	raw, err := root.ReadFile(filepath.Join(dir, "metadata.json"))
+	var m artifactMetadata
+	if err != nil || json.Unmarshal(raw, &m) != nil || m.ArtifactID != id || m.ProjectID != project || m.Operation != "tela.output" || m.Filename != "output.mp4" || m.MediaType != "video/mp4" || m.Size <= 0 || index > (m.Size-1)/block {
+		return nil, errMotionDigest
+	}
+	f, err := root.Open(filepath.Join(dir, m.Filename))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(m.Size) {
+		return nil, errMotionDigest
+	}
+	data := make([]byte, min(block, m.Size-index*block))
+	if _, err = f.ReadAt(data, int64(index*block)); err != nil {
+		return nil, err
+	}
+	return map[string]any{"data": data, "size": m.Size, "sha256": m.SHA256}, nil
+}

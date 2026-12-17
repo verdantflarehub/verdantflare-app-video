@@ -81,13 +81,80 @@ const url = (id) =>
   (profile.artifactBase || "/video/artifacts/") +
   encodeURIComponent(id) +
   "/content";
-function video(id, controls = false) {
+const loading = new Map();
+async function readMovie(taskId) {
+  let bytes, hash, offset = 0;
+  for (let part = 0; ; part++) {
+    const chunk = await api("tasks/" + encodeURIComponent(taskId) + "/content/" + part);
+    if (!bytes) {
+      if (!Number.isSafeInteger(chunk.size) || chunk.size <= 0 || chunk.size > 128 * 1024 * 1024)
+        throw Error("成片大小超出预览范围");
+      bytes = new Uint8Array(chunk.size);
+      hash = chunk.sha256;
+    }
+    if (chunk.size !== bytes.length || hash !== chunk.sha256 || !chunk.data)
+      throw Error("成片分段不一致");
+    const raw = atob(chunk.data);
+    if (offset + raw.length > bytes.length) throw Error("成片长度不一致");
+    for (let j = 0; j < raw.length; j++) bytes[offset++] = raw.charCodeAt(j);
+    if (offset === bytes.length) break;
+  }
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  if (Array.from(digest, x => x.toString(16).padStart(2, "0")).join("") !== hash)
+    throw Error("成片校验失败");
+  return new Blob([bytes], { type: "video/mp4" });
+}
+const urls = new Map();
+function releaseMovies() {
+  for (const [node, src] of urls) {
+    if (!node.isConnected) {
+      URL.revokeObjectURL(src);
+      urls.delete(node);
+    }
+  }
+}
+new MutationObserver(releaseMovies).observe(document.body, {childList: true, subtree: true});
+window.addEventListener("pagehide", () => {
+  for (const src of urls.values()) URL.revokeObjectURL(src);
+  urls.clear();
+});
+async function showMovie(v, taskId) {
+  try {
+    if (!loading.has(taskId))
+      loading.set(taskId, readMovie(taskId).finally(() => loading.delete(taskId)));
+    const blob = await loading.get(taskId);
+    if (!v.isConnected) return;
+    const src = URL.createObjectURL(blob);
+    urls.set(v, src);
+    v.src = src;
+    if (v.controls) {
+      $("download").href = src;
+      $("download").download = "Tela-" + taskId + ".mp4";
+      $("download").hidden = false;
+    }
+  } catch (e) {
+    if (v.isConnected && v.controls) {
+      $("screen").textContent = e.message || "视频读取失败";
+      $("download").hidden = true;
+    }
+  }
+}
+function video(id, controls = false, taskId = "") {
   const v = el("video");
   v.playsInline = true;
   v.controls = controls;
   v.preload = "metadata";
   v.muted = !controls;
-  v.src = url(id);
+  if (!taskId) v.src = url(id);
+  else if (controls || !window.IntersectionObserver) showMovie(v, taskId);
+  else {
+    const observer = new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      observer.disconnect();
+      showMovie(v, taskId);
+    });
+    observer.observe(v);
+  }
   if (controls)
     v.style.cssText = "width:100%;height:100%;min-height:0;object-fit:contain";
   return v;
@@ -379,13 +446,13 @@ function result() {
     id = t?.status === "succeeded" && t.outputArtifactId;
   $("workName").textContent = t?.taskId || "新建视频";
   $("source").textContent = t?.params?.mode || "";
-  $("download").hidden = !id;
+  $("download").hidden = true;
   $("download").removeAttribute("href");
   $("detail").disabled = !t;
   const box = $("screen");
   box.replaceChildren();
   if (id) {
-    const v = video(id, true);
+    const v = video(id, true, t.taskId);
     v.onerror = () => {
       if (v.isConnected) {
         box.textContent = "视频读取失败";
@@ -394,7 +461,7 @@ function result() {
       }
     };
     box.append(v);
-    $("download").href = url(id);
+
   } else
     box.textContent = t
       ? t.errorCode || statuses[t.status] || "暂无成片"
@@ -410,7 +477,7 @@ function result() {
           "film" + (x.taskId === t?.taskId ? " on" : ""),
         );
         b.title = x.taskId;
-        b.append(video(x.outputArtifactId));
+        b.append(video(x.outputArtifactId, false, x.taskId));
         return b;
       }),
   );
@@ -444,7 +511,7 @@ function gallery() {
         shot = el("div", null, "shot"),
         cap = el("div", null, "cap");
       if (t.outputArtifactId && t.status === "succeeded")
-        shot.append(video(t.outputArtifactId));
+        shot.append(video(t.outputArtifactId, false, t.taskId));
       shot.append(el("span", statuses[t.status] || t.status, "stamp"));
       cap.append(
         el("strong", (t.params?.prompt || t.taskId).slice(0, 40)),

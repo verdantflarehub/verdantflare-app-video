@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -581,6 +582,29 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusOK
 		}
 		writeJSON(w, status, task)
+	case s.Profile.AppID == "tela" && r.Method == http.MethodGet && strings.Contains(rest, "/content/"):
+		id, part, _ := strings.Cut(rest, "/content/")
+		index, err := strconv.Atoi(part)
+		if err != nil || index < 0 || strings.Contains(id, "/") || p.ProjectID == "" {
+			writeErr(w, 404, "NOT_FOUND", "content unavailable")
+			return
+		}
+		t, err := s.Ledger.Get(p.OrgID, id)
+		if err != nil || t.Status != "succeeded" {
+			writeErr(w, 404, "NOT_FOUND", "content unavailable")
+			return
+		}
+		if code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, ""); err != nil {
+			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
+		chunk, err := (&engine.HTTPClient{}).TelaOutputPart(t.ProjectID, t.OutputArtifact, index)
+		if err != nil {
+			writeErr(w, 404, "NOT_FOUND", "content unavailable")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, 200, chunk)
 	case rest != "" && !strings.Contains(rest, "/") && r.Method == http.MethodGet:
 		t, err := s.Ledger.Get(p.OrgID, rest)
 		if err != nil {
