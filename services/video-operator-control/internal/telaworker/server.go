@@ -106,7 +106,7 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Device.VerifyGrant(r.Context(), s.Station, r.Header, time.Now()); err != nil {
-		w.WriteHeader(403)
+		reply(w, 403, map[string]string{"code": err.Error()})
 		return
 	}
 	raw, _ := json.Marshal(params)
