@@ -772,10 +772,8 @@ function render(data) {
       : "";
   const cardActionMenu = (t) => {
     const id = escapeHTML(t.video_task_id);
-    const isNsfw = t.content_rating === "nsfw";
-    const toggleLabel = isNsfw ? "移除 18+ 标记" : "标记为 18+ (NSFW)";
     const isOpen = openMenuTaskId === t.video_task_id;
-    return `<div class="card-more-wrap"><button type="button" class="card-more-btn" data-menu-toggle="${id}" aria-label="更多操作" aria-haspopup="menu" aria-expanded="${isOpen ? "true" : "false"}">···</button><div class="card-action-menu${isOpen ? " open" : ""}" role="menu" data-menu-for="${id}"${isOpen ? "" : " hidden"}><button type="button" class="card-action-item" role="menuitem" data-task-action="edit" data-task-id="${id}">编辑</button><button type="button" class="card-action-item" role="menuitem" data-task-action="toggle-nsfw" data-task-id="${id}" data-rating-action="${isNsfw ? "clear" : "mark"}">${toggleLabel}</button><button type="button" class="card-action-item danger" role="menuitem" data-task-action="delete" data-task-id="${id}">删除</button></div></div>`;
+    return `<div class="card-more-wrap"><button type="button" class="card-more-btn" data-menu-toggle="${id}" aria-label="更多操作" aria-haspopup="menu" aria-expanded="${isOpen ? "true" : "false"}">···</button><div class="card-action-menu${isOpen ? " open" : ""}" role="menu" data-menu-for="${id}"${isOpen ? "" : " hidden"}><button type="button" class="card-action-item" role="menuitem" data-task-action="edit" data-task-id="${id}">编辑</button><button type="button" class="card-action-item danger" role="menuitem" data-task-action="delete" data-task-id="${id}">删除</button></div></div>`;
   };
   const galleryHTML = loadedTasks
     .map(
@@ -1110,7 +1108,7 @@ async function confirmEditTaskTitle(event) {
   }
 }
 
-async function handleTaskAction(action, id, ratingAction) {
+function handleTaskAction(action, id) {
   if (!id) return;
   const task = loadedTasks.find((t) => t.video_task_id === id);
   try {
@@ -1125,19 +1123,6 @@ async function handleTaskAction(action, id, ratingAction) {
       openModal("editTitleModal");
       $("editTitleInput")?.focus?.();
       $("editTitleInput")?.select?.();
-    } else if (action === "toggle-nsfw") {
-      const nextAction =
-        ratingAction || (task?.content_rating === "nsfw" ? "clear" : "mark");
-      const reason =
-        nextAction === "mark" ? "manual_mark_nsfw" : "manual_clear_nsfw";
-      await api(`/api/tasks/${encodeURIComponent(id)}/content-rating`, {
-        method: "POST",
-        body: JSON.stringify({ action: nextAction, reason }),
-      });
-      notice(
-        nextAction === "mark" ? "已标记为 18+ (NSFW)。" : "已移除 18+ 标记。",
-      );
-      await refresh();
     } else if (action === "delete") {
       const name = task ? taskDisplayName(task) : id;
       pendingDeleteTask = { id, name };
@@ -1188,9 +1173,8 @@ document.addEventListener("click", (event) => {
     event.stopPropagation();
     const action = actionBtn.dataset.taskAction;
     const id = actionBtn.dataset.taskId;
-    const ratingAction = actionBtn.dataset.ratingAction;
     closeAllActionMenus();
-    handleTaskAction(action, id, ratingAction);
+    handleTaskAction(action, id);
     return;
   }
   if (openMenuTaskId) closeAllActionMenus();
