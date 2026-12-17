@@ -25,7 +25,13 @@ func (c *HTTPClient) collectMotionFile(ctx context.Context, w Workload, project,
 	if err != nil || len(expected) != sha256.Size {
 		return artifactMetadata{}, errMotionDigest
 	}
-	key, _ := json.Marshal([]string{project, task, role})
+	operation := "h3motion." + role
+	identity := role
+	if w.Endpoint == "tela" {
+		operation = "tela." + role
+		identity = operation
+	}
+	key, _ := json.Marshal([]string{project, task, identity})
 	sum := sha256.Sum256(key)
 	id := "art_" + hex.EncodeToString(sum[:16])
 	lookup := func() (artifactMetadata, error) {
@@ -33,7 +39,7 @@ func (c *HTTPClient) collectMotionFile(ctx context.Context, w Workload, project,
 		if err != nil {
 			return artifactMetadata{}, err
 		}
-		if meta.SHA256 != digest || meta.Operation != "h3motion."+role {
+		if meta.SHA256 != digest || meta.Operation != operation {
 			return artifactMetadata{}, errMotionDigest
 		}
 		return meta, c.VerifyInput(project, id, "video")
@@ -84,7 +90,7 @@ func (c *HTTPClient) collectMotionFile(ctx context.Context, w Workload, project,
 	if n == 0 || n > limit || hex.EncodeToString(h.Sum(nil)) != digest {
 		return artifactMetadata{}, errMotionDigest
 	}
-	meta := artifactMetadata{SchemaVersion: 1, ArtifactID: id, ProjectID: project, Operation: "h3motion." + role, Filename: filename, MediaType: "video/mp4", Size: int(n), SHA256: digest, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	meta := artifactMetadata{SchemaVersion: 1, ArtifactID: id, ProjectID: project, Operation: operation, Filename: filename, MediaType: "video/mp4", Size: int(n), SHA256: digest, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 	data, err := json.Marshal(meta)
 	if err != nil {
 		return artifactMetadata{}, err

@@ -44,19 +44,32 @@ const (
 	MinTokenLength = 32
 )
 
-var files = mustLoad()
+//go:embed tela
+var telaFS embed.FS
 
-func mustLoad() map[string][]byte {
+var files = mustLoad()
+var telaFiles = loadAssets(telaFS, "tela")
+
+func assetsFor(appID string) map[string][]byte {
+	if appID == "tela" {
+		return telaFiles
+	}
+	return files
+}
+func AppFile(appID, name string) ([]byte, bool) { raw, ok := assetsFor(appID)[name]; return raw, ok }
+
+func mustLoad() map[string][]byte { return loadAssets(webFS, "web") }
+func loadAssets(src embed.FS, dir string) map[string][]byte {
 	out := map[string][]byte{}
-	err := fs.WalkDir(webFS, "web", func(p string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(src, dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
 		}
-		raw, err := webFS.ReadFile(p)
+		raw, err := src.ReadFile(p)
 		if err != nil {
 			return err
 		}
-		out[strings.TrimPrefix(p, "web/")] = raw
+		out[strings.TrimPrefix(p, dir+"/")] = raw
 		return nil
 	})
 	if err != nil {
@@ -101,9 +114,10 @@ func hexSum(raw []byte) string {
 }
 
 // AssetIndex returns the canonical asset-index.json bytes.
-func AssetIndex() []byte {
+func AssetIndex() []byte { return assetIndex("") }
+func assetIndex(appID string) []byte {
 	index := map[string]string{}
-	for name, raw := range files {
+	for name, raw := range assetsFor(appID) {
 		index[name] = hexSum(raw)
 	}
 	// encoding/json sorts map keys; struct field order is fixed.
@@ -168,7 +182,7 @@ func Declaration(r Release) []byte {
 		AppVersion    string `json:"appVersion"`
 		Dashboard     page   `json:"dashboard"`
 	}{1, r.AppID, r.AppVersion, page{
-		EntryRef: EntryRef, ArtifactDigest: ArtifactDigest(), Adapter: "wujie", SDKMajor: 1, MinimumSDKVersion: "1.1.0",
+		EntryRef: EntryRef, ArtifactDigest: "sha256:" + hexSum(assetIndex(r.AppID)), Adapter: "wujie", SDKMajor: 1, MinimumSDKVersion: "1.1.0",
 		RequiredCapabilities: Grants, OptionalCapabilities: []string{}, AppAPIPolicyRef: PolicyRef(r.AppID), KeepAlive: true,
 	}})
 	if err != nil {
@@ -223,6 +237,10 @@ func Registration(r Release) []byte {
 		Service string   `json:"service"`
 		Tools   []string `json:"tools"`
 	}
+	rules := Rules()
+	if r.AppID == "tela" {
+		rules = append(rules, same("GET", "/api/v1/materials", 0, 15, false))
+	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -238,7 +256,7 @@ func Registration(r Release) []byte {
 		Backend: backend{Origin: Origin(r.ServiceName), TokenEnv: TokenEnv(r.AppID), DeclarationPath: DeclarationPath,
 			IndexPath: IndexPath, AssetPath: AssetPath, AssetPrefix: AssetPrefix},
 		Grants: Grants,
-		Rules:  Rules(),
+		Rules:  rules,
 		MCP:    mcp{Service: r.ServiceName, Tools: r.Tools},
 	})
 	if err != nil {
@@ -252,7 +270,7 @@ func Bundle(r Release) map[string][]byte {
 	return map[string][]byte{
 		"registration.json":          Registration(r),
 		"dashboard-declaration.json": Declaration(r),
-		"asset-index.json":           AssetIndex(),
+		"asset-index.json":           assetIndex(r.AppID),
 	}
 }
 
@@ -277,6 +295,7 @@ func BearerMatches(r *http.Request, token string) (present, match bool) {
 
 // Handler serves the Studio dashboard endpoints of one release.
 type Handler struct {
+	appID       string
 	Token       string
 	declaration []byte
 	index       []byte
@@ -284,7 +303,7 @@ type Handler struct {
 
 // NewHandler binds the release bytes and the Studio credential.
 func NewHandler(r Release, token string) *Handler {
-	return &Handler{Token: token, declaration: Declaration(r), index: AssetIndex()}
+	return &Handler{Token: token, declaration: Declaration(r), index: assetIndex(r.AppID), appID: r.AppID}
 }
 
 func writeErr(w http.ResponseWriter, status int, code string) {
@@ -317,7 +336,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(h.index)
 	case strings.HasPrefix(p, AssetPath):
 		name := strings.TrimPrefix(p, AssetPath)
-		raw, ok := files[name]
+		raw, ok := AppFile(h.appID, name)
 		ct := ContentType(name)
 		if !ok || ct == "" {
 			writeErr(w, http.StatusNotFound, "NOT_FOUND")

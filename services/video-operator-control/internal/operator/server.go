@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/tela"
 	"io"
 	"net/http"
 	"net/url"
@@ -41,8 +42,9 @@ type ToolSpec struct {
 
 // Profile is the per-operator manifest.
 type Profile struct {
-	ProjectScopedReads bool   `json:"-"`
-	AppID              string `json:"appId"`
+	Capabilities       func() any `json:"-"`
+	ProjectScopedReads bool       `json:"-"`
+	AppID              string     `json:"appId"`
 	// AppVersion is the Market appVersion the embedded Studio declaration is
 	// exported for (overridable at runtime with VF_APP_VERSION).
 	AppVersion string `json:"appVersion"`
@@ -246,6 +248,7 @@ type Server struct {
 	Exec                    Executor
 	Controller              WorkloadController
 	ProjectACL              ProjectVerifier
+	Materials               func(context.Context, string) ([]engine.Material, error)
 	VerifyInput             func(project, artifactID, kind string) (string, error)
 	ProbeMotion             func(context.Context, string, string) (map[string]any, error)
 	IsStopped               func(ctx context.Context) bool
@@ -311,6 +314,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "appId": s.Profile.AppID})
 	case path == "/mcp" && r.Method == http.MethodPost:
 		s.handleMCP(w, r)
+	case s.Profile.AppID == "tela" && path == "/api/v1/materials" && r.Method == http.MethodGet:
+		p, ok := s.principalOf(r)
+		if !ok {
+			writeErr(w, 401, "UNAUTHENTICATED", "missing identity headers")
+			return
+		}
+		if code, err := s.taskProjectAccess(r.Context(), p, p.ProjectID, ""); err != nil {
+			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
+		if s.Materials == nil {
+			writeErr(w, 503, "UNAVAILABLE", "项目素材服务不可用")
+			return
+		}
+		items, err := s.Materials(r.Context(), p.ProjectID)
+		if err != nil {
+			writeErr(w, 503, "UNAVAILABLE", "项目素材读取失败")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, 200, map[string]any{"items": items})
 	case path == "/api/v1/profile" && r.Method == http.MethodGet:
 		s.handleProfile(w, r)
 	case strings.HasPrefix(path, "/api/v1/engine/"):
@@ -330,7 +354,7 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/" {
 		name = "index.html"
 	}
-	raw, ok := dashboard.File(name)
+	raw, ok := dashboard.AppFile(s.Profile.AppID, name)
 	ct := dashboard.ContentType(name)
 	if !ok || ct == "" {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "asset not found")
@@ -366,6 +390,9 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{
 		"appId": s.Profile.AppID, "appVersion": s.Profile.AppVersion, "displayName": s.Profile.DisplayName, "mediaKind": s.Profile.MediaKind,
 		"tools": tools, "workloads": s.Profile.Workloads, "artifactBase": firstCode(s.Profile.ArtifactBase, "/video/artifacts/"), "canManage": p.CanManage, "stopped": s.stopped(r.Context()),
+	}
+	if s.Profile.Capabilities != nil {
+		payload["capabilities"] = s.Profile.Capabilities()
 	}
 	if snap, ok := s.queueSnapshot(); ok {
 		payload["queueState"] = snap
@@ -671,6 +698,12 @@ func (s *Server) validateInputs(ctx context.Context, p principal, toolName strin
 	}
 	if len(tool.InputKinds) > 0 {
 		params["input_sha256"] = digests
+		if s.Profile.AppID == "tela" {
+			if e := tela.VerifyExample(params, digests); e != nil {
+				return ToolSpec{}, "", nil, "", http.StatusBadRequest, errors.New("INVALID_ARGUMENT: " + e.Error())
+			}
+			return tool, projectID, params, input, http.StatusOK, nil
+		}
 		if s.ProbeMotion == nil {
 			return ToolSpec{}, "", nil, "", http.StatusServiceUnavailable, errors.New("PROBE_UNAVAILABLE")
 		}
@@ -688,6 +721,22 @@ func (s *Server) validateInputs(ctx context.Context, p principal, toolName strin
 }
 
 func (s *Server) submit(ctx context.Context, source string, p principal, toolName, idemKey string, args map[string]any) (Task, bool, int, error) {
+	var parentID, relation string
+	if s.Profile.AppID == "tela" {
+		if raw, has := args["parent_task_id"]; has {
+			parentID, _ = raw.(string)
+			if parentID == "" || len(parentID) > 128 {
+				return Task{}, false, http.StatusBadRequest, errors.New("INVALID_ARGUMENT: parent_task_id")
+			}
+			clean := make(map[string]any, len(args))
+			for k, v := range args {
+				if k != "parent_task_id" {
+					clean[k] = v
+				}
+			}
+			args = clean
+		}
+	}
 	tool, projectID, params, input, code, err := s.validateInputs(ctx, p, toolName, args)
 	if err != nil {
 		return Task{}, false, code, err
@@ -695,11 +744,27 @@ func (s *Server) submit(ctx context.Context, source string, p principal, toolNam
 	if tool.Preflight {
 		return Task{}, false, http.StatusBadRequest, errors.New("INVALID_ARGUMENT: preflight cannot create a task")
 	}
-	if len(tool.InputKinds) > 0 {
+	if len(tool.InputKinds) > 0 && s.Profile.AppID != "tela" {
 		if s.MotionValidationProject == "" || projectID != s.MotionValidationProject {
 			return Task{}, false, http.StatusConflict, errors.New("RECIPE_NOT_READY: motion recipe unverified")
 		}
 		params["resolved_recipe"] = "hmt-14s-v2"
+	}
+	if parentID != "" {
+		parent, e := s.Ledger.Get(p.OrgID, parentID)
+		if e != nil || parent.ProjectID != projectID || parent.AppID != s.Profile.AppID || parent.Tool != tool.Name {
+			return Task{}, false, http.StatusNotFound, errors.New("NOT_FOUND: parent task unavailable")
+		}
+		if !parent.Terminal() {
+			return Task{}, false, http.StatusConflict, errors.New("PARENT_TASK_ACTIVE")
+		}
+		relation = "variant"
+		if parent.ParamsDigest == Digest(tool.Name, params) {
+			relation = "rerun"
+			if parent.Status == "failed" || parent.Status == "cancelled" {
+				relation = "retry"
+			}
+		}
 	}
 	route, _ := params["route"].(string)
 	initialWaitReason, initialWaitDetail, blockingTaskID := "", "", ""
@@ -727,6 +792,7 @@ func (s *Server) submit(ctx context.Context, source string, p principal, toolNam
 		}
 	}
 	task, replayed, err := s.Ledger.CreateOrReplay(Task{
+		ParentTaskID: parentID, Relation: relation,
 		AppID: s.Profile.AppID, Tool: tool.Name, Source: source, UserID: p.UserID, OrganizationID: p.OrgID,
 		ProjectID: projectID, IdempotencyKey: idemKey, ParamsDigest: Digest(tool.Name, params), Params: params,
 		InputArtifact: input, Route: route,

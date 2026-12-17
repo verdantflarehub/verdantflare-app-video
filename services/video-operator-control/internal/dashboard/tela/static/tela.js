@@ -1,0 +1,814 @@
+const $ = (id) => document.getElementById(id);
+const host = window.$wujie?.props;
+const sdk = host?.appSDK || host?.sdk || window.AppSDK || window.__VF_APP_SDK__;
+async function api(path, body) {
+  const method = body ? "POST" : "GET";
+  if (sdk?.app?.request) {
+    const r = await sdk.app.request({
+      path: "/api/v1/" + path,
+      method,
+      ...(body ? { body } : {}),
+    });
+    if (r.status >= 200 && r.status < 300) return r.data;
+    throw Error(r.data?.message || "请求失败");
+  }
+  const r = await fetch("api/v1/" + path, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await r.json();
+  if (!r.ok) throw Error(data.message || data.errorCode || "请求失败");
+  return data;
+}
+function el(tag, text, cls) {
+  const n = document.createElement(tag);
+  if (text != null) n.textContent = text;
+  if (cls) n.className = cls;
+  return n;
+}
+function btn(text, fn, cls = "soft") {
+  let b = el("button", text, cls);
+  b.onclick = fn;
+  return b;
+}
+function warn(e) {
+  $("notice").hidden = !e;
+  $("notice").textContent = e?.message || e || "";
+}
+function modal(title, ...children) {
+  $("head").textContent = title;
+  $("inside").replaceChildren(...children);
+  $("modal").showModal();
+}
+const slotList = {
+  T2VA: [],
+  I2VA: ["first"],
+  FL2VA: ["first", "last"],
+  REF2VA: ["source", "reference"],
+  Extend: ["source"],
+  Dub: ["source"],
+  Inpaint: ["source", "mask"],
+  FaceFix: ["source", "mask", "reference"],
+};
+const labels = {
+  source: "视频",
+  reference: "参考图",
+  mask: "遮罩 PNG / MP4",
+  first: "首帧",
+  last: "尾帧",
+};
+let profile = {},
+  tasks = [],
+  task,
+  args = {},
+  page = "works",
+  filter = "",
+  busy = false,
+  lastKey = "",
+  lastBody = "",
+  serial = 0;
+const statuses = {
+  queued: "排队中",
+  running: "进行中",
+  warming: "启动中",
+  succeeded: "已完成",
+  failed: "失败",
+  cancelled: "已取消",
+};
+const url = (id) =>
+  (profile.artifactBase || "/video/artifacts/") +
+  encodeURIComponent(id) +
+  "/content";
+function video(id, controls = false) {
+  const v = el("video");
+  v.playsInline = true;
+  v.controls = controls;
+  v.preload = "metadata";
+  v.muted = !controls;
+  v.src = url(id);
+  if (controls)
+    v.style.cssText = "width:100%;height:100%;min-height:0;object-fit:contain";
+  return v;
+}
+$("closeModal").onclick = () => $("modal").close();
+$("allWorks").onclick = () => go("works");
+$("example").onclick = () => {
+  const c = profile.capabilities;
+  const info = el(
+    "p",
+    "Sfumato AI · CC BY 4.0 · " +
+      (c?.dataset || "") +
+      " · 近似复现，源视频 73 帧，保留音轨，种子 1489，INT8，单次提交一条任务。",
+  );
+  const problem =
+    c?.exampleProblem || (!c?.inventory?.crushPrompt ? "官方提示词不可用" : "");
+  if (problem) return modal("Crush · REF2VA", info, el("p", problem));
+  const form = el("form");
+  for (const [name, title] of [
+    ["source", "guide-crush-3s.mp4"],
+    ["reference", "dama_sheet_final.png"],
+  ]) {
+    const label = el("label", title),
+      input = el("input");
+    Object.assign(input, { name, required: true, placeholder: "项目素材 ID" });
+    label.append(input);
+    form.append(label);
+  }
+  const note = el("small", "正在核对项目中的案例素材…");
+  form.append(note, el("button", "载入案例", "btn primary"));
+  api("materials")
+    .then(({ items }) => {
+      const missing = [];
+      for (const name of ["source", "reference"]) {
+        const sha = c.crushInputs?.[name];
+        const found = sha && items.find((x) => x.sha256 === sha);
+        if (!found) missing.push(labels[name]);
+        else if (!form.elements[name].value)
+          form.elements[name].value = found.id;
+      }
+      note.textContent = missing.length
+        ? "未匹配到" + missing.join("、") + "，可填写项目素材 ID"
+        : "两项素材摘要匹配，提交时将复核文件";
+    })
+    .catch((e) => {
+      note.textContent = e.message;
+    });
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    load(null);
+    args = {
+      ...args,
+      ...Object.fromEntries(new FormData(form)),
+      example: "crush",
+    };
+    $("modes").selectedIndex = 3;
+    $("desc").value = c.inventory.crushPrompt;
+    $("length").value = "0";
+    $("size").selectedIndex = 3;
+    material();
+    $("modal").close();
+  };
+  modal("Crush · REF2VA", info, form);
+};
+function mode() {
+  return $("modes").selectedOptions[0].text.split(" ")[0];
+}
+function check() {
+  const m = mode(),
+    c = profile.capabilities,
+    problem = profile.stopped
+      ? "应用已停止"
+      : !c?.available
+        ? "环境清单不可用"
+        : c.blocked?.[m] || (!c.revision ? "模型摘要不可用" : "");
+  const fixed = ["Inpaint", "FaceFix", "Dub"].includes(m),
+    follow = fixed || (m === "REF2VA" && args.source);
+  for (const id of ["size", "length"]) {
+    const n = $(id);
+    n.disabled = fixed;
+    n.options[3].disabled = !follow;
+    if (fixed) n.selectedIndex = 3;
+    else if (!follow && n.selectedIndex === 3) n.selectedIndex = 0;
+  }
+  $("durLabel").textContent = m === "Extend" ? "新增时长" : "时长";
+  $("submit").disabled = !!problem || busy;
+  const sec = $("length").value === "-1" ? args.seconds : +$("length").value;
+  const frames = 5 + 17 * Math.ceil((Math.ceil(sec * 24) - 5) / 17);
+  $("summarySpec").textContent =
+    problem ||
+    (!sec
+      ? "沿用源视频时长"
+      : sec +
+        " 秒 · 24 fps 预估 " +
+        frames +
+        " 帧 / " +
+        (frames / 24).toFixed(2) +
+        " 秒");
+  $("runInfo").textContent =
+    "Tela " +
+    (c?.inventory?.version || "—") +
+    " · 种子 " +
+    args.seed +
+    (args.example ? " · Crush 近似复现" : "");
+}
+async function pickMaterial(k) {
+  const search = el("input"),
+    grid = el("div", null, "material-grid"),
+    feedback = el("p", "加载项目素材…");
+  search.type = "search";
+  search.placeholder = "搜索文件名或素材 ID";
+  const choose = (id) => {
+    args[k] = id;
+    $("modal").close();
+    material();
+  };
+  modal(
+    labels[k],
+    search,
+    feedback,
+    grid,
+    ...(args[k] ? [btn("移除素材", () => choose(""))] : []),
+  );
+  try {
+    const { items } = await api("materials");
+    if (!grid.isConnected) return;
+    const list = items.filter((x) =>
+      k === "source"
+        ? x.mediaType === "video/mp4"
+        : k === "mask"
+          ? ["image/png", "video/mp4"].includes(x.mediaType)
+          : x.mediaType.startsWith("image/"),
+    );
+    function show() {
+      const q = search.value.trim().toLowerCase();
+      const matched = list.filter((x) =>
+        (x.name + " " + x.id).toLowerCase().includes(q),
+      );
+      feedback.textContent = matched.length
+        ? "匹配 " + matched.length + " 项，显示前 24 项"
+        : "没有匹配的项目素材";
+      grid.replaceChildren(
+        ...matched.slice(0, 24).map((x) => {
+          const card = btn("", () => choose(x.id), "material-card");
+          const thumb = x.mediaType.startsWith("image/")
+            ? el("img")
+            : video(x.id);
+          if (thumb.tagName === "IMG") {
+            thumb.src = url(x.id);
+            thumb.loading = "lazy";
+            thumb.alt = x.name;
+          }
+          card.title = x.id;
+          card.append(thumb, el("span", x.name), el("small", x.id.slice(-8)));
+          return card;
+        }),
+      );
+    }
+    search.oninput = show;
+    show();
+  } catch (e) {
+    feedback.textContent = e.message;
+  }
+}
+function material() {
+  const keys = slotList[mode()];
+  $("materials").hidden = !keys.length;
+  $("fromWorks").hidden = !keys.includes("source");
+  $("slots").replaceChildren(
+    ...keys.map((k) => {
+      const b = btn(
+        args[k] ? "✓" : "＋",
+        () => {
+          pickMaterial(k);
+        },
+        "ref",
+      );
+      b.title = args[k] || labels[k];
+      b.append(el("small", labels[k]));
+      return b;
+    }),
+  );
+  check();
+}
+function changeParams() {
+  const items = [["seed", "随机种子", 0, 2147483647, 1]];
+  if (["FaceFix", "Inpaint"].includes(mode()))
+    items.push(["denoise", "降噪强度", 0.01, 1, 0.01]);
+  const form = el("form");
+  for (const [name, title, min, max, step] of items) {
+    const label = el("label", title),
+      field = el("input");
+    Object.assign(field, {
+      type: "number",
+      required: true,
+      name,
+      min,
+      max,
+      step,
+      value: args[name],
+    });
+    label.append(field);
+    form.append(label);
+  }
+  form.append(el("button", "应用参数", "btn primary"));
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    for (const [k, v] of new FormData(form)) args[k] = Number(v);
+    $("modal").close();
+    check();
+  };
+  modal("高级参数", form);
+}
+function custom(id) {
+  const n = $(id);
+  if (n.selectedIndex !== n.length - 1) return check();
+  const form = el("form");
+  const dims = id === "size";
+  for (const k of dims ? ["width", "height"] : ["seconds"]) {
+    const l = el(
+        "label",
+        { width: "宽度", height: "高度", seconds: "目标秒数" }[k],
+      ),
+      i = el("input");
+    Object.assign(i, {
+      name: k,
+      type: "number",
+      step: dims ? 32 : 0.1,
+      min: dims ? 32 : 0.1,
+      value: args[k] || { width: 1280, height: 704, seconds: 5 }[k],
+      required: true,
+    });
+    l.append(i);
+    form.append(l);
+  }
+  form.append(el("button", "应用", "btn primary"));
+  let applied = false;
+  $("modal").onclose = () => {
+    if (!applied) n.selectedIndex = 0;
+    $("modal").onclose = null;
+    check();
+  };
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    for (const [k, v] of new FormData(form)) args[k] = Number(v);
+    applied = true;
+    $("modal").close();
+  };
+  modal(dims ? "自定义分辨率" : "自定义时长", form);
+}
+function load(t) {
+  warn("");
+  task = t;
+  args = { seed: 1489, denoise: 0.55, ...t?.params };
+  $("modes").selectedIndex = Math.max(
+    0,
+    Object.keys(slotList).indexOf(args.mode),
+  );
+  $("desc").value = args.prompt || "";
+  const follow = args.mode === "REF2VA" && args.source;
+  const dims = args.width + "×" + args.height;
+  const matched = Array.from($("size").options).findIndex(
+    (o) => o.text === dims,
+  );
+  $("size").selectedIndex = args.width
+    ? matched < 0
+      ? 8
+      : matched
+    : follow
+      ? 3
+      : 0;
+  $("length").value = String(args.seconds || (follow ? 0 : 5));
+  if ($("length").selectedIndex < 0) $("length").value = "-1";
+  material();
+  result();
+  go("studio");
+  if (
+    t?.params?.weights &&
+    Object.entries(t.params.weights).some(
+      ([k, v]) => profile.capabilities?.inventory?.models?.[k]?.sha256 !== v,
+    )
+  )
+    warn("模型摘要已变化，再次提交将创建独立实验");
+}
+function result() {
+  const t = task,
+    id = t?.status === "succeeded" && t.outputArtifactId;
+  $("workName").textContent = t?.taskId || "新建视频";
+  $("source").textContent = t?.params?.mode || "";
+  $("download").hidden = !id;
+  $("download").removeAttribute("href");
+  $("detail").disabled = !t;
+  const box = $("screen");
+  box.replaceChildren();
+  if (id) {
+    const v = video(id, true);
+    v.onerror = () => {
+      if (v.isConnected) {
+        box.textContent = "视频读取失败";
+        $("download").hidden = true;
+        $("download").removeAttribute("href");
+      }
+    };
+    box.append(v);
+    $("download").href = url(id);
+  } else
+    box.textContent = t
+      ? t.errorCode || statuses[t.status] || "暂无成片"
+      : "视频生成后将在此显示";
+  $("strip").replaceChildren(
+    ...tasks
+      .filter((x) => x.outputArtifactId && x.status === "succeeded")
+      .slice(0, 7)
+      .map((x) => {
+        const b = btn(
+          "",
+          () => load(x),
+          "film" + (x.taskId === t?.taskId ? " on" : ""),
+        );
+        b.title = x.taskId;
+        b.append(video(x.outputArtifactId));
+        return b;
+      }),
+  );
+}
+function gallery() {
+  $("navWorksCount").textContent = tasks.length;
+  $("filters").replaceChildren(
+    ...["", "succeeded", "running", "failed"].map((k) =>
+      btn(
+        statuses[k] || "全部",
+        () => {
+          filter = k;
+          gallery();
+        },
+        k === filter ? "on" : "",
+      ),
+    ),
+  );
+  const nodes = tasks
+    .filter(
+      (t) =>
+        (!filter ||
+          filter === t.status ||
+          (filter === "running" && ["queued", "warming"].includes(t.status))) &&
+        [t.taskId, t.params?.prompt]
+          .join(" ")
+          .includes($("query").value.trim()),
+    )
+    .map((t) => {
+      const card = btn("", () => load(t), "work"),
+        shot = el("div", null, "shot"),
+        cap = el("div", null, "cap");
+      if (t.outputArtifactId && t.status === "succeeded")
+        shot.append(video(t.outputArtifactId));
+      shot.append(el("span", statuses[t.status] || t.status, "stamp"));
+      cap.append(
+        el("strong", (t.params?.prompt || t.taskId).slice(0, 40)),
+        el(
+          "small",
+          [
+            t.params?.mode,
+            t.source === "mcp" ? "MCP 调用" : "UI 创作",
+            new Date(t.createdAt).toLocaleString(),
+          ].join(" · "),
+        ),
+      );
+      card.append(shot, cap);
+      return card;
+    });
+  $("wall").replaceChildren(
+    ...(nodes.length ? nodes : [el("p", "暂无匹配的作品")]),
+  );
+}
+async function refresh() {
+  const seq = ++serial;
+  try {
+    const data = await api("tasks");
+    if (seq !== serial) return;
+    tasks = data.items || [];
+    gallery();
+    const latest = task && tasks.find((t) => t.taskId === task.taskId);
+    if (task && (!latest || latest.status !== task.status)) {
+      task = latest;
+      result();
+    }
+  } catch (e) {
+    warn(e);
+  }
+}
+
+async function submit() {
+  if (busy || $("submit").disabled) return;
+  const m = mode(),
+    data = {
+      mode: m,
+      revision: profile.capabilities.revision,
+      version: profile.capabilities.inventory.version,
+      prompt: $("desc").value.trim(),
+      seed: args.seed,
+    };
+  if (!data.prompt) return warn("请填写提示词");
+  for (const key of slotList[m]) if (args[key]) data[key] = args[key];
+  if (m === "Inpaint" || m === "FaceFix") data.denoise = args.denoise;
+  if ($("size").selectedIndex !== 3) {
+    const pair =
+      $("size").selectedIndex === 8
+        ? [args.width, args.height]
+        : $("size").value.split("×").map(Number);
+    [data.width, data.height] = pair;
+  }
+  if ($("length").value !== "0")
+    data.seconds =
+      $("length").value === "-1" ? args.seconds : +$("length").value;
+  const required = {
+    I2VA: ["first"],
+    FL2VA: ["first", "last"],
+    FaceFix: ["source", "mask"],
+    Inpaint: ["source", "mask"],
+    Dub: ["source"],
+    Extend: ["source"],
+  };
+  for (const k of required[m] || [])
+    if (!data[k]) return warn("请提供" + labels[k]);
+  if (m === "REF2VA" && !data.source && !data.reference)
+    return warn("请提供视频或参考图");
+  if (args.example) {
+    if (
+      m !== "REF2VA" ||
+      !data.source ||
+      !data.reference ||
+      data.seed !== 1489 ||
+      data.width ||
+      data.seconds ||
+      $("desc").value !== profile.capabilities.inventory.crushPrompt
+    )
+      return warn("案例参数已变化，请重新载入案例或新建视频");
+    data.example = "crush";
+    data.prompt = $("desc").value;
+  }
+  if (task && ["succeeded", "failed", "cancelled"].includes(task.status))
+    data.parent_task_id = task.taskId;
+  const body = JSON.stringify(data);
+  if (lastBody !== body) {
+    lastKey = crypto.randomUUID();
+    lastBody = body;
+  }
+  busy = true;
+  check();
+  warn("");
+  try {
+    const t = await api("tasks", {
+      tool: "tela.render",
+      arguments: data,
+      idempotencyKey: lastKey,
+    });
+    lastBody = "";
+    task = t;
+    result();
+    await refresh();
+  } catch (e) {
+    warn(e);
+  } finally {
+    busy = false;
+    check();
+  }
+}
+let events = [],
+  eventPage = 0;
+function paginate() {
+  $("events").replaceChildren(
+    ...events
+      .slice(10 * eventPage, 10 * eventPage + 10)
+      .map((e) => el("p", [e.timestamp, e.reason, e.message].join(" "))),
+  );
+  $("pagination").textContent =
+    "第 " +
+    (eventPage + 1) +
+    " / " +
+    Math.max(1, Math.ceil(events.length / 10)) +
+    " 页 · 每页 10 条";
+  $("prev").disabled = !eventPage;
+  $("next").disabled = (eventPage + 1) * 10 >= events.length;
+}
+async function logs() {
+  const name = $("container").value;
+  if (!name) return;
+  try {
+    const r = await api(
+      "engine/workloads/" + encodeURIComponent(name) + "/logs",
+    );
+    $("logs").textContent = r.text || r.logs || "暂无日志";
+  } catch (e) {
+    $("logs").textContent = e.message;
+  }
+}
+async function monitor() {
+  try {
+    profile = await api("profile");
+    check();
+    const snapshot = profile.capabilities?.inventory;
+    $("models").replaceChildren(
+      el(
+        "strong",
+        snapshot
+          ? [
+              "Tela " + snapshot.version,
+              snapshot.node,
+              "空闲显存 " + (snapshot.freeMiB ?? "—") + " MiB",
+              snapshot.sampledAt,
+            ]
+              .filter(Boolean)
+              .join(" · ")
+          : "环境清单不可用",
+      ),
+      ...Object.entries(snapshot?.models || {}).map(([k, v]) =>
+        el("p", k + " · " + (v.available ? v.sha256 : "缺失")),
+      ),
+    );
+    const { items = [] } = await api("engine/workloads");
+    const running = items.filter((r) => r.status?.replicas > 0);
+    const inv = profile.capabilities?.inventory;
+    $("stats").replaceChildren(
+      ...[
+        "运行中 " + running.length + " / " + items.length,
+        inv ? inv.gpu + " · " + inv.driver : "设备未探测",
+        items.find((r) => r.status?.leaseHolder)?.status.leaseHolder ||
+          "未持有租约",
+      ].map((x) => el("div", x, "engine-card")),
+    );
+    $("workers").replaceChildren();
+    $("container").replaceChildren();
+    events = [];
+    eventPage = 0;
+    for (const row of items) {
+      const w = row.workload,
+        s = row.status || {},
+        live = s.replicas > 0,
+        tr = el("tr"),
+        ops = el("td");
+      const path = "engine/workloads/" + encodeURIComponent(w.name);
+      if (profile.canManage && !row.error)
+        ops.append(
+          btn(live ? "■" : "▶", async () => {
+            try {
+              await api(path + (live ? "/stop" : "/start"), {});
+              await monitor();
+            } catch (e) {
+              warn(e);
+            }
+          }),
+        );
+      tr.append(
+        el("td", w.displayName || w.name),
+        el(
+          "td",
+          row.error
+            ? "异常"
+            : !live
+              ? "休眠"
+              : s.readyReplicas
+                ? "运行中"
+                : "启动中",
+        ),
+        el(
+          "td",
+          "CPU " +
+            (s.cpu || "—") +
+            " · 内存 " +
+            (s.memory || "—") +
+            " · GPU " +
+            (s.gpu || "—"),
+        ),
+        el(
+          "td",
+          s.startedAt
+            ? Math.floor((Date.now() - Date.parse(s.startedAt)) / 1000) + " 秒"
+            : "—",
+        ),
+        ops,
+      );
+      $("workers").append(tr);
+      $("container").append(new Option(w.name, w.name));
+      events.push(...((await api(path + "/events")).items || []));
+    }
+    events = events.slice(0, 50);
+    paginate();
+    await logs();
+  } catch (e) {
+    warn(e);
+  }
+}
+function go(p) {
+  page = p;
+  document
+    .querySelectorAll(".page-tab")
+    .forEach((b) => b.classList.toggle("active", b.dataset.page === p));
+  $("works").hidden = p !== "works";
+  $("studio").hidden = p !== "studio";
+  $("pageEngine").hidden = p !== "engine";
+  $("headerBreadcrumb").textContent =
+    p === "works" ? "" : p === "engine" ? "/ 引擎监控" : "/ 创建与编辑";
+  if (p !== "studio") $("screen").querySelector("video")?.pause();
+  if (p === "engine") monitor();
+  if (p === "works") refresh();
+}
+$("fromWorks").onclick = () =>
+  modal(
+    "选择作品",
+    ...tasks
+      .filter((t) => t.status === "succeeded" && t.outputArtifactId)
+      .map((t) =>
+        btn(t.taskId, () => {
+          args.source = t.outputArtifactId;
+          material();
+          $("modal").close();
+        }),
+      ),
+  );
+$("detail").onclick = () => {
+  if (!task) return;
+  const t = task,
+    items = [
+      el("p", statuses[t.status] || t.status),
+      el("p", t.errorCode || ""),
+      el("strong", "请求参数"),
+      el("pre", JSON.stringify(t.params, null, 2)),
+      el("strong", "执行与成片"),
+      el(
+        "pre",
+        t.stageOutputs
+          ? JSON.stringify(t.stageOutputs, null, 2)
+          : "暂无执行记录",
+      ),
+      btn(
+        ["failed", "cancelled"].includes(t.status)
+          ? "回填并准备重试"
+          : "回填原参数",
+        () => {
+          load(t);
+          $("modal").close();
+        },
+      ),
+    ];
+  if (t.parentTaskId) {
+    const parent = tasks.find((row) => row.taskId === t.parentTaskId);
+    const verb =
+      { retry: "重试", rerun: "复跑", variant: "参数变更" }[t.relation] ||
+      "来源";
+    const label = verb + " · " + t.parentTaskId;
+    items.unshift(
+      parent
+        ? btn(label, () => {
+            $("modal").close();
+            load(parent);
+          })
+        : el("p", label),
+    );
+  }
+
+  if (t.status === "queued")
+    items.push(
+      btn("取消排队", async () => {
+        try {
+          await api("tasks/" + encodeURIComponent(t.taskId) + "/cancel", {});
+          $("modal").close();
+          refresh();
+        } catch (e) {
+          warn(e);
+        }
+      }),
+    );
+  modal(t.taskId, ...items);
+};
+$("container").onchange = logs;
+$("refresh").onclick = monitor;
+$("prev").onclick = () => {
+  eventPage--;
+  paginate();
+};
+$("next").onclick = () => {
+  eventPage++;
+  paginate();
+};
+$("create").onclick = () => load(null);
+$("modes").onchange = material;
+$("more").onclick = changeParams;
+$("query").oninput = gallery;
+$("submit").onclick = submit;
+for (const id of ["size", "length"]) $(id).onchange = () => custom(id);
+Array.from($("layout").children).forEach(
+  (b, i) =>
+    (b.onclick = () => {
+      $("wall").classList.toggle("large", i === 1);
+      Array.from($("layout").children).forEach((x) =>
+        x.classList.toggle("on", x === b),
+      );
+    }),
+);
+document
+  .querySelectorAll(".page-tab")
+  .forEach((b) => (b.onclick = () => go(b.dataset.page)));
+$("submit").disabled = true;
+(async () => {
+  try {
+    profile = await api("profile");
+    load(null);
+    go("works");
+    if (!profile.capabilities?.available)
+      warn("环境清单不可用，请检查引擎配置");
+  } catch (e) {
+    warn(e);
+  } finally {
+    host?.dashboardHost?.ready?.();
+  }
+})();
+const poll = setInterval(() => {
+  if (
+    !document.hidden &&
+    page !== "engine" &&
+    tasks.some((t) => ["queued", "warming", "running"].includes(t.status))
+  )
+    refresh();
+}, 4000);
+window.addEventListener("pagehide", () => clearInterval(poll));
