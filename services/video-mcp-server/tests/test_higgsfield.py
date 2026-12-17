@@ -413,6 +413,32 @@ class HiggsfieldTest(unittest.TestCase):
         record = self.create(model="magi_2", duration_seconds=7)
         self.assertEqual(record.request["resolution"], "1080p")
 
+    @patch("app.providers.higgsfield.validate_reference_media")
+    def test_happy_wan_six_images_and_music(self, probe):
+        refs = {"images": [], "audios": []}
+        for i in range(7):
+            name, mime, group = ("clip.wav", "audio/wav", "audios") if i == 6 else (f"{i}.png", "image/png", "images")
+            asset = self.executor.artifacts.create_from_chunks(project_id=PROJECT, operation="import",
+                filename=name, media_type=mime, chunks=[bytes([i]) * 64])
+            refs[group].append({"artifact_id": asset.artifact_id, "purpose": "reference"})
+        def receive(req):
+            if req.method != 'PUT':
+                return self.respond(req)
+            project, sha, fmt = req.url.path.split("/")[-3:]
+            return httpx.Response(200, json={"status": "committed", "project_id": project, "sha256": sha,
+                "format": fmt, "size": len(req.content), "kind": req.headers["X-Media-Kind"]})
+        provider = self.executor.higgsfield
+        provider.client = httpx.Client(transport=httpx.MockTransport(receive))
+        record = self.create(model="happy_wan", duration_seconds=5, aspect_ratio="16:9",
+                             resolution="720p", references=refs)
+        payload = provider.generation_payload(record.request)
+        self.assertEqual([item["kind"] for item in payload["references"]], ["image"] * 6 + ["audio"])
+        self.assertEqual(probe.call_args.args[1], "audio/wav")
+        with self.assertRaises(ValueError):
+            self.create(model="wan3_0", references=refs)
+        with self.assertRaises(ValueError):
+            self.create(model="happy_wan", references={"images": refs["images"] * 9})
+
     def test_happy_wan_dance_quote(self):
         self.check_mixed_quote("happy_wan", 45, "720p")
 

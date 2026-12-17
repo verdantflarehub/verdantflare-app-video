@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
@@ -178,9 +178,9 @@ class Reference(BaseModel):
 
 class References(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    images: list[Reference] = Field(default_factory=list, max_length=9)
-    videos: list[Reference] = Field(default_factory=list, max_length=3)
-    audios: list[Reference] = Field(default_factory=list, max_length=3)
+    images: list[Reference] = Field(default_factory=list, max_length=50)
+    videos: list[Reference] = Field(default_factory=list, max_length=10)
+    audios: list[Reference] = Field(default_factory=list, max_length=10)
 
 
 class Submission(BaseModel):
@@ -201,6 +201,14 @@ class Submission(BaseModel):
     budget_limit: str | None = Field(default=None, max_length=32)
     workflow_params: dict[str, object] | None = None
     references: References
+
+    @model_validator(mode="after")
+    def reference_counts(self):
+        if (self.route, self.model) != ("higgsfield", "happy_wan"):
+            refs = self.references
+            if len(refs.images) > 9 or len(refs.videos) > 3 or len(refs.audios) > 3:
+                raise ValueError("unsupported_references")
+        return self
 
 
 class ImportRequest(BaseModel):

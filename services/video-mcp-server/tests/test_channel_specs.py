@@ -64,7 +64,8 @@ class ChannelSpecificationTests(unittest.TestCase):
         self.assertEqual(magi['duration_seconds']['maximum'], 30)
         for route in (happy, magi):
             self.assertEqual(route['reference_limits']['duration_seconds']['videos'], route['duration_seconds'])
-        self.assertEqual(happy['reference_limits']['by_mode']['reference_to_video']['videos'], 1)
+        self.assertEqual(happy['reference_limits']['by_mode']['reference_to_video'],
+                         {'images': 50, 'videos': 10, 'audios': 10, 'total': 70, 'minimum_total': 1})
         self.assertEqual(routes['higgsfield', 'wan3_0']['reference_limits']['total'], 5)
         self.assertEqual(routes['higgsfield', 'grok_video_v15_lite']['reference_limits']['total'], 0)
 

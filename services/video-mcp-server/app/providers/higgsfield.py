@@ -18,6 +18,7 @@ from ..tasks import TaskConflict
 from ..media_validation import validate_reference_media
 from ..channel_errors import ChannelError, check_response, channel_error
 
+HAPPY_WAN_LIMITS = {"images": 50, "videos": 10, "audios": 10}
 MODELS = {"grok_video_v15_lite": (2, 15), "seedance_2_5": (4, 15), "magi_2": (2, 30), "happy_wan": (2, 45), "wan3_0": (2, 15),
           "seedance_2_5_draft": (4, 15), "minimax_h3": (4, 15)}
 RATIOS = {"16:9", "9:16", "4:3", "3:4", "1:1"}
@@ -56,8 +57,9 @@ class HiggsfieldAdapter(MembershipAccess):
                            ["text_to_video", "image_to_video", "first_last_frame_to_video", "reference_to_video"] if model == "minimax_h3" else
                            ["text_to_video", "reference_to_video"] if model in {"magi_2", "happy_wan", "wan3_0", "seedance_2_5"} else
                            ["text_to_video"]),
-                 "reference_limits": ({"images": 9, "videos": 3, "audios": 0} if model == "minimax_h3" else
-                                      {"images": 4, "videos": 1, "audios": 0} if model in {"magi_2", "happy_wan", "wan3_0", "seedance_2_5", "seedance_2_5_draft"} else None),
+                 "reference_limits": (dict(HAPPY_WAN_LIMITS) if model == "happy_wan" else
+                                      {"images": 9, "videos": 3, "audios": 0} if model == "minimax_h3" else
+                                      {"images": 4, "videos": 1, "audios": 0} if model in {"magi_2", "wan3_0", "seedance_2_5", "seedance_2_5_draft"} else None),
                  "poll": True, "cancel": False, "callback": False, "verification_status": "not_recorded"}
                 for model, bounds in MODELS.items()]
 
@@ -81,15 +83,17 @@ class HiggsfieldAdapter(MembershipAccess):
         if not isinstance(references, dict) or set(references) - {"images", "videos", "audios"}:
             raise ValueError("invalid_references")
         refs = {k: references.get(k, []) for k in ("images", "videos", "audios")}
-        if any(not isinstance(v, list) for v in refs.values()) or refs["audios"]:
+        if any(not isinstance(v, list) for v in refs.values()):
             raise ValueError("unsupported_references")
         mixed = model in {"magi_2", "happy_wan", "wan3_0", "seedance_2_5", "seedance_2_5_draft", "minimax_h3"}
         frame_capable = model == "minimax_h3"
         max_images = 9 if model == "minimax_h3" else (4 if mixed else 1)
         max_videos = 3 if model == "minimax_h3" else (1 if mixed else 0)
-        if len(refs["images"]) > max_images or len(refs["videos"]) > max_videos:
+        limits = HAPPY_WAN_LIMITS if model == "happy_wan" else {
+            "images": max_images, "videos": max_videos, "audios": 0}
+        if any(len(refs[group]) > limit for group, limit in limits.items()):
             raise ValueError("unsupported_references")
-        has_refs = bool(refs["images"] or refs["videos"])
+        has_refs = any(refs.values())
         if model == "seedance_2_5_draft" and not has_refs:
             raise ValueError("reference_to_video_required")
         frame_purposes = [ref.get("purpose") for ref in refs["images"] if isinstance(ref, dict) and ref.get("purpose") in {"first_frame", "last_frame"}]
@@ -117,7 +121,7 @@ class HiggsfieldAdapter(MembershipAccess):
         else:
             resolved_mode = "reference_to_video" if mixed and has_refs else "image_to_video" if has_refs else "text_to_video"
             if mixed:
-                for group, kind in (("images", "image"), ("videos", "video")):
+                for group, kind in (("images", "image"), ("videos", "video"), ("audios", "audio")):
                     for ref in refs[group]:
                         if (not isinstance(ref, dict) or set(ref) != {"artifact_id", "purpose"} or
                                 not isinstance(ref["purpose"], str) or not 0 < len(ref["purpose"]) <= 256 or
@@ -126,6 +130,9 @@ class HiggsfieldAdapter(MembershipAccess):
                         path, info = self.reference_source(project_id, ref["artifact_id"], kind)
                         if kind == "video":
                             validate_reference_media(path, "video/mp4", video_limit=high, probe_only=True)
+                        elif kind == "audio":
+                            mime = "audio/wav" if info["format"] == "wav" else "audio/mpeg"
+                            validate_reference_media(path, mime, probe_only=True)
                         sources.append(info)
             elif refs["images"]:
                 raise ValueError("unsupported_references")
@@ -203,7 +210,7 @@ class HiggsfieldAdapter(MembershipAccess):
                                         "format": end_source["mime"].split("/")[1]}
         if p.get("sources"):
             references = []
-            for group, kind in (("images", "image"), ("videos", "video")):
+            for group, kind in (("images", "image"), ("videos", "video"), ("audios", "audio")):
                 for ref in p["references"][group]:
                     path, info = self.reference_source(p["project_id"], ref["artifact_id"], kind)
                     if len(references) >= len(p["sources"]) or info != p["sources"][len(references)]:
