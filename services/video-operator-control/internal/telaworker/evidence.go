@@ -28,7 +28,7 @@ func (e *windowEvidence) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 func (e *windowEvidence) finishLine() {
-	if strings.HasPrefix(string(e.line), "context_window ") {
+	if strings.HasPrefix(string(e.line), "context_window ") || strings.HasPrefix(string(e.line), "window_step phase=joint ") {
 		if e.overflow {
 			e.ambiguous = true
 		}

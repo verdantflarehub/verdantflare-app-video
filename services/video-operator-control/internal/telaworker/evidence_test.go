@@ -4,6 +4,7 @@ import "testing"
 
 func TestWindowEvidence(t *testing.T) {
 	for log, want := range map[string]any{
+		"window_step phase=joint step=1/8 windows=4 ms=15": 4, "window_step phase=joint windows=4\ncontext_window windows=2": nil,
 		"prompt windows=5": nil, "context_window windows=1\n": 1,
 		"context_window stride=17 windows=3":                 3,
 		"context_window windows=2\ncontext_window windows=1": nil,

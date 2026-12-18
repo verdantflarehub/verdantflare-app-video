@@ -154,6 +154,14 @@ func Validate(inv Inventory, a map[string]any) (map[string]any, string, error) {
 		return reject("seed")
 	}
 	out["seed"] = int(seed)
+	if value, ok := a["window_frames"]; ok {
+		n, valid := number(value)
+		if !valid || (n != 124 && n != 209) || a["example"] != nil || (mode != "I2VA" && mode != "REF2VA" && mode != "FaceFix") {
+			return reject("window_frames")
+		}
+		allow["window_frames"] = true
+		out["window_frames"] = int(n)
+	}
 	if id, ok := a["example"]; ok {
 		if id != "crush" || mode != "REF2VA" || inv.ExampleProblem() != "" || prompt != inv.CrushPrompt || seed != 1489 || out["width"] != nil || out["seconds"] != nil || out["source"] == nil || out["reference"] == nil {
 			return reject("example")

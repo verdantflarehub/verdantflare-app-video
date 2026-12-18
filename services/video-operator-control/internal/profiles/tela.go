@@ -20,6 +20,7 @@ func TelaProfile(path string) operator.Profile {
 	for _, k := range []string{"seconds", "denoise"} {
 		fields[k] = map[string]any{"type": "number"}
 	}
+	fields["window_frames"] = map[string]any{"type": "integer", "enum": []int{124, 209}, "description": "Optional I2VA, REF2VA or FaceFix context window. Omit for auto."}
 	schema := map[string]any{"type": "object", "properties": fields, "additionalProperties": false, "required": []string{"project_id", "revision", "version", "mode", "prompt", "seed"}}
 	return operator.Profile{AppID: "tela", DisplayName: "Tela", AppVersion: "0.1.0", TaskPrefix: "tela", MediaKind: "video", ProjectScopedReads: true, StatusTool: "tela.status",
 		Workloads: []engine.Workload{{Name: "tela-worker", DisplayName: "Tela", StageID: "render", ConsumerKind: "h3", ReclaimMode: "epoch_unload", Endpoint: "tela", TokenEnv: "TELA_WORKER_TOKEN", URL: env("TELA_WORKER_URL", "http://tela-worker:8080"), IdleScaleToZero: true, IdleSeconds: 300}},

@@ -169,3 +169,30 @@ func TestExtendLock(t *testing.T) {
 		}
 	}
 }
+
+func TestControlledWindows(t *testing.T) {
+	a := map[string]any{"mode": "I2VA", "first": "frame", "prompt": "A lake", "version": "0.5.22", "revision": fixture().Revision(), "width": 1280, "height": 704, "seconds": 20, "seed": 1489}
+	for _, n := range []any{124, 209.0, 0, 125, "124", 124.5, nil} {
+		a["window_frames"] = n
+		out, _, err := Validate(fixture(), a)
+		if n != 124 && n != 209.0 {
+			if err == nil {
+				t.Fatal(n)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd, e := RenderArgs(out, false, 0)
+		if e != nil || !strings.Contains(strings.Join(cmd, " "), fmt.Sprint("--window-frames ", n, " --window-overlap 22")) {
+			t.Fatal(cmd, e)
+		}
+	}
+	a["mode"] = "T2VA"
+	delete(a, "first")
+	a["window_frames"] = 124
+	if _, _, err := Validate(fixture(), a); err == nil {
+		t.Fatal("unsupported mode")
+	}
+}

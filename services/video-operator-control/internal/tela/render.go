@@ -39,6 +39,9 @@ func RenderArgs(params map[string]any, maskPNG bool, sourceFrames int) ([]string
 		lora = "minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors"
 	}
 	args := []string{"render", "--checkpoint", checkpoint, "--lora", lora + ":1.0:fold", "--quant", "dit=int8", "--quant", "text=int8", "--spark", "on", "--seed", fmt.Sprint(params["seed"]), "--prompt", "@prompt.txt", "-o", "output.mp4"}
+	if frames, ok := number(params["window_frames"]); ok {
+		args = append(args, "--window-frames", strconv.Itoa(int(frames)), "--window-overlap", "22")
+	}
 	if mode != "Dub" {
 		args = append(args, "--quant", "vae-video-dec=int8")
 	}

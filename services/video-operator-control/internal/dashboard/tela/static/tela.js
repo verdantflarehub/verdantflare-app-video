@@ -670,6 +670,7 @@ async function submit() {
       prompt: $("desc").value.trim(),
       seed: args.seed,
     };
+  if (args.window_frames && args.mode === m) data.window_frames = args.window_frames;
   if (!data.prompt) return warn("请填写提示词");
   for (const key of slotList[m]) if (args[key]) data[key] = args[key];
   if (m === "Inpaint" || m === "FaceFix") data.denoise = args.denoise;
