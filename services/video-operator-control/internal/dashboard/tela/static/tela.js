@@ -563,6 +563,41 @@ $("refreshGallery").onclick = refresh;
 $("layout").onclick = () => {
   $("layout").textContent = $("wall").classList.toggle("large") ? "查看 · 大图流" : "查看 · 网格画廊";
 };
+function stateCard(t, date) {
+  const failed = t.status === "failed";
+  const active = ["queued", "warming", "running"].includes(t.status);
+  const card = el("article", null, "work state " + (active ? "active" : failed ? "failed" : "cancelled"));
+  const shot = el("div", null, "shot");
+  const tags = el("div", null, "tags");
+  const low = el("div", null, "tags low");
+  const note = el("div", null, "state-note");
+  const cap = el("div", null, "cap");
+  const meta = el("div", null, "meta");
+  const phase = {queued:"等待调度", warming:"正在启动引擎", running:"正在生成视频",
+    cancelled:"已停止生成", succeeded:"等待取回成片"};
+  const reason = failed
+    ? (t.errorCode === "RUNTIME_REJECTED" && t.errorMessage?.includes("403")
+      ? "渲染请求被拒绝（403），请检查 GPU 租约" : t.errorCode || "生成失败，请查看任务详情")
+    : t.wait_detail || phase[t.status] || "暂无成片";
+  tags.append(el("b", t.status === "succeeded" ? "待取回" : statuses[t.status] || t.status),
+    el("span", t.params?.mode || "Tela"));
+  low.append(el("span", sourceOf(t)));
+  const icon = el("i", active ? "…" : failed ? "!" : "×");
+  icon.setAttribute("aria-hidden", "true");
+  note.append(icon, el("span", reason));
+  shot.append(tags, note, low);
+  const edit = () => load(t);
+  const action = btn(failed || t.status === "cancelled" ? "重新编辑" : "查看任务", edit);
+  action.onclick = e => { e.stopPropagation(); edit(); };
+  meta.append(el("span", date), action);
+  cap.append(el("p", t.params?.prompt || t.taskId), meta);
+  card.append(shot, cap);
+  card.title = t.taskId + " · " + reason;
+  card.tabIndex = 0;
+  card.onclick = edit;
+  card.onkeydown = e => { if (e.target === card && e.key === "Enter") edit(); };
+  return card;
+}
 function gallery() {
   if (movie.open) { movie.addEventListener("close", gallery, {once:true}); return; }
   const mode = $("modeFilter").value, source = $("sourceFilter").value;
@@ -582,12 +617,11 @@ function gallery() {
     b.setAttribute("aria-pressed", k === filter ? "true" : "false");
     return b;
   }));
-  const shown = rows.filter(t => matches(t,filter));
+  const shown = rows.filter(t => matches(t,filter)).sort((a,b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
   $("summary").textContent = "显示 " + shown.length + " 条 · 共 " + tasks.length + " 条记录";
-  const wall = $("wall"), jobs = $("jobs");
+  const wall = $("wall");
   const existing = new Map(Array.from(wall.children, node => [node.dataset.key, node]));
   const cards = [];
-  jobs.replaceChildren();
   for (const t of shown) {
     const date = new Date(t.createdAt).toLocaleString("zh-CN", {month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"});
     if (t.status === "succeeded" && t.outputArtifactId) {
@@ -597,13 +631,7 @@ function gallery() {
       cards.push(card);
       continue;
     }
-    const job = el("div", null, "job" + (t.status === "failed" ? " fail" : ""));
-    const reason = t.errorCode === "RUNTIME_REJECTED" && t.errorMessage?.includes("403")
-      ? "渲染请求被拒绝（403），请检查 GPU 租约" : t.errorCode || t.waitReason || "";
-    job.append(el("b",statuses[t.status] || t.status), el("strong",t.params?.prompt || t.taskId),
-      el("span",reason), el("small",[t.params?.mode,date].join(" · ")),
-      btn(["failed","cancelled"].includes(t.status) ? "重新编辑" : "查看任务", () => load(t)));
-    jobs.append(job);
+    cards.push(stateCard(t, date));
   }
   if (!shown.length) {
     const empty = el("div",profile.projectRequired ? "当前未关联项目，无法查看作品。" : tasks.length ? "没有符合条件的作品　" : "暂无作品");
