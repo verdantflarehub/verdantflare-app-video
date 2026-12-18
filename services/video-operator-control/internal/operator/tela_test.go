@@ -66,6 +66,23 @@ func TestTelaAdmission(t *testing.T) {
 	}
 
 	original := s.Ledger.List("org-1", "prj")[0]
+	ms, _ := newServer(profile, profiles.SingleStagePlanner(profile.Workloads[0]), &stopped)
+	ms.ProjectACL = s.ProjectACL
+	ms.VerifyInput = s.VerifyInput
+	mcpArgs := map[string]any{"project_id": "prj", "idempotency_key": "mcp-test"}
+	for k, v := range args {
+		mcpArgs[k] = v
+	}
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "tela.render", "arguments": mcpArgs}})
+	for n := 0; n < 2; n++ {
+		got := do(ms, "POST", "/mcp", string(body), hdr)
+		if got.Code != 200 || !strings.Contains(got.Body.String(), "mcp-test") {
+			t.Fatalf("mcp %d %s", got.Code, got.Body.String())
+		}
+	}
+	if len(ms.Ledger.List("org-1", "prj")) != 1 {
+		t.Fatal("MCP replay created duplicate task")
+	}
 	delete(hdr, "X-Project-Id")
 	for _, path := range []string{"/api/v1/tasks", "/api/v1/tasks?project_id=prj"} {
 		got := do(s, "GET", path, "", hdr)

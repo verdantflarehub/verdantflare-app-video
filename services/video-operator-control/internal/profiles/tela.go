@@ -11,7 +11,7 @@ import (
 func TelaProfile(path string) operator.Profile {
 	kinds := map[string]string{"source": "tela-video", "first": "image", "last": "image", "reference": "image", "mask": "tela-mask"}
 	fields := map[string]any{"mode": map[string]any{"type": "string", "enum": tela.Modes}}
-	for _, k := range []string{"parent_task_id", "example", "revision", "version", "prompt", "project_id", "source", "first", "last", "reference", "mask"} {
+	for _, k := range []string{"idempotency_key", "parent_task_id", "example", "revision", "version", "prompt", "project_id", "source", "first", "last", "reference", "mask"} {
 		fields[k] = map[string]any{"type": "string"}
 	}
 	for _, k := range []string{"width", "height", "seed"} {

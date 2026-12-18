@@ -957,6 +957,18 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		if idem == "" {
 			idem = strings.TrimSpace(r.Header.Get("X-Idempotency-Key"))
 		}
+		if s.Profile.AppID == "tela" && call.Name == "tela.render" {
+			// Request identity belongs to the ledger, not to model parameters.
+			if raw, ok := call.Arguments["idempotency_key"]; ok {
+				key, valid := raw.(string)
+				if !valid || strings.TrimSpace(key) == "" || len(key) > 128 || key != idem {
+					writeMCPToolError(w, 400, rpc.ID, "INVALID_ARGUMENT", "invalid idempotency_key")
+					return
+				}
+			}
+			delete(call.Arguments, "idempotency_key")
+			delete(call.Arguments, "request_id")
+		}
 		task, _, status, err := s.submit(r.Context(), "mcp", p, call.Name, idem, call.Arguments)
 		if err != nil {
 			codeStr := firstCode(errCode(err), "INVALID_ARGUMENT")
