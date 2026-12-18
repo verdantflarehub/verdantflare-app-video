@@ -196,3 +196,26 @@ func TestControlledWindows(t *testing.T) {
 		t.Fatal("unsupported mode")
 	}
 }
+
+func TestCrushCalibration(t *testing.T) {
+	a := map[string]any{"mode": "REF2VA", "version": "0.5.22", "seed": 1489, "example": "crush", "source": "guide", "reference": "sheet", "frames": 73.0}
+	args, err := RenderArgs(a, false, 73)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := strings.Join(args, " ")
+	for _, s := range []string{"--size 0.92mp", "--frames 73", "--ref reference.png:0.92mp", "--ref source.mp4", "--audio forced", "--seed 1489", "--knots 1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0"} {
+		if strings.Count(cmd, s) != 1 {
+			t.Fatalf("missing or duplicate %s", s)
+		}
+	}
+	if _, err = RenderArgs(a, false, 72); err == nil {
+		t.Fatal("accepted wrong clip length")
+	}
+	delete(a, "example")
+	delete(a, "frames")
+	args, err = RenderArgs(a, false, 73)
+	if err != nil || strings.Contains(strings.Join(args, " "), "--knots") {
+		t.Fatal("changed ordinary REF2VA")
+	}
+}

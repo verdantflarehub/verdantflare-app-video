@@ -48,7 +48,13 @@ func RenderArgs(params map[string]any, maskPNG bool, sourceFrames int) ([]string
 	if fl {
 		args = append(args, "--sampler", "euler", "--cfg", "1.0", "--shift", "6/3", "--knots", "1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0", "--audio", "generate")
 	}
-	if params["width"] != nil {
+	if params["example"] == "crush" {
+		n, ok := number(params["frames"])
+		if mode != "REF2VA" || !ok || n != 73 || sourceFrames != 73 || params["width"] != nil || params["height"] != nil || params["window_frames"] != nil {
+			return nil, errors.New("invalid crush render parameters")
+		}
+		args = append(args, "--size", "0.92mp", "--knots", crushKnots)
+	} else if params["width"] != nil {
 		args = append(args, "--size", fmt.Sprintf("%vx%v", params["width"], params["height"]))
 	}
 	if n, ok := number(params["frames"]); ok {

@@ -169,7 +169,8 @@ func Validate(inv Inventory, a map[string]any) (map[string]any, string, error) {
 		out["example"] = "crush"
 		out["dataset"] = Dataset
 		out["rightsRef"] = inv.RightsRef
-		out["recipe"] = map[string]any{"referenceMP": 0.92, "audio": "forced", "spark": true, "dit": "int8", "text": "int8", "video": "int8", "lora": 1.0, "fold": true}
+		out["frames"] = 73
+		out["recipe"] = map[string]any{"outputMP": 0.92, "knots": crushKnots, "referenceMP": 0.92, "audio": "forced", "spark": true, "dit": "int8", "text": "int8", "video": "int8", "lora": 1.0, "fold": true}
 	}
 	for k := range a {
 		if !allow[k] {
@@ -192,6 +193,7 @@ func number(v any) (float64, bool) {
 const Dataset = "sfumato-ai/tela-showcase@af91fb6ce781227a58a894dff48334246fb5233a"
 const CrushVideo = "946480626ecfe76702a7dae19795e0cd2b539dff168972d41fb4df5ac4ac021d"
 const CrushSheet = "08226fd9af6b3d3ec283df9ebb3b55c3ab165502f863a4b8c2bf312fa7614a5d"
+const crushKnots = "1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0"
 const CrushPromptSHA = "bf5e58b0b8c669ab5b68b530c418154f58fa7d99a76dca3de5d975deb9607042"
 
 func (inv Inventory) Revision() string {
