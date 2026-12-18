@@ -64,7 +64,7 @@ let profile = {},
   task,
   args = {},
   page = "works",
-  filter = "",
+  filter = "succeeded",
   busy = false,
   lastKey = "",
   lastBody = "",
@@ -133,6 +133,7 @@ async function showMovie(v, taskId) {
       $("download").hidden = false;
     }
   } catch (e) {
+    if (v.isConnected && !v.controls) v.onerror?.();
     if (v.isConnected && v.controls) {
       $("screen").textContent = e.message || "视频读取失败";
       $("download").hidden = true;
@@ -482,54 +483,136 @@ function result() {
       }),
   );
 }
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme === "dark" ? "dark" : "light";
+}
+if (sdk?.theme) {
+  Promise.resolve(sdk.theme.get()).then(applyTheme).catch(() => {});
+  const off = sdk.theme.subscribe(applyTheme);
+  window.addEventListener("pagehide", () => { if (typeof off === "function") off(); });
+}
+const sourceOf = t => t.source === "mcp" ? "MCP 调用" : "UI 创作";
+const movie = $("movie"), player = $("moviePlayer");
+movie.onclose = () => {
+  player.pause();
+  player.removeAttribute("src");
+  $("movieSave").removeAttribute("href");
+};
+$("movieClose").onclick = () => movie.close();
+$("movie").onkeydown = e => { if(e.key === "Escape") movie.close(); };
+function movieCard(t, date) {
+  const card = el("article", null, "work");
+  card.tabIndex = 0;
+  card.title = t.taskId;
+  const shot = el("div", null, "shot"), cap = el("div", null, "cap");
+  const tags = el("div", null, "tags"), low = el("div", null, "tags low");
+  const spec = el("span", t.params?.mode), duration = el("span", "加载中");
+  tags.append(el("b", "已成片"), spec);
+  low.append(el("span", sourceOf(t)), duration);
+  const v = video(t.outputArtifactId, false, t.taskId);
+  v.preload = "auto";
+  v.onloadedmetadata = () => {
+    const seconds = Math.round(v.duration);
+    duration.textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+    spec.textContent = [t.params?.mode, v.videoWidth + "×" + v.videoHeight].filter(Boolean).join(" · ");
+    v.currentTime = Math.min(.7, v.duration / 2);
+  };
+  v.onerror = () => {
+    shot.classList.add("missing");
+    shot.replaceChildren(btn("封面加载失败 · 重试", e => {
+      e.stopPropagation();
+      card.replaceWith(movieCard(t, date));
+    }));
+  };
+  card.onmouseenter = () => { if (v.readyState >= 2) v.play().catch(() => {}); };
+  card.onmouseleave = () => {
+    v.pause();
+    if (v.readyState) v.currentTime = Math.min(.7, v.duration / 2);
+  };
+  const edit = () => { v.pause(); load(t); };
+  card.onclick = () => {
+    if (!v.readyState || !v.src) {
+      duration.textContent = "视频加载中…";
+      return;
+    }
+    v.pause();
+    $("movieTitle").textContent = spec.textContent + " · " + date;
+    $("movieSave").href = player.src = v.src;
+    $("movieSave").download = "Tela-" + t.taskId + ".mp4";
+    $("movieEdit").onclick = () => { movie.close(); edit(); };
+    movie.showModal();
+    player.play().catch(() => {});
+  };
+  card.onkeydown = e => { if (e.target === card && e.key === "Enter") card.click(); };
+  shot.append(v, tags, low);
+  const meta = el("div", null, "meta");
+  meta.append(el("span", date), btn("编辑视频 ↗", e => { e.stopPropagation(); edit(); }));
+  cap.append(el("p", t.params?.prompt || t.taskId), meta);
+  card.append(shot, cap);
+  return card;
+}
+function clearFilters() {
+  filter = "";
+  $("modeFilter").value = $("sourceFilter").value = $("query").value = "";
+  gallery();
+}
+for (const name of Object.keys(slotList)) $("modeFilter").append(new Option(name, name));
+$("modeFilter").onchange = $("sourceFilter").onchange = gallery;
+$("resetGallery").onclick = clearFilters;
+$("refreshGallery").onclick = refresh;
+$("layout").onclick = () => {
+  $("layout").textContent = $("wall").classList.toggle("large") ? "查看 · 大图流" : "查看 · 网格画廊";
+};
 function gallery() {
+  if (movie.open) { movie.addEventListener("close", gallery, {once:true}); return; }
+  const mode = $("modeFilter").value, source = $("sourceFilter").value;
+  const q = $("query").value.trim().toLowerCase();
+  const rows = tasks.filter(t => (!mode || t.params?.mode === mode) &&
+    (!source || sourceOf(t) === source) &&
+    [t.taskId, t.params?.prompt].join(" ").toLowerCase().includes(q));
+  const matches = (t, k) => !k || k === t.status ||
+    (k === "running" && ["queued", "warming"].includes(t.status));
   $("navWorksCount").textContent = tasks.length;
-  $("filters").replaceChildren(
-    ...["", "succeeded", "running", "failed"].map((k) =>
-      btn(
-        statuses[k] || "全部",
-        () => {
-          filter = k;
-          gallery();
-        },
-        k === filter ? "on" : "",
-      ),
-    ),
-  );
-  const nodes = tasks
-    .filter(
-      (t) =>
-        (!filter ||
-          filter === t.status ||
-          (filter === "running" && ["queued", "warming"].includes(t.status))) &&
-        [t.taskId, t.params?.prompt]
-          .join(" ")
-          .includes($("query").value.trim()),
-    )
-    .map((t) => {
-      const card = btn("", () => load(t), "work"),
-        shot = el("div", null, "shot"),
-        cap = el("div", null, "cap");
-      if (t.outputArtifactId && t.status === "succeeded")
-        shot.append(video(t.outputArtifactId, false, t.taskId));
-      shot.append(el("span", statuses[t.status] || t.status, "stamp"));
-      cap.append(
-        el("strong", (t.params?.prompt || t.taskId).slice(0, 40)),
-        el(
-          "small",
-          [
-            t.params?.mode,
-            t.source === "mcp" ? "MCP 调用" : "UI 创作",
-            new Date(t.createdAt).toLocaleString(),
-          ].join(" · "),
-        ),
-      );
-      card.append(shot, cap);
-      return card;
-    });
-  $("wall").replaceChildren(
-    ...(nodes.length ? nodes : [el("p", profile.projectRequired ? "当前未关联项目，无法查看作品。" : tasks.length ? "暂无匹配的作品" : "暂无作品")]),
-  );
+  $("filters").replaceChildren(...["", "succeeded", "running", "failed", "cancelled"].map(k => {
+    const text = k === "succeeded" ? "已成片" : statuses[k] || "全部";
+    const b = btn(text + " " + rows.filter(t => matches(t,k)).length, () => {
+      filter = k;
+      gallery();
+    }, k === filter ? "on" : "");
+    b.setAttribute("aria-pressed", k === filter ? "true" : "false");
+    return b;
+  }));
+  const shown = rows.filter(t => matches(t,filter));
+  $("summary").textContent = "显示 " + shown.length + " 条 · 共 " + tasks.length + " 条记录";
+  const wall = $("wall"), jobs = $("jobs");
+  const existing = new Map(Array.from(wall.children, node => [node.dataset.key, node]));
+  const cards = [];
+  jobs.replaceChildren();
+  for (const t of shown) {
+    const date = new Date(t.createdAt).toLocaleString("zh-CN", {month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"});
+    if (t.status === "succeeded" && t.outputArtifactId) {
+      const key = t.taskId + ":" + t.outputArtifactId;
+      const card = existing.get(key) || movieCard(t,date);
+      card.dataset.key = key;
+      cards.push(card);
+      continue;
+    }
+    const job = el("div", null, "job" + (t.status === "failed" ? " fail" : ""));
+    const reason = t.errorCode === "RUNTIME_REJECTED" && t.errorMessage?.includes("403")
+      ? "渲染请求被拒绝（403），请检查 GPU 租约" : t.errorCode || t.waitReason || "";
+    job.append(el("b",statuses[t.status] || t.status), el("strong",t.params?.prompt || t.taskId),
+      el("span",reason), el("small",[t.params?.mode,date].join(" · ")),
+      btn(["failed","cancelled"].includes(t.status) ? "重新编辑" : "查看任务", () => load(t)));
+    jobs.append(job);
+  }
+  if (!shown.length) {
+    const empty = el("div",profile.projectRequired ? "当前未关联项目，无法查看作品。" : tasks.length ? "没有符合条件的作品　" : "暂无作品");
+    empty.id = "empty";
+    if (tasks.length) empty.append(btn("清除筛选",clearFilters));
+    cards.push(empty);
+  }
+  if (wall.children.length !== cards.length || cards.some((c,i) => wall.children[i] !== c))
+    wall.replaceChildren(...cards);
 }
 async function refresh() {
   const seq = ++serial;
@@ -760,7 +843,7 @@ function go(p) {
   $("studio").hidden = p !== "studio";
   $("pageEngine").hidden = p !== "engine";
   $("headerBreadcrumb").textContent =
-    p === "works" ? "" : p === "engine" ? "/ 引擎监控" : "/ 创建与编辑";
+    p === "works" ? "MiniMax H3 · 视频生成与编辑" : p === "engine" ? "/ 引擎监控" : "/ 创建与编辑";
   if (p !== "studio") $("screen").querySelector("video")?.pause();
   if (p === "engine") monitor();
   if (p === "works") refresh();
@@ -849,15 +932,6 @@ $("more").onclick = changeParams;
 $("query").oninput = gallery;
 $("submit").onclick = submit;
 for (const id of ["size", "length"]) $(id).onchange = () => custom(id);
-Array.from($("layout").children).forEach(
-  (b, i) =>
-    (b.onclick = () => {
-      $("wall").classList.toggle("large", i === 1);
-      Array.from($("layout").children).forEach((x) =>
-        x.classList.toggle("on", x === b),
-      );
-    }),
-);
 document
   .querySelectorAll(".page-tab")
   .forEach((b) => (b.onclick = () => go(b.dataset.page)));
