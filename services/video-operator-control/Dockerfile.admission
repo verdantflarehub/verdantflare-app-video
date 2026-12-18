@@ -1,0 +1,12 @@
+FROM golang:1.24-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY internal ./internal
+RUN CGO_ENABLED=0 go test -trimpath -c -o /out/admission ./internal/operator && /out/admission -test.run '^TestTelaMissingWeights$'
+
+FROM scratch
+COPY --from=build /out/admission /admission
+USER 65532:65532
+ENV TELA_TEST_INVENTORY=/etc/tela/inventory.json
+ENTRYPOINT ["/admission","-test.v","-test.run","^TestTelaMissingWeights$"]
