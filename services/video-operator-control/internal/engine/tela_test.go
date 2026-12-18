@@ -24,6 +24,10 @@ func TestTelaSingleResult(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/v1/tela":
+			var body map[string]any
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body["window_frames"] != float64(124) {
+				t.Error("window size missing in worker request")
+			}
 			if r.Header.Get("X-VF-GPU-Lease-ID") != "lease" {
 				t.Error("grant missing")
 			}
@@ -46,7 +50,7 @@ func TestTelaSingleResult(t *testing.T) {
 	defer server.Close()
 	t.Setenv("TELA_WORKER_TOKEN", "fixture")
 	w := Workload{Endpoint: "tela", StageID: "render", TokenEnv: "TELA_WORKER_TOKEN", URL: server.URL}
-	args := map[string]any{"project_id": "p", "input_sha256": map[string]any{}}
+	args := map[string]any{"project_id": "p", "window_frames": 124, "input_sha256": map[string]any{}}
 	if c.Submit(ctx, w, "stage", args, nil) == nil {
 		t.Fatal("missing grant")
 	}

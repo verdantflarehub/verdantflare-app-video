@@ -376,7 +376,7 @@ func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload ma
 			return nil, "", errors.New("missing input digest inventory")
 		}
 		body := map[string]any{"project_id": proj, "idempotency_key": engineKey, "input_sha256": admitted}
-		for _, k := range []string{"mode", "version", "weights", "seed", "prompt", "width", "height", "seconds", "frames", "denoise", "example", "dataset", "recipe", "rightsRef"} {
+		for _, k := range []string{"mode", "version", "weights", "seed", "prompt", "width", "height", "seconds", "frames", "denoise", "window_frames", "example", "dataset", "recipe", "rightsRef"} {
 			if v, present := payload[k]; present {
 				body[k] = v
 			}
