@@ -1,8 +1,7 @@
 const $ = (id) => document.getElementById(id);
 const host = window.$wujie?.props;
 const sdk = host?.appSDK || host?.sdk || window.AppSDK || window.__VF_APP_SDK__;
-async function api(path, body) {
-  const method = body ? "POST" : "GET";
+async function api(path, body, method = body ? "POST" : "GET") {
   if (sdk?.app?.request) {
     const r = await sdk.app.request({
       path: "/api/v1/" + path,
@@ -934,7 +933,7 @@ $("detail").onclick = () => {
     items.push(
       btn("取消排队", async () => {
         try {
-          await api("tasks/" + encodeURIComponent(t.taskId) + "/cancel", {});
+          await api("tasks/" + encodeURIComponent(t.taskId) + "/cancel", undefined, "POST");
           $("modal").close();
           refresh();
         } catch (e) {
