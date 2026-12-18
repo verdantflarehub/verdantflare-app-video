@@ -252,6 +252,7 @@ type Server struct {
 	ProjectACL              ProjectVerifier
 	Materials               func(context.Context, string) ([]engine.Material, error)
 	VerifyInput             func(project, artifactID, kind string) (string, error)
+	ProbeTela               func(context.Context, string, string) (int, bool, error)
 	ProbeMotion             func(context.Context, string, string) (map[string]any, error)
 	IsStopped               func(ctx context.Context) bool
 	// Async runs Execute in a goroutine (production); tests may run inline.
@@ -739,6 +740,25 @@ func (s *Server) validateInputs(ctx context.Context, p principal, toolName strin
 	if len(tool.InputKinds) > 0 {
 		params["input_sha256"] = digests
 		if s.Profile.AppID == "tela" {
+			if params["mode"] == "Extend" {
+				if s.ProbeTela == nil {
+					return ToolSpec{}, "", nil, "", http.StatusServiceUnavailable, errors.New("PROBE_UNAVAILABLE")
+				}
+				frames, audio, probeErr := s.ProbeTela(ctx, projectID, input)
+				if probeErr != nil {
+					code := http.StatusBadRequest
+					switch errCode(probeErr) {
+					case "PROBE_UNAVAILABLE":
+						code = http.StatusServiceUnavailable
+					case "NOT_FOUND":
+						code = http.StatusNotFound
+					}
+					return ToolSpec{}, "", nil, "", code, probeErr
+				}
+				if err := tela.ValidateExtend(frames, audio); err != nil {
+					return ToolSpec{}, "", nil, "", http.StatusBadRequest, errors.New("INVALID_ARGUMENT: " + err.Error())
+				}
+			}
 			if e := tela.VerifyExample(params, digests); e != nil {
 				return ToolSpec{}, "", nil, "", http.StatusBadRequest, errors.New("INVALID_ARGUMENT: " + e.Error())
 			}

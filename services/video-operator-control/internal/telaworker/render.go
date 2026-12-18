@@ -172,6 +172,12 @@ func (r Renderer) Run(ctx context.Context, body map[string]any) (res Result, err
 			return res, e
 		}
 		res.Execution["source"] = src
+		if params["mode"] == "Extend" {
+			audio, _ := src["audio_streams"].([]map[string]any)
+			if err := tela.ValidateExtend(sourceFrames, len(audio) > 0); err != nil {
+				return res, err
+			}
+		}
 		if params["example"] == "crush" && sourceFrames != 73 {
 			return res, errors.New("unexpected source length")
 		}

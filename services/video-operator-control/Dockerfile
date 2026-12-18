@@ -17,6 +17,12 @@ COPY --from=build /out/control /control
 EXPOSE 8080
 ENTRYPOINT ["/control"]
 
+FROM debian:bookworm-slim AS tela-control
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/control /control
+EXPOSE 8080
+ENTRYPOINT ["/control"]
+
 FROM gcr.io/distroless/static AS control
 COPY --from=build /out/control /control
 EXPOSE 8080

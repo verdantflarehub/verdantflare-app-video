@@ -125,7 +125,7 @@ func Run(profile operator.Profile, plan func([]engine.Workload) cluster.Planner)
 	if acl := operator.NewAppProjectVerifierFromEnv(os.Getenv); acl != nil {
 		projACL = acl
 	}
-	srv := &operator.Server{TelaValidationProject: strings.TrimSpace(os.Getenv("TELA_VALIDATION_PROJECT")), MotionValidationProject: strings.TrimSpace(os.Getenv("H3_MOTION_VALIDATION_PROJECT")), Profile: profile, Ledger: ledger, Runtime: rt, Exec: runner, Controller: runner, ProjectACL: projACL, Materials: engineClient.Materials, VerifyInput: engineClient.VerifyInputDigest, ProbeMotion: engineClient.ProbeMotion, IsStopped: gate.IsStopped, Async: true,
+	srv := &operator.Server{TelaValidationProject: strings.TrimSpace(os.Getenv("TELA_VALIDATION_PROJECT")), MotionValidationProject: strings.TrimSpace(os.Getenv("H3_MOTION_VALIDATION_PROJECT")), Profile: profile, Ledger: ledger, Runtime: rt, Exec: runner, Controller: runner, ProjectACL: projACL, Materials: engineClient.Materials, VerifyInput: engineClient.VerifyInputDigest, ProbeMotion: engineClient.ProbeMotion, ProbeTela: engineClient.ProbeTela, IsStopped: gate.IsStopped, Async: true,
 		Studio: dashboard.NewHandler(profile.Release(), studioToken)}
 	go func() {
 		stopTicker := time.NewTicker(1500 * time.Millisecond)

@@ -16,7 +16,7 @@ concurrency:
 
 env:
   SERVICE: tela-worker
-  VERSION: 0.1.9
+  VERSION: 0.1.10
 
 jobs:
   build:
@@ -32,7 +32,7 @@ jobs:
             file: Dockerfile.tela
           - image: tela-control
             context: services/video-operator-control
-            target: control
+            target: tela-control
             file: Dockerfile
     steps:
       - uses: actions/checkout@v4

@@ -6,6 +6,22 @@ import (
 	"strconv"
 )
 
+// ValidateExtend checks the locked span at offset zero in Tela 0.5.22.
+func ValidateExtend(frames int, audio bool) error {
+	first, step, kind := 5, 17, "静音"
+	if audio {
+		first, step, kind = 39, 51, "带音轨"
+	}
+	if frames >= first && (frames-first)%step == 0 {
+		return nil
+	}
+	n := first
+	if frames > first {
+		n += ((frames - first) / step) * step
+	}
+	return fmt.Errorf("续写源片共 %d 帧。%s视频请选用 %d 或 %d 帧的片段。", frames, kind, n, n+step)
+}
+
 // RenderArgs uses task-local filenames only. The worker stages verified
 // artifacts and writes prompt.txt before invoking tela without a shell.
 func RenderArgs(params map[string]any, maskPNG bool, sourceFrames int) ([]string, error) {

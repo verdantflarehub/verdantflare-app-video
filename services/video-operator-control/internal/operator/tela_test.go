@@ -134,6 +134,29 @@ func TestTelaAdmission(t *testing.T) {
 	if e != nil || parent.ErrorCode != "RENDER_FAILED" || parent.ParamsDigest != original.ParamsDigest || parent.Status != "failed" {
 		t.Fatal("original modified")
 	}
+	delete(args, "parent_task_id")
+	hdr["X-Project-Id"] = "prj"
+	args["mode"] = "Extend"
+	args["source"] = "clip"
+	key = "extend-90"
+	s.VerifyInput = func(project, id, kind string) (string, error) { return strings.Repeat("f", 64), nil }
+	post(503, "PROBE_UNAVAILABLE")
+	before := len(j.Snapshot())
+	count := 73
+	s.ProbeTela = func(_ context.Context, project, id string) (int, bool, error) {
+		if project != "prj" || id != "clip" {
+			t.Fatalf("unexpected source %s %s", project, id)
+		}
+		return count, true, nil
+	}
+	post(400, "73 帧")
+	count = 124
+	post(400, "90 或 141")
+	if len(j.Snapshot()) != before {
+		t.Fatal("invalid source enqueued")
+	}
+	count = 90
+	post(201, "tela.render")
 }
 
 type denyTelaProject struct{}

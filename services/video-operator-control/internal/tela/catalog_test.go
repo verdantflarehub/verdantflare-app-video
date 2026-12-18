@@ -158,3 +158,14 @@ func TestModelReplacement(t *testing.T) {
 		}
 	}
 }
+
+func TestExtendLock(t *testing.T) {
+	for _, n := range []int{0, 5, 22, 38, 39, 40, 73, 90, 124, 141, 192} {
+		for _, audio := range []bool{true, false} {
+			valid := n == 39 || n == 90 || n == 141 || n == 192 || (!audio && (n == 5 || n == 22 || n == 73 || n == 124))
+			if (ValidateExtend(n, audio) == nil) != valid {
+				t.Errorf("frames=%d audio=%t", n, audio)
+			}
+		}
+	}
+}
