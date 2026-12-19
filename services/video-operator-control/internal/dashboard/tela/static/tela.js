@@ -81,15 +81,17 @@ const url = (id) =>
   encodeURIComponent(id) +
   "/content";
 const loading = new Map();
-async function readMovie(taskId) {
+async function readMovie(taskId, role = "") {
+  let type;
   let bytes, hash, offset = 0;
   for (let part = 0; ; part++) {
-    const chunk = await api("tasks/" + encodeURIComponent(taskId) + "/content/" + part);
+    const chunk = await api("tasks/" + encodeURIComponent(taskId) + (role ? "/inputs/" + role + "/" : "/content/") + part);
     if (!bytes) {
       if (!Number.isSafeInteger(chunk.size) || chunk.size <= 0 || chunk.size > 128 * 1024 * 1024)
         throw Error("成片大小超出预览范围");
       bytes = new Uint8Array(chunk.size);
       hash = chunk.sha256;
+      type = chunk.type || "video/mp4";
     }
     if (chunk.size !== bytes.length || hash !== chunk.sha256 || !chunk.data)
       throw Error("成片分段不一致");
@@ -101,7 +103,7 @@ async function readMovie(taskId) {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   if (Array.from(digest, x => x.toString(16).padStart(2, "0")).join("") !== hash)
     throw Error("成片校验失败");
-  return new Blob([bytes], { type: "video/mp4" });
+  return new Blob([bytes], { type });
 }
 const urls = new Map();
 function releaseMovies() {
@@ -491,14 +493,6 @@ if (sdk?.theme) {
   window.addEventListener("pagehide", () => { if (typeof off === "function") off(); });
 }
 const sourceOf = t => t.source === "mcp" ? "MCP 调用" : "UI 创作";
-const movie = $("movie"), player = $("moviePlayer");
-movie.onclose = () => {
-  player.pause();
-  player.removeAttribute("src");
-  $("movieSave").removeAttribute("href");
-};
-$("movieClose").onclick = () => movie.close();
-$("movie").onkeydown = e => { if(e.key === "Escape") movie.close(); };
 function movieCard(t, date) {
   const card = el("article", null, "work");
   card.tabIndex = 0;
@@ -528,24 +522,9 @@ function movieCard(t, date) {
     v.pause();
     if (v.readyState) v.currentTime = Math.min(.7, v.duration / 2);
   };
-  const edit = () => { v.pause(); load(t); };
-  card.onclick = () => {
-    if (!v.readyState || !v.src) {
-      duration.textContent = "视频加载中…";
-      return;
-    }
-    v.pause();
-    $("movieTitle").textContent = spec.textContent + " · " + date;
-    $("movieSave").href = player.src = v.src;
-    $("movieSave").download = "Tela-" + t.taskId + ".mp4";
-    $("movieEdit").onclick = () => { movie.close(); edit(); };
-    movie.showModal();
-    player.play().catch(() => {});
-  };
-  card.onkeydown = e => { if (e.target === card && e.key === "Enter") card.click(); };
-  shot.append(v, tags, low);
-  const meta = el("div", null, "meta");
-  meta.append(el("span", date), btn("编辑视频 ↗", e => { e.stopPropagation(); edit(); }));
+  shot.append(v,tags,low);
+  const meta = el("div",null,"meta");
+  cardActions(card,meta,t,date);
   cap.append(el("p", t.params?.prompt || t.taskId), meta);
   card.append(shot, cap);
   return card;
@@ -585,20 +564,14 @@ function stateCard(t, date) {
   icon.setAttribute("aria-hidden", "true");
   note.append(icon, el("span", reason));
   shot.append(tags, note, low);
-  const edit = () => load(t);
-  const action = btn(failed || t.status === "cancelled" ? "重新编辑" : "查看任务", edit);
-  action.onclick = e => { e.stopPropagation(); edit(); };
-  meta.append(el("span", date), action);
+  cardActions(card,meta,t,date);
   cap.append(el("p", t.params?.prompt || t.taskId), meta);
   card.append(shot, cap);
   card.title = t.taskId + " · " + reason;
   card.tabIndex = 0;
-  card.onclick = edit;
-  card.onkeydown = e => { if (e.target === card && e.key === "Enter") edit(); };
   return card;
 }
 function gallery() {
-  if (movie.open) { movie.addEventListener("close", gallery, {once:true}); return; }
   const mode = $("modeFilter").value, source = $("sourceFilter").value;
   const q = $("query").value.trim().toLowerCase();
   const rows = tasks.filter(t => (!mode || t.params?.mode === mode) &&
@@ -650,6 +623,11 @@ async function refresh() {
     if (typeof data.projectRequired === "boolean") profile.projectRequired = data.projectRequired;
     tasks = data.items || [];
     gallery();
+    if (page === "task") {
+      const current = tasks.find(t => t.taskId === viewed.taskId);
+      if (!current) go("works");
+      else if (current.status !== viewed.status || current.outputArtifactId !== viewed.outputArtifactId) openTask(current);
+    }
     const latest = task && tasks.find((t) => t.taskId === task.taskId);
     if (task && (!latest || latest.status !== task.status)) {
       task = latest;
@@ -864,14 +842,23 @@ async function monitor() {
 }
 function go(p) {
   page = p;
+  $("taskPage").hidden = p !== "task";
+  if (p !== "task") $("taskPage").replaceChildren();
+  document.querySelectorAll("video,audio").forEach(node => node.pause());
   document
     .querySelectorAll(".page-tab")
-    .forEach((b) => b.classList.toggle("active", b.dataset.page === p));
+    .forEach((b) => b.classList.toggle("active", b.dataset.page === (p === "task" ? "works" : p)));
   $("works").hidden = p !== "works";
   $("studio").hidden = p !== "studio";
   $("pageEngine").hidden = p !== "engine";
   $("headerBreadcrumb").textContent =
     p === "works" ? "MiniMax H3 · 视频生成与编辑" : p === "engine" ? "/ 引擎监控" : "/ 创建与编辑";
+  if (p === "task") {
+    const back = btn("我的作品",() => go("works"),"crumbLink");
+    const current = el("span","任务详情");
+    current.setAttribute("aria-current","page");
+    $("headerBreadcrumb").replaceChildren(" / ",back," / ",current);
+  }
   if (p !== "studio") $("screen").querySelector("video")?.pause();
   if (p === "engine") monitor();
   if (p === "works") refresh();
@@ -889,61 +876,166 @@ $("fromWorks").onclick = () =>
         }),
       ),
   );
-$("detail").onclick = () => {
-  if (!task) return;
-  const t = task,
-    items = [
-      el("p", statuses[t.status] || t.status),
-      el("p", t.errorCode || ""),
-      el("strong", "请求参数"),
-      el("pre", JSON.stringify(t.params, null, 2)),
-      el("strong", "执行与成片"),
-      el(
-        "pre",
-        t.stageOutputs
-          ? JSON.stringify(t.stageOutputs, null, 2)
-          : "暂无执行记录",
-      ),
-      btn(
-        ["failed", "cancelled"].includes(t.status)
-          ? "回填并准备重试"
-          : "回填原参数",
-        () => {
-          load(t);
-          $("modal").close();
-        },
-      ),
-    ];
-  if (t.parentTaskId) {
-    const parent = tasks.find((row) => row.taskId === t.parentTaskId);
-    const verb =
-      { retry: "重试", rerun: "复跑", variant: "参数变更" }[t.relation] ||
-      "来源";
-    const label = verb + " · " + t.parentTaskId;
-    items.unshift(
-      parent
-        ? btn(label, () => {
-            $("modal").close();
-            load(parent);
-          })
-        : el("p", label),
-    );
+const terminal = t => ["failed","cancelled","succeeded"].includes(t.status);
+const menu = $("taskMenu");
+function cancelQueued(t) {
+  return api("tasks/" + encodeURIComponent(t.taskId) + "/cancel", undefined, "POST")
+    .then(refresh).catch(e => warn(e));
+}
+function cardActions(card, meta, t, date) {
+  card.onclick = () => openTask(t);
+  card.onkeydown = e => {
+    if (e.target === card && ["Enter"," "].includes(e.key)) {
+      e.preventDefault();
+      openTask(t);
+    }
+  };
+  const more = btn("•••", e => {
+    e.stopPropagation();
+    const rect = more.getBoundingClientRect();
+    const remove = btn("删除任务", () => confirmRemoval(t), "danger");
+    remove.disabled = !terminal(t);
+    menu.replaceChildren(t.status === "queued" ? btn("取消排队", () => cancelQueued(t))
+      : btn("编辑视频", () => load(t)), remove);
+    menu.hidden = false;
+    menu.style.left = Math.max(4, rect.right - menu.offsetWidth) + "px";
+    menu.style.top = (rect.bottom + menu.offsetHeight > innerHeight
+      ? rect.top - menu.offsetHeight : rect.bottom) + "px";
+  });
+  more.setAttribute("aria-label","更多操作");
+  meta.append(el("span", date), more);
+}
+document.addEventListener("click", () => menu.hidden = true);
+document.addEventListener("keydown", e => { if (e.key === "Escape") menu.hidden = true; });
+$("cleanup").onclick = () => confirmRemoval();
+function confirmRemoval(single) {
+  const note = el("p",single ? "仅从项目列表移除此任务，保留成片、素材与历史关联。" :
+    "包含当前项目筛选外的失败和已取消任务。保留成片、素材和进行中任务。");
+  const controls = el("div","", "confirmActions");
+  const groups = el("div");
+  let selected = single ? [single] : [];
+  const confirm = btn("", async () => {
+    confirm.disabled = true;
+    try {
+      const data = await api("tasks/remove", {items:selected.map(t => ({id:t.taskId,status:t.status}))});
+      $("modal").close();
+      if (page === "task" && data.removed) go("works");
+      await refresh();
+      if (data.skipped) modal("部分任务已保留", el("p",data.reasons.join(" · ")));
+    } catch(e) { note.textContent = e.message; confirm.disabled = false; }
+  }, "primary");
+  function update() {
+    confirm.textContent = (single ? "确认删除" : "确认清理") + " · " + selected.length + " 项";
+    confirm.disabled = !selected.length;
   }
-
-  if (t.status === "queued")
-    items.push(
-      btn("取消排队", async () => {
-        try {
-          await api("tasks/" + encodeURIComponent(t.taskId) + "/cancel", undefined, "POST");
-          $("modal").close();
-          refresh();
-        } catch (e) {
-          warn(e);
+  if (single) groups.append(el("p",single.params?.prompt || single.taskId));
+  else for (const status of ["failed","cancelled"]) {
+    const label = el("label",null,"cleanupChoice"), box = el("input");
+    const rows = tasks.filter(t => t.status === status);
+    box.type = "checkbox";
+    box.disabled = !rows.length;
+    box.onchange = () => {
+      selected = box.checked ? selected.concat(rows) : selected.filter(t => t.status !== status);
+      update();
+    };
+    label.append(box,el("span",statuses[status] + " · " + rows.length + " 项"));
+    groups.append(label);
+  }
+  update();
+  controls.append(btn("取消",() => $("modal").close()),confirm);
+  modal(single ? "删除视频任务" : "清理视频任务", note, groups, controls);
+}
+let viewed;
+function openTask(t) {
+  viewed = t;
+  go("task");
+  const grid = el("div",null,"takeGrid"), viewer = el("div",null,"takeViewer");
+  const info = el("aside",null,"takeInfo"), dl = el("dl"), actions = el("div",null,"takeActions");
+  const a = t.params || {};
+  grid.append(viewer,info);
+  $("taskPage").replaceChildren(grid);
+  info.append(el("h3","任务详情"),el("small","提示词"),el("p",a.prompt || "—"),dl);
+  const row = (key,value) => { if (value != null && value !== "") dl.append(el("dt",key),el("dd",value)); };
+  row("状态",statuses[t.status]);
+  row("能力",a.mode);
+  row("分辨率",a.width && a.height ? a.width+" × "+a.height : "跟随源片");
+  row("时长",a.seconds ? a.seconds+" 秒" : "跟随源片");
+  row("种子",a.seed);
+  row("来源",sourceOf(t));
+  row("创建时间",new Date(t.createdAt).toLocaleString("zh-CN"));
+  if (t.parentTaskId) {
+    const parent = tasks.find(x => x.taskId === t.parentTaskId);
+    if (parent) info.append(btn("原任务",() => openTask(parent)));
+  }
+  const shelf = el("div",null,"inputShelf");
+  const roles = (a.mode === "REF2VA" ? ["reference","source"] : slotList[a.mode] || []).filter(k => a[k]);
+  if (roles.length) info.append(el("h4","输入素材"),shelf);
+  function attach(node,blob) {
+    const src = URL.createObjectURL(blob);
+    urls.set(node,src);
+    node.src = src;
+    node.onplay = () => grid.querySelectorAll("video,audio").forEach(x => { if (x !== node) x.pause(); });
+    return src;
+  }
+  for (const role of roles) {
+    const title = role === "source" ? (a.mode === "REF2VA" ? "参考视频" : "源视频") : labels[role];
+    const item = el("div"), slot = el("span","加载中…");
+    item.append(el("strong",title),slot);
+    shelf.append(item);
+    readMovie(t.taskId,role).then(blob => {
+      if (!item.isConnected) return;
+      const image = blob.type.startsWith("image/");
+      const media = el(image ? "img" : "video");
+      media.onerror = () => item.replaceChildren(el("span",title+" 无法预览，请重新选择"));
+      if (image) {
+        media.alt = title;
+        const zoom = btn("",() => modal(title,media.cloneNode()),"zoomRef");
+        zoom.append(media);
+        slot.replaceWith(zoom);
+      } else {
+        media.controls = true;
+        media.playsInline = true;
+        slot.replaceWith(media);
+        if (role === "source" && ["REF2VA","Extend","Inpaint","FaceFix"].includes(a.mode)) {
+          media.onloadeddata = () => {
+            if (!(media.audioTracks?.length || media.webkitAudioDecodedByteCount || media.mozHasAudio)) return;
+            const audio = el("audio"), track = el("div");
+            audio.controls = true;
+            track.append(el("strong","参考音频 · 源片音轨"),audio);
+            shelf.append(track);
+            attach(audio,blob);
+          };
         }
-      }),
-    );
-  modal(t.taskId, ...items);
-};
+      }
+      attach(media,blob);
+    }).catch(() => slot.textContent = "素材不可用，请重新选择");
+  }
+  if (terminal(t)) actions.append(btn("重拍",() => load(t),"primary"));
+  if (t.status === "queued") actions.append(btn("取消排队",() => cancelQueued(t)));
+  actions.append(btn("编辑视频",() => load(t)));
+  if (terminal(t)) actions.append(btn("删除任务",() => confirmRemoval(t),"bad"));
+  const audit = el("details");
+  audit.append(el("summary","任务参数与执行记录"),el("pre",JSON.stringify({taskId:t.taskId,parent:t.parentTaskId,params:a,outputs:t.stageOutputs},null,2)));
+  info.append(actions,audit);
+  if (t.status === "succeeded" && t.outputArtifactId) {
+    viewer.textContent = "成片加载中…";
+    readMovie(t.taskId).then(blob => {
+      if (!viewer.isConnected) return;
+      const v = el("video"), save = el("a","下载视频");
+      v.controls = true;
+      v.playsInline = true;
+      viewer.replaceChildren(v);
+      save.href = attach(v,blob);
+      save.download = "Tela-" + t.taskId + ".mp4";
+      actions.append(save);
+    }).catch(() => viewer.replaceChildren(btn("成片读取失败 · 重试",() => openTask(t))));
+  } else {
+    const state = el("div",statuses[t.status],"takeEmpty");
+    state.append(el("div",t.errorMessage || t.errorCode || t.wait_detail || ""));
+    viewer.append(state);
+  }
+}
+$("detail").onclick = () => { if (task) openTask(task); };
 $("container").onchange = logs;
 $("refresh").onclick = monitor;
 $("prev").onclick = () => {

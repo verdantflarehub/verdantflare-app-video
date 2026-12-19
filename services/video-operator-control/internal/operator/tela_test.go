@@ -19,6 +19,7 @@ func TestTelaAdmission(t *testing.T) {
 	profile := profiles.TelaProfile(path)
 	stopped := false
 	s, j := newServer(profile, profiles.SingleStagePlanner(profile.Workloads[0]), &stopped)
+	mockVideo(t, s)
 	s.ProjectACL = allowProject{}
 	s.VerifyInput = func(project, id, kind string) (string, error) { t.Fatalf("unexpected input %s", id); return "", nil }
 	hdr := map[string]string{"X-User-Id": "u1", "X-Organization-Id": "org-1", "X-Project-Id": "prj"}
@@ -34,6 +35,12 @@ func TestTelaAdmission(t *testing.T) {
 			t.Fatalf("%d %s", got.Code, got.Body.String())
 		}
 	}
+	t.Setenv("TELA_SUBMIT_TOKEN", "")
+	post(503, "VIDEO_MCP_UNAVAILABLE")
+	if len(s.Ledger.List("org-1", "prj")) != 0 || do(s, "POST", "/internal/video/render", "{}", hdr).Code != 401 {
+		t.Fatal("unguarded submission")
+	}
+	mockVideo(t, s)
 	post(400, "inventory")
 	inv := tela.Inventory{Version: "0.5.22", GPU: "5090", Driver: "test", Models: map[string]tela.Model{}}
 	save := func() {
@@ -67,6 +74,7 @@ func TestTelaAdmission(t *testing.T) {
 
 	original := s.Ledger.List("org-1", "prj")[0]
 	ms, _ := newServer(profile, profiles.SingleStagePlanner(profile.Workloads[0]), &stopped)
+	mockVideo(t, ms)
 	ms.ProjectACL = s.ProjectACL
 	ms.VerifyInput = s.VerifyInput
 	mcpArgs := map[string]any{"project_id": "prj", "idempotency_key": "mcp-test"}
@@ -157,6 +165,27 @@ func TestTelaAdmission(t *testing.T) {
 	}
 	count = 90
 	post(201, "tela.render")
+	id := original.TaskID
+	s.Ledger.Update(id, func(t *operator.Task) { t.Status = "failed" })
+	remove := func(status string) int {
+		return do(s, "POST", "/api/v1/tasks/remove", `{"items":[{"id":"`+id+`","status":"`+status+`"}]}`, hdr).Code
+	}
+	hdr["X-Project-Id"] = "prj"
+	s.ProjectACL = denyTelaProject{}
+	if remove("failed") != 403 {
+		t.Fatal("missing ACL")
+	}
+	s.ProjectACL = allowProject{}
+	beforeCount := len(s.Ledger.List("org-1", "prj"))
+	if remove("cancelled") != 200 || len(s.Ledger.List("org-1", "prj")) != beforeCount {
+		t.Fatal("stale removal")
+	}
+	if remove("failed") != 200 || len(s.Ledger.List("org-1", "prj")) != beforeCount-1 {
+		t.Fatal("list removal")
+	}
+	if t1, err := s.Ledger.Get("org-1", id); err != nil || !t1.Hidden {
+		t.Fatal("audit lost")
+	}
 }
 
 type denyTelaProject struct{}
@@ -168,6 +197,7 @@ func TestTelaMaterialAccess(t *testing.T) {
 	profile := profiles.TelaProfile("")
 	stopped := false
 	s, _ := newServer(profile, profiles.SingleStagePlanner(profile.Workloads[0]), &stopped)
+	mockVideo(t, s)
 	hdr := map[string]string{"X-User-Id": "u", "X-Organization-Id": "org", "X-Project-Id": "project"}
 	calls := 0
 	s.Materials = func(_ context.Context, id string) ([]engine.Material, error) {

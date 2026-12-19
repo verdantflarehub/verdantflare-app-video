@@ -28,6 +28,7 @@ type Task struct {
 	IdempotencyKey  string         `json:"idempotencyKey,omitempty"`
 	ParamsDigest    string         `json:"paramsDigest"`
 	Params          map[string]any `json:"params"`
+	Hidden          bool           `json:"hidden,omitempty"`
 	Status          string         `json:"status"` // queued | warming | running | succeeded | failed | cancelled
 	Stage           string         `json:"stage,omitempty"`
 	WaitReason      string         `json:"wait_reason,omitempty"`
@@ -205,7 +206,9 @@ func (l *Ledger) List(orgID, projectID string) []Task {
 		if t.OrganizationID != orgID || (projectID != "" && t.ProjectID != projectID) {
 			continue
 		}
-		out = append(out, clone(t))
+		if !t.Hidden {
+			out = append(out, clone(t))
+		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
 	return out

@@ -41,6 +41,7 @@ func TestTelaMissingWeights(t *testing.T) {
 	profile := profiles.TelaProfile(path)
 	stopped := false
 	s, j := newServer(profile, profiles.SingleStagePlanner(profile.Workloads[0]), &stopped)
+	mockVideo(t, s)
 	s.ProjectACL = allowProject{}
 	s.VerifyInput = func(_, _, _ string) (string, error) {
 		t.Fatal("input accessed before model validation")

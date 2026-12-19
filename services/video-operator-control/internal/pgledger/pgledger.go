@@ -323,7 +323,7 @@ func (l *Ledger) List(orgID, projectID string) []operator.Task {
 	out := make([]operator.Task, 0)
 	ctx, cancel := l.ctx(context.Background())
 	defer cancel()
-	rows, err := l.db.QueryContext(ctx, fmt.Sprintf(`SELECT doc FROM %s WHERE organization_id = $1 AND ($2 = '' OR project_id = $2) ORDER BY created_at DESC, task_id DESC LIMIT %d`, l.table(), listLimit), orgID, projectID)
+	rows, err := l.db.QueryContext(ctx, fmt.Sprintf(`SELECT doc FROM %s WHERE organization_id = $1 AND ($2 = '' OR project_id = $2) AND (doc->>'hidden') IS DISTINCT FROM 'true' ORDER BY created_at DESC, task_id DESC LIMIT %d`, l.table(), listLimit), orgID, projectID)
 	if err != nil {
 		log.Printf("operator ledger list failed: %v", err)
 		return out

@@ -242,6 +242,7 @@ func (v *AppProjectVerifier) VerifyProject(ctx context.Context, userID, orgID, p
 
 // Server is the HTTP handler of one operator control plane.
 type Server struct {
+	VideoTransport          http.RoundTripper
 	TelaValidationProject   string
 	MotionValidationProject string
 	Profile                 Profile
@@ -345,6 +346,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleProfile(w, r)
 	case strings.HasPrefix(path, "/api/v1/engine/"):
 		s.handleEngine(w, r)
+	case s.Profile.AppID == "tela" && path == "/internal/video/render" && r.Method == "POST":
+		s.videoCallback(w, r)
 	case path == "/api/v1/tasks" || strings.HasPrefix(path, "/api/v1/tasks/"):
 		s.handleTasks(w, r)
 	case r.Method == http.MethodGet && (path == "/" || strings.HasPrefix(path, "/static/") || path == "/index.html"):
@@ -545,6 +548,8 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/tasks"), "/")
 	switch {
+	case s.Profile.AppID == "tela" && rest == "remove" && r.Method == "POST":
+		s.removeTasks(w, r, p)
 	case rest == "" && r.Method == http.MethodGet:
 		// Studio's app-center launch can have no project. Never pass that
 		// empty scope to List, where it means all projects in the organization.
@@ -583,15 +588,21 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusOK
 		}
 		writeJSON(w, status, task)
-	case s.Profile.AppID == "tela" && r.Method == http.MethodGet && strings.Contains(rest, "/content/"):
+	case s.Profile.AppID == "tela" && r.Method == http.MethodGet && (strings.Contains(rest, "/content/") || strings.Contains(rest, "/inputs/")):
 		id, part, _ := strings.Cut(rest, "/content/")
+		input := strings.Contains(rest, "/inputs/")
+		role := ""
+		if input {
+			id, part, _ = strings.Cut(rest, "/inputs/")
+			role, part, _ = strings.Cut(part, "/")
+		}
 		index, err := strconv.Atoi(part)
 		if err != nil || index < 0 || strings.Contains(id, "/") || p.ProjectID == "" {
 			writeErr(w, 404, "NOT_FOUND", "content unavailable")
 			return
 		}
 		t, err := s.Ledger.Get(p.OrgID, id)
-		if err != nil || t.Status != "succeeded" {
+		if err != nil || t.Hidden || (!input && t.Status != "succeeded") {
 			writeErr(w, 404, "NOT_FOUND", "content unavailable")
 			return
 		}
@@ -599,7 +610,21 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, code, errCode(err), err.Error())
 			return
 		}
-		chunk, err := (&engine.HTTPClient{}).TelaOutputPart(t.ProjectID, t.OutputArtifact, index)
+		var chunk map[string]any
+		client := &engine.HTTPClient{}
+		if input {
+			spec, _ := s.Profile.tool(t.Tool)
+			hashes, _ := t.Params["input_sha256"].(map[string]any)
+			digest, _ := hashes[role].(string)
+			asset, _ := t.Params[role].(string)
+			if spec.InputKinds[role] == "" || len(digest) != 64 {
+				writeErr(w, 404, "NOT_FOUND", "input unavailable")
+				return
+			}
+			chunk, err = client.TelaMediaPart(t.ProjectID, asset, index, digest)
+		} else {
+			chunk, err = client.TelaOutputPart(t.ProjectID, t.OutputArtifact, index)
+		}
 		if err != nil {
 			writeErr(w, 404, "NOT_FOUND", "content unavailable")
 			return
@@ -780,7 +805,7 @@ func (s *Server) validateInputs(ctx context.Context, p principal, toolName strin
 	return tool, projectID, params, input, http.StatusOK, nil
 }
 
-func (s *Server) submit(ctx context.Context, source string, p principal, toolName, idemKey string, args map[string]any) (Task, bool, int, error) {
+func (s *Server) submitLocal(ctx context.Context, source string, p principal, toolName, idemKey string, args map[string]any) (Task, bool, int, error) {
 	var parentID, relation string
 	if s.Profile.AppID == "tela" {
 		if raw, has := args["parent_task_id"]; has {

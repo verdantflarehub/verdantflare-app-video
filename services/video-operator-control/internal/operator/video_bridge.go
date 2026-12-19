@@ -1,0 +1,148 @@
+package operator
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/dashboard"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+type videoReceipt struct {
+	Status int    `json:"status"`
+	ID     string `json:"task_id,omitempty"`
+	Replay bool   `json:"replayed,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+func (s *Server) submit(ctx context.Context, source string, p principal, tool, key string, args map[string]any) (Task, bool, int, error) {
+	if s.Profile.AppID != "tela" {
+		return s.submitLocal(ctx, source, p, tool, key, args)
+	}
+	if tool != "tela.render" {
+		return Task{}, false, 404, errors.New("UNKNOWN_TOOL")
+	}
+	project, _ := args["project_id"].(string)
+	if strings.TrimSpace(project) == "" {
+		return Task{}, false, 400, errors.New("INVALID_ARGUMENT: project_id is required")
+	}
+	if p.ProjectID != "" && p.ProjectID != project {
+		return Task{}, false, 403, errors.New("PERMISSION_DENIED: project mismatch")
+	}
+	unavailable := errors.New("VIDEO_MCP_UNAVAILABLE: Video MCP 未返回有效回执，请保留草稿后重试")
+	token := os.Getenv("TELA_SUBMIT_TOKEN")
+	if token == "" {
+		return Task{}, false, 503, unavailable
+	}
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "video.tela.render", "arguments": map[string]any{"project_id": project, "arguments": args, "source": source, "idempotency_key": key}}})
+	if err != nil {
+		return Task{}, false, 400, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://video-mcp-server:8000/mcp", bytes.NewReader(body))
+	if err != nil {
+		return Task{}, false, 503, unavailable
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("X-User-Id", p.UserID)
+	req.Header.Set("X-Organization-Id", p.OrgID)
+	client := http.Client{Transport: s.VideoTransport, Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return Task{}, false, 503, unavailable
+	}
+	defer resp.Body.Close()
+	var rpc struct {
+		Result struct {
+			Receipt videoReceipt `json:"structuredContent"`
+			Failed  bool         `json:"isError"`
+		}
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&rpc) != nil {
+		return Task{}, false, 503, unavailable
+	}
+	receipt := rpc.Result.Receipt
+	if receipt.Status >= 400 && receipt.Status < 600 && receipt.Error != "" {
+		return Task{}, false, receipt.Status, errors.New(receipt.Error)
+	}
+	if rpc.Result.Failed || receipt.Status != 200 || receipt.ID == "" {
+		return Task{}, false, 503, unavailable
+	}
+	t, err := s.Ledger.Get(p.OrgID, receipt.ID)
+	if err != nil || t.ProjectID != project || t.IdempotencyKey != key {
+		return Task{}, false, 503, unavailable
+	}
+	return t, receipt.Replay, 0, nil
+}
+
+// This route is private to Video MCP and is never registered with Studio.
+func (s *Server) videoCallback(w http.ResponseWriter, r *http.Request) {
+	token := os.Getenv("TELA_CALLBACK_TOKEN")
+	if present, ok := dashboard.BearerMatches(r, token); token == "" || !present || !ok {
+		w.WriteHeader(401)
+		return
+	}
+	p := principal{UserID: r.Header.Get("X-User-Id"), OrgID: r.Header.Get("X-Organization-Id"), ProjectID: r.Header.Get("X-Project-Id")}
+	var call struct {
+		Arguments map[string]any
+		Source    string
+		Key       string `json:"idempotency_key"`
+	}
+	if p.UserID == "" || p.OrgID == "" || p.ProjectID == "" || json.NewDecoder(io.LimitReader(r.Body, 128<<10)).Decode(&call) != nil || call.Arguments["project_id"] != p.ProjectID || (call.Source != "ui" && call.Source != "mcp") {
+		w.WriteHeader(400)
+		return
+	}
+	t, replay, status, err := s.submitLocal(r.Context(), call.Source, p, "tela.render", call.Key, call.Arguments)
+	if err != nil {
+		writeJSON(w, 200, videoReceipt{Status: status, Error: err.Error()})
+		return
+	}
+	writeJSON(w, 200, videoReceipt{ID: t.TaskID, Status: 200, Replay: replay})
+}
+
+func (s *Server) removeTasks(w http.ResponseWriter, r *http.Request, p principal) {
+	if status, err := s.taskProjectAccess(r.Context(), p, p.ProjectID, ""); err != nil {
+		writeErr(w, status, errCode(err), err.Error())
+		return
+	}
+	var body struct {
+		Items []struct {
+			ID     string
+			Status string
+		}
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 65536)).Decode(&body) != nil || len(body.Items) < 1 || len(body.Items) > 500 {
+		writeErr(w, 400, "INVALID_ARGUMENT", "invalid removal")
+		return
+	}
+	removed := 0
+	reasons := []string{}
+	for _, item := range body.Items {
+		reasons = append(reasons, item.ID+" 权限、状态已变化或记录不可用")
+		if item.Status != "failed" && item.Status != "cancelled" && !(len(body.Items) == 1 && item.Status == "succeeded") {
+			continue
+		}
+		t, err := s.Ledger.Get(p.OrgID, item.ID)
+		if err != nil || t.ProjectID != p.ProjectID || t.Status != item.Status || t.Hidden {
+			continue
+		}
+		changed := false
+		_, err = s.Ledger.Update(item.ID, func(t *Task) {
+			if !t.Hidden && t.OrganizationID == p.OrgID && t.ProjectID == p.ProjectID && t.Status == item.Status {
+				t.Hidden = true
+				changed = true
+			}
+		})
+		if err == nil && changed {
+			removed++
+			reasons = reasons[:len(reasons)-1]
+		}
+	}
+	writeJSON(w, 200, map[string]any{"reasons": reasons, "removed": removed, "skipped": len(body.Items) - removed})
+}
