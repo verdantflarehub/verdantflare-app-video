@@ -932,6 +932,46 @@ func isFatalModelError(code string) bool {
 		strings.HasPrefix(code, "weight_index_invalid:")
 }
 
+// A cold Tela image pull can block Runtime.Warm longer than the initial
+// reservation. Only this goroutine updates the lease used by BindTarget.
+func (r *Runner) warmRuntime(ctx context.Context, taskID string, w engine.Workload, l *lease.Lease) error {
+	if r.AppID != "tela" || l.LeaseID == "" {
+		return r.Runtime.Warm(ctx, w.Name, *l, r.AppID, taskID)
+	}
+	warmCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func(initial lease.Lease) { done <- r.Runtime.Warm(warmCtx, w.Name, initial, r.AppID, taskID) }(*l)
+	return r.awaitTelaWarm(ctx, done, l, 10*time.Second)
+}
+
+func (r *Runner) awaitTelaWarm(ctx context.Context, done <-chan error, l *lease.Lease, interval time.Duration) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-done:
+			return err
+		case <-ticker.C:
+			hb, err := r.Leases.Heartbeat(ctx, *l)
+			if err != nil {
+				if isFatalHeartbeatError(err) {
+					return err
+				}
+				continue
+			}
+			if hb.LeaseID != "" {
+				*l = hb
+				if hb.Terminal() {
+					return errors.New("GPU lease ended during Tela warmup")
+				}
+			}
+		}
+	}
+}
+
 // warm switches routes inside an exclusive group, then warms via Runtime and
 // waits until the engine reports ready with a concrete identity.
 func (r *Runner) warm(ctx context.Context, taskID string, w engine.Workload, l *lease.Lease) (engine.Identity, error) {
@@ -953,7 +993,7 @@ func (r *Runner) warm(ctx context.Context, taskID string, w engine.Workload, l *
 		}
 	}
 	if !skip {
-		if err := r.Runtime.Warm(ctx, w.Name, *l, r.AppID, taskID); err != nil {
+		if err := r.warmRuntime(ctx, taskID, w, l); err != nil {
 			warmErr := failDetailed(firstCode(runtimeengine.CodeOf(err), "RUNTIME_WARM_FAILED"), "warming_engine", true, "%v", err)
 			r.recordWorkloadOutcome(w.Name, warmErr)
 			return engine.Identity{}, warmErr

@@ -103,7 +103,18 @@ async function readMovie(taskId, role = "") {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   if (Array.from(digest, x => x.toString(16).padStart(2, "0")).join("") !== hash)
     throw Error("成片校验失败");
-  return new Blob([bytes], { type });
+  const blob = new Blob([bytes], { type });
+  if (role === "source" && type === "video/mp4") {
+    // ISO BMFF hdlr: type, version/flags, pre_defined, handler_type.
+    for (let i = bytes.indexOf(104); i >= 0 && i + 16 <= bytes.length; i = bytes.indexOf(104,i+1)) {
+      if (bytes[i+1] === 100 && bytes[i+2] === 108 && bytes[i+3] === 114 &&
+          bytes[i+12] === 115 && bytes[i+13] === 111 && bytes[i+14] === 117 && bytes[i+15] === 110) {
+        blob.hasAudio = true;
+        break;
+      }
+    }
+  }
+  return blob;
 }
 const urls = new Map();
 function releaseMovies() {
@@ -840,7 +851,16 @@ async function monitor() {
     warn(e);
   }
 }
+let worksScroll;
 function go(p) {
+  if (page === "works" && p === "task") {
+    worksScroll = [];
+    for (let node = $("works"); node; node = node.parentElement)
+      if (node.scrollTop) worksScroll.push([node,node.scrollTop]);
+    for (const [node] of worksScroll) node.scrollTop = 0;
+  }
+  if (p === "works" && page === "task" && worksScroll)
+    requestAnimationFrame(() => worksScroll.forEach(([node,y]) => node.scrollTop = y));
   page = p;
   $("taskPage").hidden = p !== "task";
   if (p !== "task") $("taskPage").replaceChildren();
@@ -997,14 +1017,13 @@ function openTask(t) {
         media.playsInline = true;
         slot.replaceWith(media);
         if (role === "source" && ["REF2VA","Extend","Inpaint","FaceFix"].includes(a.mode)) {
-          media.onloadeddata = () => {
-            if (!(media.audioTracks?.length || media.webkitAudioDecodedByteCount || media.mozHasAudio)) return;
+          if (blob.hasAudio) {
             const audio = el("audio"), track = el("div");
             audio.controls = true;
             track.append(el("strong","参考音频 · 源片音轨"),audio);
             shelf.append(track);
             attach(audio,blob);
-          };
+          }
         }
       }
       attach(media,blob);
