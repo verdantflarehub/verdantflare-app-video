@@ -851,6 +851,30 @@ def _result(value: dict[str, object]) -> types.CallToolResult:
     return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(value, ensure_ascii=False))], structuredContent=value)
 
 
+@mcp.tool(name="video.tela.render")
+def video_tela_render(project_id: str, arguments: dict, idempotency_key: str,
+                      source: str = "mcp") -> types.CallToolResult:
+    """Submit a Tela shot through Video MCP. Identity comes from the authenticated caller."""
+    token = os.getenv("TELA_CALLBACK_TOKEN")
+    if not token or not (CALLER.get() or {}).get("tela_bridge"):
+        raise ValueError("Tela is unavailable")
+    if not project_id.strip() or source not in ("ui", "mcp") or arguments.get("project_id", project_id) != project_id:
+        raise ValueError("invalid Tela scope")
+    actor = authorize(executor.client, project_id)
+    response = httpx.post(
+        "http://tela-control:8080/internal/video/render",
+        headers={"Authorization": "Bearer " + token, "X-User-Id": actor["user_id"],
+                 "X-Organization-Id": actor["organization_id"], "X-Project-Id": project_id},
+        json={"arguments": {**arguments, "project_id": project_id}, "source": source,
+              "idempotency_key": idempotency_key}, timeout=30, trust_env=False)
+    response.raise_for_status()
+    result = response.json()
+    if result.get("status") != 200:
+        return types.CallToolResult(isError=True, structuredContent=result,
+                                    content=[types.TextContent(type="text", text=result["error"])])
+    return _result(result)
+
+
 def _operator_alias(alias: str, service: str, project_id: str, idempotency_key: str | None, arguments: dict) -> dict | None:
     """Forward a migrated tool to its operator app when that operator is configured."""
     owner = operator_forward.OPERATOR_FOR_SERVICE.get(service)
@@ -1786,6 +1810,21 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         tokens = expected_video_bearer_tokens()
         if norm_path.startswith(("/api/", "/internal/")) and not tokens:
             return JSONResponse({"code": "AUTHENTICATION_NOT_CONFIGURED", "error": "authentication_not_configured"}, status_code=503)
+        bridge = os.getenv("TELA_SUBMIT_TOKEN")
+        credentials = request.headers.getlist("authorization")
+        is_bridge = bool(bridge and len(credentials) == 1 and hmac.compare_digest(credentials[0], "Bearer " + bridge))
+        if is_bridge:
+            # This credential cannot call any other tool or API, even in a batch.
+            if norm_path != "/mcp" or request.method != "POST" or request.url.path != "/mcp":
+                return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
+            try:
+                rpc = await request.json()
+            except ValueError:
+                rpc = None
+            if not (isinstance(rpc, dict) and rpc.get("method") == "tools/call"
+                    and isinstance(rpc.get("params"), dict) and rpc["params"].get("name") == "video.tela.render"):
+                return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
+            tokens = [bridge]
         if tokens:
             auth_values = request.headers.getlist("authorization")
             if len(auth_values) != 1:
@@ -1798,6 +1837,8 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             'organization_id': request.headers.get('X-Organization-Id', ''),
             'station_id': request.headers.get('X-Station-Id', ''),
         }
+        if is_bridge:
+            caller["tela_bridge"] = True
         context_token = CALLER.set(caller if tokens else None)
         try:
             response = await call_next(request)
