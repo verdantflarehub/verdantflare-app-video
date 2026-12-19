@@ -25,6 +25,29 @@ director:
       camera: {framing: close, angle: low, movement: push}
 """
 
+    def test_regenerate_2k(self):
+        shot = yaml.safe_load(self.text)
+        generation = shot["generation"]
+        generation["size"] = [768, 1344]
+        block = {"model": "Regenerate-2K", "enabled": True, "size": [1408, 2464]}
+        generation["second_pass"] = block
+        plan = compile_shot(yaml.safe_dump(shot))
+        self.assertEqual(plan["second_pass_size"], [1408, 2464])
+        self.assertEqual(plan["request"]["postprocess"], {"regenerate_2k": {
+            "profile": "open_h3_2k_ic", "grid_mode": "budget_1440p"}})
+        self.assertIsNone(plan["deferred_second_pass"])
+        for bad in (dict(size=[1440, 2560]), dict(enabled=1), dict(mode="face_repair_if_needed")):
+            generation["second_pass"] = dict(block, **bad)
+            with self.assertRaises(ValueError):
+                compile_shot(yaml.safe_dump(shot))
+        generation["second_pass"] = dict(block, enabled=False)
+        disabled = compile_shot(yaml.safe_dump(shot))
+        self.assertNotIn("postprocess", disabled["request"])
+        self.assertNotEqual(disabled["digest"], plan["digest"])
+        generation["size"] = [1344, 768]
+        generation["second_pass"] = {"model": "Regenerate-2K", "enabled": True}
+        self.assertEqual(compile_shot(yaml.safe_dump(shot))["second_pass_size"], [2464, 1408])
+
     def test_guide_index_and_binding(self):
         shot = yaml.safe_load(self.text)
         shot["references"]["images"].append(dict(id="door", role="guide", asset="frame"))

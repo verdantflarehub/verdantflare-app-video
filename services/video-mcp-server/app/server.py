@@ -1278,7 +1278,7 @@ def video_shot_preview(shot_yaml: str, bindings: dict[str, str] | None = None) -
 @tool_errors
 def video_shot_generate(project_id: str, idempotency_key: str, shot_yaml: str,
                         preview_digest: str, bindings: dict[str, str] | None = None) -> types.CallToolResult:
-    """Submit exactly the previewed first pass through the authorized FastH3 operator."""
+    """Submit the previewed FastH3 request including optional Regenerate-2K."""
     from .h3_shot import compile_shot
     plan = compile_shot(shot_yaml, bindings)
     if plan["digest"] != preview_digest:
@@ -1286,7 +1286,7 @@ def video_shot_generate(project_id: str, idempotency_key: str, shot_yaml: str,
     if plan["unbound_assets"]:
         raise ValueError("shot_unbound_assets")
     answer = _forward_h3_generation("video.generate", project_id=require_project_id(project_id),
-                                    idempotency_key=idempotency_key, postprocess=None, **plan["request"])
+                                    idempotency_key=idempotency_key, **{"postprocess": None, **plan["request"]})
     if answer is None:
         raise ValueError("shot_operator_unavailable")
     if answer.is_error:

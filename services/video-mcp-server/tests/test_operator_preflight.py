@@ -124,6 +124,17 @@ director:
             self.assertEqual(sent["seed"], 42)
             self.assertEqual(sent["image_guides"], [{"image_index": 2, "frame_index": 96}])
             self.assertEqual(sent["prompt"], preview["request"]["prompt"])
+            two_k = shot.replace("seed: 42}", "seed: 42, second_pass: {model: Regenerate-2K, enabled: true}}")
+            stale = server.video_shot_generate("project-1", "key2", two_k, preview["digest"], bindings)
+            self.assertTrue(stale.is_error)
+            send.assert_called_once()
+            new = server.video_shot_preview(two_k, bindings).structured_content
+            result = server.video_shot_generate("project-1", "key2", two_k, new["digest"], bindings)
+            self.assertFalse(result.is_error, result.structured_content)
+            sent = send.call_args.args[1]
+            self.assertEqual(sent["postprocess"], new["request"]["postprocess"])
+            self.assertEqual(sent["image_guides"], new["request"]["image_guides"])
+            self.assertEqual(sent["seed"], 42)
 
     def test_scaled_zero_is_validated_using_real_media_and_expected_frame_bucket(self):
         result = self.preflight()

@@ -112,7 +112,22 @@ def compile_shot(source: str, bindings: dict[str, str] | None = None):
         ident = string(d[key], "director." + key)
         if ident not in index or images[index[ident]]["purpose"] != role:
             raise ValueError("director." + key)
-    if "second_pass" in g:
+    second = g.get("second_pass")
+    postprocess = None
+    if isinstance(second, dict) and second.get("model") == "Regenerate-2K":
+        from .regenerate import resolve_2k_target_geometry
+        fields(second, "generation.second_pass", "model enabled", "size")
+        if type(second["enabled"]) is not bool:
+            raise ValueError("generation.second_pass.enabled")
+        grid = "budget_1440p"
+        geometry = resolve_2k_target_geometry(*g["size"], grid)
+        target = [geometry["target_w"], geometry["target_h"]]
+        if "size" in second and (second["size"] != target or any(type(n) is not int for n in second["size"])):
+            raise ValueError(f"generation.second_pass.size: expected {target}")
+        if second["enabled"]:
+            postprocess = {"regenerate_2k": {"profile": "open_h3_2k_ic", "grid_mode": grid}}
+        second = None
+    elif "second_pass" in g:
         fields(g["second_pass"], "generation.second_pass", "mode target")
         if g["second_pass"] != {"mode": "face_repair_if_needed", "target": d["subject"]}:
             raise ValueError("generation.second_pass")
@@ -186,6 +201,8 @@ def compile_shot(source: str, bindings: dict[str, str] | None = None):
                    prompt="\n\n".join(f"{k}:\n{v}" for k, v in sections.items()))
     if guides:
         payload["image_guides"] = guides
+    if postprocess:
+        payload["postprocess"] = postprocess
     digest = hashlib.sha256(json.dumps([source, payload], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     uploads = {}
     timeline = []
@@ -193,4 +210,5 @@ def compile_shot(source: str, bindings: dict[str, str] | None = None):
         i = guide["image_index"]
         timeline.append({"frame_index": guide["frame_index"], "upload_index": uploads.setdefault(i, len(uploads))})
     return {"shot_id": sid, "guide_uploads": timeline, "digest": digest, "unbound_assets": missing, "beat_frames": starts,
-            "request": payload, "deferred_second_pass": g.get("second_pass")}
+            "request": payload, "deferred_second_pass": second,
+            **({"second_pass_size": target} if postprocess else {})}
