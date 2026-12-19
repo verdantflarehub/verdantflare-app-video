@@ -1649,6 +1649,8 @@ textarea {
   height: 4px;
 }
 dialog {
+  inset: 0;
+  margin: auto;
   color: var(--ink);
   background: var(--panel);
   width: min(420px, 94vw);
