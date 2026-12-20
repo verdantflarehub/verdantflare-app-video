@@ -136,6 +136,34 @@ class HiggsfieldTest(unittest.TestCase):
         self.executor.tasks.update(record, provider_state=state)
         return self.executor.status(record.video_task_id)
 
+    def test_order_capabilities_and_alias_replay_across_restart(self):
+        from app import server
+        from app.generation_orders import capabilities
+        hf = capabilities(self.executor.higgsfield.capabilities()[0])
+        self.assertTrue(hf["track_original_request"] and hf["read_original"] and hf["recover_in_dashboard"])
+        self.assertFalse(hf["cancel"])
+        self.assertFalse(capabilities({"route": "fal"})["recover_in_dashboard"])
+        self.assertEqual(self.calls, [])
+        args = dict(project_id=PROJECT, idempotency_key="attempt", route="higgsfield",
+                    model="grok_video_v15_lite", prompt="paper boat", duration_seconds=2,
+                    aspect_ratio="16:9", references={}, price_ceiling=5)
+        with patch.object(server, "executor", self.executor):
+            first = server.video_create(**args).structured_content
+            self.assertTrue(first["order_id"].startswith("video_order_"))
+            self.assertIsNone(first["order"]["charged_credits"])
+            self.fail_submit = True
+            pending = self.poll(self.executor.tasks.get(first["task_id"]))
+            self.assertEqual(pending.runtime_stage, "submission_unknown")
+            self.executor.tasks = TaskStore(self.root)
+            self.fail_submit = False
+            duplicate = server.video_generate(**args).structured_content
+            self.assertEqual(duplicate["order_id"], first["order_id"])
+            self.assertEqual(duplicate["task_id"], first["task_id"])
+            for change in (dict(prompt="another"), dict(price_ceiling=6), dict(price_ceiling=None)):
+                self.assertTrue(server.video_generate(**{**args, **change}).is_error)
+            self.poll(self.executor.tasks.get(first["task_id"]))
+            self.assertEqual([r.method for r in self.calls if r.url.host == "gateway.internal"], ["POST", "GET"])
+
     def test_create_is_deferred_and_project_authorized(self):
         record = self.create()
         self.assertEqual(record.service, "higgsfield")

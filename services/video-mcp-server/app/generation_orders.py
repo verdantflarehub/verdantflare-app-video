@@ -164,3 +164,18 @@ def action(adapter, task_id, kind, operation):
             return snapshot(collect(adapter, record, media))
         except (ChannelError, httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
             return snapshot(failed(tasks, record))
+
+
+def capabilities(route):
+    """Adapter features, independent of readiness or the caller's project rights."""
+    name = route["route"]
+    hf = name == "higgsfield"
+    cancel = name == "comfyui" or name == "h3" or name.startswith("h3-")
+    return {"track_original_request": hf, "cancel": cancel,
+            "read_original": hf, "recover_in_dashboard": hf}
+
+
+def receipt(record):
+    if record.service != "higgsfield":
+        return {}
+    return {"order_id": record.order_id, "order": snapshot(record)}

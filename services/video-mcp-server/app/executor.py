@@ -1655,6 +1655,9 @@ class VideoExecutor:
         routes.extend(external_routes(route_templates, catalog))
         if self.comfyui.configured():
             routes.extend(self.comfyui.capabilities())
+        from .generation_orders import capabilities as order_capabilities
+        for route in routes:
+            route["order_capabilities"] = order_capabilities(route)
         return {"catalog": catalog, "channel_capabilities": catalog.get("channel_capabilities", {}),
                 "default_model": "minimax-h3-ref2va", "default_route": self.runtime_route,
                 "models": [

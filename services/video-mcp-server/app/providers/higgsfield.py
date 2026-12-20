@@ -188,21 +188,25 @@ class HiggsfieldAdapter(MembershipAccess):
 
     def generate(self, *, idempotency_key, price_ceiling=None, **kwargs):
         actor = self.authorize(kwargs["project_id"])
+        old = self.executor.tasks.find_idempotency(kwargs["project_id"], idempotency_key)
+        if old and (old.service != "higgsfield" or not old.authority or
+                    old.authority.get("organization_id") != actor["organization_id"] or
+                    old.authority.get("user_id") != actor["user_id"]):
+            raise TaskConflict("idempotency_conflict")
         request, digest = self.normalize(**kwargs)
-        old = self.executor.tasks.find_idempotency(request["project_id"], idempotency_key)
-        if old:
-            self.authorize_record(old)
-            if old.input_digest != digest:
-                raise TaskConflict("idempotency_conflict")
-            return old
-        if not self.enabled or not self.configured():
-            raise ValueError("higgsfield_not_configured")
-        self.executor.require_channel('higgsfield', request['model'])
         if price_ceiling is not None:
             import math
             if type(price_ceiling) not in (int, float) or not math.isfinite(price_ceiling) or price_ceiling < 0:
                 raise ValueError("invalid_price_ceiling")
             request["price_ceiling"] = price_ceiling
+        if old:
+            # A changed default binding cannot silently redirect a replay.
+            if old.input_digest != digest or old.request.get("price_ceiling") != price_ceiling:
+                raise TaskConflict("idempotency_conflict")
+            return old
+        if not self.enabled or not self.configured():
+            raise ValueError("higgsfield_not_configured")
+        self.executor.require_channel('higgsfield', request['model'])
         record = self.executor.tasks.create(project_id=request["project_id"], idempotency_key=idempotency_key,
             input_digest=digest, request=request, runtime_task_id="", status="queued", authority=actor,
             runtime_route="higgsfield", runtime_version="higgsfield-cli-1.1.26")

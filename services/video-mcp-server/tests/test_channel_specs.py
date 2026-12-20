@@ -38,6 +38,18 @@ class ChannelSpecificationTests(unittest.TestCase):
         with patch.object(self.executor, 'catalog_view', return_value=self.catalog):
             return {(item['route'], item['model']): item for item in self.executor.capabilities()['routes']}
 
+    def test_order_capabilities_match_route_without_creating_a_job(self):
+        with patch.object(self.executor.higgsfield.client, "post") as post, patch.object(
+                self.executor, "generate") as generate:
+            routes = self.routes()
+        hf = routes["higgsfield", "kling_4_5_preview"]["order_capabilities"]
+        self.assertEqual(hf, {"track_original_request": True, "cancel": False,
+                             "read_original": True, "recover_in_dashboard": True})
+        self.assertFalse(any(routes["fal", FAL_PUBLIC_MODEL]["order_capabilities"].values()))
+        self.assertTrue(routes["h3", "minimax-h3-ref2va"]["order_capabilities"]["cancel"])
+        post.assert_not_called()
+        generate.assert_not_called()
+
     def test_higgsfield_keeps_each_models_own_modes_resolutions_and_defaults(self):
         routes = self.routes()
         kling = routes['higgsfield', 'kling_4_5_preview']

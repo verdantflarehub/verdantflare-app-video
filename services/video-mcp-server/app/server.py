@@ -1338,7 +1338,8 @@ def video_create(prompt: str,
                                audio_guidance=audio_guidance, image_guidance=image_guidance,
                                image_guides=image_guides,
                                workflow_params=workflow_params, upscale=upscale)
-    return _result({**naming, "task_id": record.video_task_id, "video_task_id": record.video_task_id,
+    from .generation_orders import receipt
+    return _result({**naming, **receipt(record), "task_id": record.video_task_id, "video_task_id": record.video_task_id,
                     "status": record.status, "created_at": record.created_at, "error": record.error, "delivery": record.delivery,
                     "resolved_output": record.request.get("resolved_output"),
                     "reference_mapping": record.request.get("reference_mapping")})
@@ -1379,7 +1380,8 @@ def video_generate(project_id: str, idempotency_key: str, model: str, prompt: st
                                audio_guidance=audio_guidance, image_guidance=image_guidance,
                                image_guides=image_guides,
                                workflow_params=workflow_params, upscale=upscale)
-    return _result({**naming, "task_id": record.video_task_id, "video_task_id": record.video_task_id,
+    from .generation_orders import receipt
+    return _result({**naming, **receipt(record), "task_id": record.video_task_id, "video_task_id": record.video_task_id,
                     "status": record.status, "created_at": record.created_at, "error": record.error, "delivery": record.delivery})
 
 
