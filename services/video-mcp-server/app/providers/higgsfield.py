@@ -300,6 +300,8 @@ class HiggsfieldAdapter(MembershipAccess):
     def status(self, record, *, defer_collect: bool = False):
         if record.status in {"succeeded", "failed", "cancelled"}:
             return record
+        if record.runtime_stage == "collecting" and (record.provider_state or {}).get("produced_media"):
+            return record if defer_collect else self.collect_media(record)
         if record.request.get("gateway_profile") != self.profile:
             return self.defer(record, "higgsfield_binding_changed")
         if (record.provider_state or {}).get("next_poll_at", 0) > time.time():
@@ -320,8 +322,18 @@ class HiggsfieldAdapter(MembershipAccess):
             data = response.json()
             if data.get("request_id") != record.video_task_id or data.get("binding_id") != self.binding:
                 raise ValueError("gateway_identity_mismatch")
+            from ..generation_orders import observe
             latest = self.executor.tasks.get(record.video_task_id)
+            identity = data.get("remote_id")
+            if identity and str(uuid.UUID(identity)) != identity:
+                raise ValueError("gateway_identity_mismatch")
+            latest = observe(self.executor.tasks, latest, data)
             state = dict(latest.provider_state or {})
+            if (identity and data.get("stage") == "original_only"
+                    and data.get("lifecycle", {}).get("generation") == "completed"
+                    and data["media"].get("integrity") == "passed"
+                    and data["media"].get("validation") == "mismatch"):
+                data = {**data, "status": "completed"}
             cooldown = 0 if data["status"] == "completed" else self._poll_cooldown(latest)
             state.update(next_poll_at=(0 if cooldown == 0 else time.time() + cooldown), quoted_credits=data.get("quoted_credits"))
             if data["status"] == "completed" and not state.get("generation_completed_at"):
@@ -329,9 +341,6 @@ class HiggsfieldAdapter(MembershipAccess):
                 # not the later Artifact commit or an invented provider timestamp.
                 state.update(generation_completed_at=data.get("updated_at"),
                              generation_time_source="gateway_result_collected")
-            identity = data.get("remote_id")
-            if identity and str(uuid.UUID(identity)) != identity:
-                raise ValueError("gateway_identity_mismatch")
             target_stage = "collecting" if data["status"] == "completed" else data["stage"]
             if data["status"] == "completed":
                 state["produced_media"] = data["media"]
@@ -349,8 +358,7 @@ class HiggsfieldAdapter(MembershipAccess):
             if data["status"] == "completed":
                 if defer_collect:
                     return record
-                from .higgsfield_artifact import collect
-                return collect(self, record, data["media"])
+                return self.collect_media(record)
             return record
         except ChannelError as exc:
             return self.defer(record, exc)
@@ -358,9 +366,15 @@ class HiggsfieldAdapter(MembershipAccess):
             return self.defer(record, "higgsfield_recovery_pending")
 
     def collect_media(self, record):
+        with self.executor.tasks.task_lock(record.video_task_id):
+            return self._collect_locked(record)
+
+    def _collect_locked(self, record):
         latest = self.executor.tasks.get(record.video_task_id)
         if latest.status in {"succeeded", "failed", "cancelled"}:
             return latest
+        if latest.request.get("gateway_profile") != self.profile:
+            return self.defer(latest, "higgsfield_binding_changed")
         media = (latest.provider_state or {}).get("produced_media") or latest.media
         if not media:
             return self.status(latest, defer_collect=False)
@@ -368,10 +382,9 @@ class HiggsfieldAdapter(MembershipAccess):
             self.authorize(latest.project_id, latest.authority)
             from .higgsfield_artifact import collect
             return collect(self, latest, media)
-        except ChannelError as exc:
-            return self.defer(latest, exc)
-        except (httpx.HTTPError, ValueError, KeyError, TypeError, OSError, PermissionError):
-            return self.defer(latest, "higgsfield_recovery_pending")
+        except (ChannelError, httpx.HTTPError, ValueError, KeyError, TypeError, OSError, PermissionError):
+            from ..generation_orders import failed
+            return failed(self.executor.tasks, latest)
 
     def result(self, record):
         from ..executor import ExecutionError

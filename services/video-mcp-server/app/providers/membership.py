@@ -63,11 +63,16 @@ class MembershipAccess:
         return path, {"project_id": project_id, "sha256": asset.sha256, "size": asset.size,
                       "kind": kind, "format": allowed[asset.media_type]}
 
-    def content_path(self, record):
+    def content_path(self, record, *, original=False):
         """Authorize the fixed central version before serving its verified cache."""
         from ..artifact_output import source, uuid7
         actor = self.authorize_record(record)
-        if record.status != "succeeded":
+        if original:
+            if (record.service != "higgsfield" or not record.order_id or
+                    (record.media or {}).get("integrity") != "passed" or
+                    actor.get("user_id") != record.authority.get("user_id")):
+                raise PermissionError("original_access_denied")
+        elif record.status != "succeeded":
             raise ValueError(f"{self.route}_result_not_ready")
         ref = (record.provider_state or {}).get("content_ref", {})
         if set(ref) != {"store_id", "artifact_id", "version_id"} or any(

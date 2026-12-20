@@ -245,7 +245,91 @@ class HiggsfieldTest(unittest.TestCase):
         with patch("app.providers.higgsfield_artifact.collect", side_effect=collect):
             observed = self.poll(record)
         self.assertEqual(observed.provider_state["artifact_upload_id"], "saved-upload")
-        self.assertEqual(observed.runtime_stage, "collecting")
+        self.assertEqual(observed.runtime_stage, "collection_failed")
+        self.assertEqual(observed.status, "failed")
+        before = len(self.calls)
+        self.executor.higgsfield.status(observed)
+        self.assertEqual(len(self.calls), before)
+
+    def test_order_recovery_scoped_replay_and_validation_history(self):
+        from app.generation_orders import action, snapshot
+        record, media, observed, upload = self.artifact_case()
+        media.update(integrity="passed", validation="mismatch", width=1916, height=1080,
+                     duration_ms=2000, frame_rate=24)
+        adapter = self.executor.higgsfield
+        tasks = self.executor.tasks
+        record = tasks.update(record, status="failed", runtime_stage="media_rejected")
+        calls = []
+        def reply(req):
+            if req.url.host == "project.internal":
+                return self.respond(req)
+            if req.url.host == "gateway.internal":
+                calls.append(req.url.path)
+                self.assertEqual(req.headers["X-Remote-Id"], REMOTE)
+                if req.method == "POST":
+                    self.assertTrue(req.url.path.endswith("/recover"))
+                    return httpx.Response(200, json={"request_id": record.video_task_id,
+                        "binding_id": "team", "remote_id": REMOTE, "media": media,
+                        "lifecycle": {"generation": "completed", "collection": "staged"}})
+                self.assertTrue(req.url.path.endswith("/original"))
+            return upload(req)
+        with self.artifact_clients(reply):
+            self.deny_project = True
+            with self.assertRaises(PermissionError):
+                action(adapter, record.video_task_id, "recover", "a" * 32)
+            self.assertFalse(calls)
+            self.deny_project = False
+            for _ in range(2):
+                result = action(adapter, record.video_task_id, "recover", "a" * 32)
+                self.assertEqual(result["delivery"], "original_only")
+                self.assertEqual(result["collection"], "stored")
+                self.assertEqual(result["order_id"], record.order_id)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(observed["puts"], 1)
+            saved = tasks.get(record.video_task_id)
+            self.assertEqual(saved.status, "failed")
+            with self.assertRaises(ValueError):
+                adapter.content_path(saved)
+            with patch.object(adapter, "content_path", return_value=Path("verified")):
+                for _ in range(2):
+                    checked = action(adapter, record.video_task_id, "revalidate", "b" * 32)
+            self.assertEqual(len(checked["events"]), len(result["events"]) + 1)
+            self.assertEqual(checked["events"][-1]["ratio_error_px"], 4)
+            self.assertEqual(checked["delivery"], "original_only")
+            self.assertEqual(checked["content_ref"], result["content_ref"])
+            with self.assertRaises(TaskConflict):
+                tasks.delete_task(record.video_task_id)
+
+    def test_first_mismatch_gets_protected_version_without_manual_recovery(self):
+        from app.generation_orders import snapshot
+        record, media, observed, upload = self.artifact_case()
+        media.update(integrity="passed", validation="mismatch", width=1916, height=1080,
+                     duration_ms=2000, frame_rate=24)
+        def reply(req):
+            if req.url.host == "project.internal":
+                return self.respond(req)
+            if req.url.host == "gateway.internal" and not req.url.path.endswith("/original"):
+                self.assertEqual(req.method, "GET")
+                return httpx.Response(200, json={"request_id": record.video_task_id, "remote_id": REMOTE,
+                    "binding_id": "team", "status": "failed", "stage": "original_only",
+                    "lifecycle": {"generation": "completed"}, "media": media})
+            return upload(req)
+        with self.artifact_clients(reply):
+            saved = self.poll(record)
+            self.assertEqual(snapshot(saved)["delivery"], "original_only")
+            self.assertEqual(saved.runtime_stage, "original_only")
+            self.assertEqual(self.executor.status(record.video_task_id), saved)
+            self.assertEqual(observed["downloads"], 1)
+            self.assertEqual(observed["puts"], 1)
+
+    def test_unknown_legacy_order_cannot_generate_or_infer_receipt(self):
+        from app.generation_orders import action, snapshot
+        record = self.executor.tasks.update(self.create(), order_id=None, status="failed",
+                                            runtime_stage="media_rejected", runtime_task_id="")
+        self.assertEqual(snapshot(record)["generation"], "unknown")
+        with self.assertRaises(TaskConflict):
+            action(self.executor.higgsfield, record.video_task_id, "recover", "a" * 32)
+        self.assertFalse(any(req.url.host == "gateway.internal" for req in self.calls))
 
     def artifact_case(self, loss=None, corrupt=False, foreign=False):
         record = self.poll(self.create())
@@ -266,8 +350,10 @@ class HiggsfieldTest(unittest.TestCase):
             self.assertEqual(req.headers["X-User-Id"], USER)
             self.assertEqual(req.headers["X-Organization-Id"], ORG)
             self.assertEqual(uuid.UUID(req.headers["X-Request-Id"]).version, 7)
-            if req.method == "POST" and req.url.path.endswith("/uploads"):
+            if req.method == "POST" and req.url.path.endswith("/generation-originals"):
                 body = json.loads(req.content)
+                self.assertEqual(body["output_id"], "0")
+                body = body["upload"]
                 self.assertEqual(body["source"], source(record))
                 observed["prepares"].append(body)
                 if loss == "prepare" and not observed["lost"]:
@@ -330,7 +416,7 @@ class HiggsfieldTest(unittest.TestCase):
                 self.assertEqual(ready.status, "succeeded")
                 self.assertEqual(len({p["write_id"] for p in observed["prepares"]}), 1)
                 self.assertEqual(observed["downloads"], 1)
-                self.assertEqual(observed["puts"], 2 if loss == "put" else 1)
+                self.assertEqual(observed["puts"], 1)
                 self.assertEqual(ready.provider_state["artifact_upload_id"], durable.provider_state.get(
                     "artifact_upload_id", ready.provider_state["artifact_upload_id"]))
                 self.clear_artifact_fixture()

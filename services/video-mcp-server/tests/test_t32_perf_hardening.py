@@ -66,7 +66,7 @@ class TestT32VideoPerfHardening(unittest.TestCase):
 
         def handler(request: httpx.Request) -> httpx.Response:
             path = request.url.path
-            if request.method == "POST" and path == "/v2/artifacts/uploads":
+            if request.method == "POST" and path == "/v2/artifacts/generation-originals":
                 counts["prepare"] += 1
                 return httpx.Response(200, json={"upload_id": upload_id})
             if request.method == "GET" and path == f"/v2/artifacts/uploads/{upload_id}":
@@ -128,7 +128,7 @@ class TestT32VideoPerfHardening(unittest.TestCase):
                 publish(self.tasks, rec2, mp4_2, media, preverified=True)
         self.assertEqual(counts2["readback"], 1)
 
-    def test_put_400_deletes_corrupt_local_file_and_redownloads_same_upload_id(self) -> None:
+    def test_put_400_preserves_original_and_waits_for_user(self) -> None:
         payload = b"\x00\x00\x00\x18ftypmp42" + b"B" * 2048
         media = {"mime": "video/mp4", "sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)}
         rec = _make_record(self.tasks)
@@ -150,13 +150,13 @@ class TestT32VideoPerfHardening(unittest.TestCase):
         real_client = httpx.Client
         with mock.patch.dict(os.environ, self.env_base, clear=False), \
              mock.patch("app.artifact_output.httpx.Client", side_effect=lambda **kw: real_client(transport=transport)):
-            done = higgsfield_collect(adapter, rec, media)
-
-        self.assertEqual(done.status, "succeeded")
-        self.assertEqual(download_calls, 2)
+            with self.assertRaisesRegex(ValueError, "artifact_content_mismatch"):
+                higgsfield_collect(adapter, rec, media)
+        self.assertEqual((self.tasks.root / (rec.video_task_id + ".higgsfield.mp4")).read_bytes(), payload)
+        self.assertEqual(download_calls, 1)
         self.assertEqual(counts["prepare"], 1)
-        self.assertEqual(counts["put"], 2)
-        self.assertEqual(done.provider_state["artifact_upload_id"], upload_id)
+        self.assertEqual(counts["put"], 1)
+        self.assertEqual(self.tasks.get(rec.video_task_id).provider_state["artifact_upload_id"], upload_id)
 
     def test_post_commit_crash_recovers_idempotently_via_commit(self) -> None:
         payload = b"\x00\x00\x00\x18ftypmp42" + b"C" * 1024
@@ -323,7 +323,7 @@ class TestT32VideoPerfHardening(unittest.TestCase):
         def artifact_handler(req: httpx.Request) -> httpx.Response:
             nonlocal up_bytes, readback_bytes
             p = req.url.path
-            if req.method == "POST" and p == "/v2/artifacts/uploads":
+            if req.method == "POST" and p == "/v2/artifacts/generation-originals":
                 return httpx.Response(200, json={"upload_id": upload_id})
             if req.method == "GET" and p == f"/v2/artifacts/uploads/{upload_id}":
                 return httpx.Response(200, json={"upload_id": upload_id, "state": "prepared"})

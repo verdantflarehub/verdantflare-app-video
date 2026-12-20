@@ -2,7 +2,7 @@
 import hashlib
 import os
 
-from ..artifact_output import ArtifactContentMismatchError, publish, validate_media
+from ..artifact_output import publish, validate_media
 from ..artifact_compat import higgsfield_output_path
 
 
@@ -10,8 +10,12 @@ def _download_higgsfield(adapter, record, path, media):
     temporary = path.with_suffix(".part")
     try:
         digest, size = hashlib.sha256(), 0
-        with adapter.client.stream("GET", adapter.url + "/v1/jobs/" + record.video_task_id + "/content",
-                                   headers=adapter.headers()) as response:
+        suffix, headers = "/content", adapter.headers()
+        if media.get("validation") == "mismatch":
+            from ..generation_orders import scope_headers
+            suffix, headers = "/original", scope_headers(adapter, record)
+        with adapter.client.stream("GET", adapter.url + "/v1/jobs/" + record.video_task_id + suffix,
+                                   headers=headers) as response:
             response.raise_for_status()
             with temporary.open("wb") as stream:
                 for chunk in response.iter_bytes(1024 * 1024):
@@ -39,10 +43,4 @@ def collect(adapter, record, media):
     if not path.exists():
         _download_higgsfield(adapter, record, path, media)
         downloaded_now = True
-    try:
-        return publish(tasks, record, path, media, preverified=downloaded_now)
-    except ArtifactContentMismatchError:
-        # Local file corrupted on disk or during transfer; re-download once and reuse original upload_id (M-05).
-        record = tasks.get(record.video_task_id)
-        _download_higgsfield(adapter, record, path, media)
-        return publish(tasks, record, path, media, preverified=True)
+    return publish(tasks, record, path, media, preverified=downloaded_now)

@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 TASK_ID_PATTERN = re.compile(r"video_task_[0-9a-f]{32}")
 
@@ -32,6 +32,8 @@ class TaskNotFound(RuntimeError):
 
 class TaskRecord(BaseModel):
     schema_version: int = 1
+    order_id: str | None = None
+    order_events: list[dict[str, object]] = Field(default_factory=list)
     service: str = "h3"
     runtime_version: str | None = None
     runtime_route: str | None = None
@@ -212,6 +214,7 @@ class TaskStore:
                        "h3-singularity" if route == "h3-singularity" else "h3")
         task_id = f"video_task_{uuid.uuid4().hex}"
         record = TaskRecord(video_task_id=task_id, service=service, project_id=project_id,
+                            order_id="video_order_" + uuid.uuid4().hex if service == "higgsfield" else None,
                             idempotency_key=idempotency_key, input_digest=input_digest,
                             request=request, runtime_task_id=task_id if runtime_task_id is None else runtime_task_id,
                             status=status, error=error, provider_state=provider_state,
@@ -367,6 +370,9 @@ class TaskStore:
             path = self.root / f"{record.video_task_id}.json"
             if not path.is_file():
                 raise TaskNotFound(f"Unknown task_id: {task_id}")
+            latest = self.get(task_id)
+            if latest.service == "higgsfield" and (latest.order_id or latest.runtime_task_id):
+                raise TaskConflict("generation_order_retained")
             path.unlink(missing_ok=True)
             db = getattr(self._local, "connection", None)
             if db is not None:

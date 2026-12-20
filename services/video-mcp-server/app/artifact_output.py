@@ -23,7 +23,7 @@ def source(record):
     if isinstance(task_id, str) and re.fullmatch(r"[0-9a-f]{32}", task_id):
         task_id = str(uuid.UUID(task_id))
     return {"kind": "task_output", "service_id": "video", "project_id": record.project_id,
-            "run_id": record.video_task_id, "task_id": task_id}
+            "run_id": record.order_id or record.video_task_id, "task_id": task_id}
 
 
 def validate_media(media):
@@ -85,10 +85,15 @@ def publish(tasks, record, path, media, *, preverified: bool = False):
     if os.getenv("VIDEO_ARTIFACT_CA_FILE"):
         trust.load_verify_locations(os.environ["VIDEO_ARTIFACT_CA_FILE"])
     with httpx.Client(trust_env=False, follow_redirects=False, timeout=120, verify=trust) as client:
+        protected = record.service == "higgsfield" and bool(record.order_id)
         if "artifact_upload_id" not in state:
-            response = client.post(endpoint + "/v2/artifacts/uploads", headers=headers,
-                json={"write_id": state["artifact_write_id"], "source": source(record),
-                      "sha256": media["sha256"], "size": media["size"], "mime": "video/mp4"})
+            body = {"write_id": state["artifact_write_id"], "source": source(record),
+                    "sha256": media["sha256"], "size": media["size"], "mime": "video/mp4"}
+            if protected:
+                response = client.post(endpoint + "/v2/artifacts/generation-originals", headers=headers,
+                                       json={"upload": body, "output_id": "0"})
+            else:
+                response = client.post(endpoint + "/v2/artifacts/uploads", headers=headers, json=body)
             response.raise_for_status()
             upload_id = str(uuid.UUID(response.json()["upload_id"]))
             record = _merge_update(tasks, record.video_task_id, {"artifact_upload_id": upload_id})
@@ -99,15 +104,25 @@ def publish(tasks, record, path, media, *, preverified: bool = False):
         upload_state = response.json()["state"]
         if upload_state not in {"prepared", "committed"}:
             raise ValueError("artifact_upload_state_invalid")
-        if upload_state == "prepared":
+        committed = None
+        if protected and upload_state == "prepared" and state.get("artifact_put_started"):
+            # The prior PUT may have completed without its response.
+            receipt = client.post(upload + "/commit", headers=headers)
+            if receipt.status_code != 409 or receipt.json().get("code") != "CONTENT_NOT_READY":
+                receipt.raise_for_status()
+                committed = receipt
+        if upload_state == "prepared" and committed is None:
+            if protected:
+                _merge_update(tasks, record.video_task_id, {"artifact_put_started": True})
             with path.open("rb") as stream:
                 response = client.put(upload + "/content", headers={**headers, "Content-Type": "video/mp4",
                                       "Content-Length": str(media["size"])}, content=stream)
             if response.status_code == 400:
-                path.unlink(missing_ok=True)
+                if record.service != "higgsfield":
+                    path.unlink(missing_ok=True)
                 raise ArtifactContentMismatchError("artifact_content_mismatch")
             response.raise_for_status()
-        response = client.post(upload + "/commit", headers=headers)
+        response = committed or client.post(upload + "/commit", headers=headers)
         response.raise_for_status()
         version = response.json()
         if (version.get("sha256") != media["sha256"] or version.get("size") != media["size"] or
@@ -130,6 +145,9 @@ def publish(tasks, record, path, media, *, preverified: bool = False):
                     digest.update(chunk)
             if size != media["size"] or digest.hexdigest() != media["sha256"]:
                 raise ValueError("artifact_readback_mismatch")
+    if protected:
+        from .generation_orders import finalize
+        return finalize(tasks, record, media, ref, download)
     return _merge_update(
         tasks,
         record.video_task_id,

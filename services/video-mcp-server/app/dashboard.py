@@ -1110,6 +1110,9 @@ class Dashboard:
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)
         value = self._public_task(record, tasks_store)
+        if record.service == "higgsfield":
+            from .generation_orders import snapshot
+            value["order"] = snapshot(record)
         value["task_id"] = record.video_task_id
         value.update(tasks_store.record_ui_fields(record, ratings_store, can_write=True))
         value["runtime_version"] = record.runtime_version or self.executor.runtime_version
@@ -1570,6 +1573,24 @@ class Dashboard:
                 return await run_in_threadpool(
                     self.artifact_chunk_json, request.path_params["artifact_id"], chunk_idx, request
                 )
+            elif action.endswith(("/order/recover", "/order/revalidate", "/order/original")):
+                tasks_store, _, ratings_store = self._stores(request)
+                record = tasks_store.get(request.path_params["task_id"])
+                if (tasks_store is not self.executor.tasks or record.service != "higgsfield" or
+                        (not include_nsfw_from_headers(request.headers) and
+                         tasks_store.is_record_nsfw(record, ratings_store))):
+                    raise TaskNotFound("order_not_found")
+                adapter = self.executor.higgsfield
+                if action.endswith("/original"):
+                    path = await run_in_threadpool(adapter.content_path, record, original=True)
+                    return FileResponse(path, media_type="video/mp4", filename=record.video_task_id + ".original.mp4",
+                                        headers={"Cache-Control": "private, no-store"})
+                from .generation_orders import action as order_action
+                body = await request.json()
+                if not isinstance(body, dict) or set(body) != {"operation_id"}:
+                    raise ValueError("invalid_order_action")
+                value = await run_in_threadpool(order_action, adapter, record.video_task_id,
+                                                action.rsplit("/", 1)[1], body["operation_id"])
             elif action.endswith("/content"):
                 tasks_store, _, ratings_store = self._stores(request)
                 include_nsfw = include_nsfw_from_headers(request.headers)
@@ -1885,6 +1906,9 @@ class Dashboard:
                 Route("/video/api/tasks/{task_id:str}/thumbnail-json", self.endpoint, methods=["GET"]),
                 Route("/api/tasks/{task_id:str}/video-chunk/{chunk_index:str}", self.endpoint, methods=["GET"]),
                 Route("/video/api/tasks/{task_id:str}/video-chunk/{chunk_index:str}", self.endpoint, methods=["GET"]),
+                *[Route(prefix + "/tasks/{task_id:str}/order/" + kind, self.endpoint,
+                        methods=["GET" if kind == "original" else "POST"])
+                  for prefix in ("/api", "/video/api") for kind in ("recover", "revalidate", "original")],
                 Route("/api/tasks/{task_id:str}/content", self.endpoint),
                 Route("/video/api/tasks/{task_id:str}/content", self.endpoint),
                 Route("/api/tasks/{task_id:str}/result", self.endpoint, methods=["POST"]),
