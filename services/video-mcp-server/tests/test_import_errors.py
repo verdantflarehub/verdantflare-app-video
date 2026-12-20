@@ -17,8 +17,9 @@ class ImportToolErrorTests(unittest.TestCase):
         # Exercise the real import transaction; only the decoder is substituted.
         with tempfile.TemporaryDirectory() as directory:
             artifacts = ArtifactStore(Path(directory))
-            def reject(path, media_type):
-                raise ValueError('reference_duration_must_be_2_to_15_seconds')
+            def reject(path, media_type, *, video_limit):
+                self.assertEqual(video_limit, 45)
+                raise ValueError('reference_video_duration_out_of_range')
             imports = ImportStore(artifacts, reject)
             payload = b'invalid-duration-fixture'
             digest = hashlib.sha256(payload).hexdigest()
@@ -31,7 +32,7 @@ class ImportToolErrorTests(unittest.TestCase):
                 result = server.video_import_commit(**args)
             self.assertTrue(result.is_error)
             self.assertEqual(result.structured_content['error']['code'],
-                'reference_duration_must_be_2_to_15_seconds')
+                'reference_video_duration_out_of_range')
             self.assertEqual(imports.status(**args), before)
             self.assertEqual((imports.root / (prepared['import_id'] + '.part')).read_bytes(), payload)
             self.assertFalse(list(artifacts.artifacts_root.glob('art_*')))

@@ -61,14 +61,29 @@ class ImportStore:
 
     def _public(self, row):
         metadata = json.loads(row["metadata"])
+        if "image_task_id" in metadata and row["status"] == "committed":
+            metadata["source_verification"] = "station_artifact"
         result = {"import_id": row["id"], "project_id": row["project"], "status": row["status"],
                   "offset": row["offset"], "chunk_max_bytes": MAX_CHUNK_BYTES, **metadata}
         if row["status"] == "committed":
-            result["artifact"] = self.artifacts.get(row["artifact_id"], row["project"]).model_dump()
+            artifact = self.artifacts.get(row["artifact_id"], row["project"])
+            if "image_task_id" in metadata:
+                self._verify_image(row, metadata, artifact)
+            result["artifact"] = artifact.model_dump()
             result["media"] = json.loads(row["media"])
         return result
 
-    def prepare(self, *, project_id, idempotency_key, filename, size, sha256, purpose, source_content_ref=None):
+    def _verify_image(self, row, meta, artifact):
+        if (artifact.artifact_id != row["artifact_id"] or artifact.operation != "video.import"
+                or artifact.sha256 != meta["sha256"] or artifact.size != meta["size"]
+                or artifact.media_type != meta["media_type"] or artifact.filename != meta["filename"]):
+            raise ValueError("image_source_mismatch")
+        with self.artifacts.content_path(artifact).open("rb") as src:
+            if hashlib.file_digest(src, "sha256").hexdigest() != meta["sha256"]:
+                raise ValueError("image_source_mismatch")
+
+    def prepare(self, *, project_id, idempotency_key, filename, size, sha256, purpose, source_content_ref=None,
+                verified_image_task=None):
         project_id = require_project_id(project_id)
         filename = require_filename(filename)
         if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key.strip()) <= 128:
@@ -91,6 +106,8 @@ class ImportStore:
                     "purpose": purpose.strip(), "source_content_ref": source_content_ref,
                     "source_verification": "caller_supplied" if source_content_ref else "local_bytes",
                     "project_archive_status": "not_archived"}
+        if verified_image_task is not None:
+            metadata.update(image_task_id=verified_image_task, source_verification="pending")
         encoded = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
         with self._transaction() as db:
             old = db.execute("SELECT * FROM imports WHERE project=? AND idem=?", (project_id, idempotency_key)).fetchone()
@@ -103,9 +120,14 @@ class ImportStore:
                        (identity, project_id, idempotency_key, encoded, "art_" + uuid.uuid4().hex))
             return self._public(self._read(db, project_id, identity))
 
-    def status(self, *, project_id, import_id):
+    def status(self, *, project_id, import_id, authorize_image=None):
         with self._transaction(write=False) as db:
-            return self._public(self._read(db, project_id, import_id))
+            row = self._read(db, project_id, import_id)
+        if "image_task_id" in json.loads(row["metadata"]):
+            if authorize_image is None:
+                raise PermissionError("project access denied")
+            authorize_image()
+        return self._public(row)
 
     def chunk(self, *, project_id, import_id, offset, content_base64, sha256):
         if type(offset) is not int or offset < 0:
@@ -121,6 +143,8 @@ class ImportStore:
         with self._transaction() as db:
             row = self._read(db, project_id, import_id)
             meta = json.loads(row["metadata"])
+            if "image_task_id" in meta:
+                raise ValueError("image_source_managed")
             if offset + len(content) > meta["size"]:
                 raise ValueError("import_chunk_exceeds_size")
             path = self.root / (import_id + ".part")
@@ -149,9 +173,11 @@ class ImportStore:
     def commit(self, *, project_id, import_id):
         with self._transaction() as db:
             row = self._read(db, project_id, import_id)
+            meta = json.loads(row["metadata"])
+            if "image_task_id" in meta:
+                raise ValueError("image_source_managed")
             if row["status"] == "committed":
                 return self._public(row)
-            meta = json.loads(row["metadata"])
             if row["offset"] != meta["size"]:
                 raise ValueError("import_incomplete")
             path = self.root / (import_id + ".part")
@@ -167,19 +193,39 @@ class ImportStore:
                 media = self.validate_media(path, meta["media_type"], video_limit=45)
             else:
                 media = self.validate_media(path, meta["media_type"])
-            # A crash between publishing the artifact and committing SQLite
-            # must recover the preassigned identity rather than duplicate it.
-            final = self.artifacts.artifacts_root / row["artifact_id"]
-            if final.exists():
-                artifact = self.artifacts.get(row["artifact_id"], project_id)
-                if (artifact.sha256, artifact.size, artifact.filename, artifact.media_type) != (
-                    meta["sha256"], meta["size"], meta["filename"], meta["media_type"]):
-                    raise ValueError("import_published_artifact_conflict")
-            else:
-                with path.open("rb") as stream:
-                    self.artifacts.create_from_chunks(project_id=project_id, operation="video.import",
-                        filename=meta["filename"], media_type=meta["media_type"],
-                        chunks=iter(lambda: stream.read(1024 * 1024), b""), expected_sha256=meta["sha256"],
-                        artifact_id=row["artifact_id"])
-            db.execute("UPDATE imports SET status='committed',media=? WHERE id=?", (json.dumps(media), import_id))
-            return self._public(self._read(db, project_id, import_id))
+            return self._publish(db, row, meta, path, media)
+
+    def commit_image(self, project_id, import_id, path, media):
+        """Only the Station reader supplies this private, already decoded file."""
+        with self._transaction() as db:
+            row = self._read(db, project_id, import_id)
+            meta = json.loads(row["metadata"])
+            if "image_task_id" not in meta or media.get("type") != "image":
+                raise ValueError("invalid_image_source")
+            if row["status"] == "committed":
+                return self._public(row)
+            if path.stat().st_size != meta["size"]:
+                raise ValueError("image_source_mismatch")
+            db.execute("UPDATE imports SET offset=? WHERE id=?", (meta["size"], import_id))
+            return self._publish(db, row, meta, path, media)
+
+    def _publish(self, db, row, meta, path, media):
+        project_id, import_id = row["project"], row["id"]
+        # A crash between publishing the artifact and committing SQLite
+        # must recover the preassigned identity rather than duplicate it.
+        final = self.artifacts.artifacts_root / row["artifact_id"]
+        if final.exists():
+            artifact = self.artifacts.get(row["artifact_id"], project_id)
+            if artifact.operation != "video.import":
+                raise ValueError("import_published_artifact_conflict")
+            if (artifact.sha256, artifact.size, artifact.filename, artifact.media_type) != (
+                meta["sha256"], meta["size"], meta["filename"], meta["media_type"]):
+                raise ValueError("import_published_artifact_conflict")
+        else:
+            with path.open("rb") as stream:
+                self.artifacts.create_from_chunks(project_id=project_id, operation="video.import",
+                    filename=meta["filename"], media_type=meta["media_type"],
+                    chunks=iter(lambda: stream.read(1024 * 1024), b""), expected_sha256=meta["sha256"],
+                    artifact_id=row["artifact_id"])
+        db.execute("UPDATE imports SET status='committed',media=? WHERE id=?", (json.dumps(media), import_id))
+        return self._public(self._read(db, project_id, import_id))

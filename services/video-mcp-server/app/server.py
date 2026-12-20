@@ -955,8 +955,16 @@ def video_import(project_id: str, filename: str, expected_sha256: str,
 @mcp.tool(name="video.import_prepare")
 @tool_errors
 def video_import_prepare(project_id: str, idempotency_key: str, filename: str, size: int,
-                         sha256: str, purpose: str, source_content_ref: dict[str, str] | None = None) -> types.CallToolResult:
-    """Prepare resumable media import. A claimed ContentRef grants no central read permission."""
+                         sha256: str, purpose: str, source_content_ref: dict[str, str] | None = None,
+                         image_task_id: str | None = None) -> types.CallToolResult:
+    """Import an archived MOSS source with image_task_id, source_content_ref and purpose=reference.
+    Otherwise prepare a resumable upload. A claimed ContentRef alone never triggers a read.
+    """
+    if image_task_id is not None:
+        from .image_source import import_moss
+        return _result(import_moss(executor, authorize, project_id=project_id,
+            image_task_id=image_task_id, source_content_ref=source_content_ref, filename=filename,
+            idempotency_key=idempotency_key, size=size, sha256=sha256, purpose=purpose))
     return _result(executor.imports.prepare(project_id=project_id, idempotency_key=idempotency_key,
         filename=filename, size=size, sha256=sha256, purpose=purpose, source_content_ref=source_content_ref))
 
@@ -973,7 +981,8 @@ def video_import_chunk(project_id: str, import_id: str, offset: int, content_bas
 @tool_errors
 def video_import_status(project_id: str, import_id: str) -> types.CallToolResult:
     """Read the durable offset and final immutable identity after an interrupted upload."""
-    return _result(executor.imports.status(project_id=project_id, import_id=import_id))
+    return _result(executor.imports.status(project_id=project_id, import_id=import_id,
+        authorize_image=lambda: authorize(executor.client, project_id, require_write=False)))
 
 
 @mcp.tool(name="video.import_commit")
@@ -985,7 +994,7 @@ def video_import_commit(project_id: str, import_id: str) -> types.CallToolResult
         # Validators carry stable codes, but arbitrary exception text may contain
         # private paths. Never echo it or infer retryability from its wording.
         messages = {code: message for code, message in MESSAGES.items()
-                    if code.startswith(("reference_", "import_", "invalid_import_"))}
+                    if code.startswith(("reference_", "import_", "invalid_import_")) or code == "image_source_managed"}
         code = str(exc)
         if code not in messages:
             code = "import_validation_failed"

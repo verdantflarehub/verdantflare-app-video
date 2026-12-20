@@ -63,7 +63,7 @@ MESSAGES = {
     "submission_unknown": "The provider may have accepted this request; query the original task without resubmitting.",
     "acceptance_unknown": "The provider may have accepted this request; query the original task without resubmitting.",
 }
-RETRYABLE = {"provider_timeout", "account_unavailable", "limits_unavailable", "channel_unavailable", "proxy_unavailable", "rate_limited", "result_not_ready", "gpu_busy", "runtime_not_ready"}
+RETRYABLE = {"image_source_unavailable", "provider_timeout", "account_unavailable", "limits_unavailable", "channel_unavailable", "proxy_unavailable", "rate_limited", "result_not_ready", "gpu_busy", "runtime_not_ready"}
 MESSAGES.update({
     "gpu_busy": "Local GPU slot or role lease is busy beyond the queue window; retry later.",
     "route_unavailable": "The requested execution route is not registered or unavailable.",
@@ -158,6 +158,10 @@ MESSAGES.update({
     "invalid_import_idempotency_key": "Import requires a nonempty idempotency key of at most 128 characters.",
     "invalid_import_sha256": "Import requires a SHA-256 digest with 64 lowercase hexadecimal characters.",
     "import_purpose_required": "Import purpose must contain 1 to 1000 characters.",
+    "invalid_image_source": "Provide a fixed Image version, task, SHA-256, size and reference purpose.",
+    "image_source_mismatch": "Image source, project, size, format or digest does not match.",
+    "image_source_managed": "Retry this server-side transfer through video.import_prepare with the original key.",
+    "image_source_unavailable": "Station image source is unavailable.",
     "fixed_content_ref_required": "Import source must use a fixed store, artifact and version reference.",
     "invalid_import_id": "The import identifier is invalid.",
     "import_not_found": "The original import is unavailable in this project.",

@@ -1,0 +1,179 @@
+"""Offline tests for fixed Image versions, native imports and H3 cold preflight."""
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import httpx
+from PIL import Image
+
+from app import server, image_source
+from app.delivery import CALLER
+from app.artifacts import ArtifactStore
+from app.executor import VideoExecutor
+from app.tasks import TaskStore
+
+REF = {"store_id": "019ac000-1111-7000-8000-000000000004", "artifact_id": "019ac000-1111-7000-8000-000000000005",
+       "version_id": "019ac000-1111-7000-8000-000000000006"}
+ACTOR = dict(user_id="019ac000-1111-7000-8000-000000000003",
+             organization_id="019ac000-1111-7000-8000-000000000002")
+PROJECT = "019ac000-1111-7000-8000-000000000001"
+
+
+class ImageImportTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.asset_store = ArtifactStore(self.root)
+        self.calls = []
+        self.changes = {}
+        self.redirect = False
+        self.deny = False
+        self.deny_after_read = False
+        self.client = httpx.Client(transport=httpx.MockTransport(self.project))
+        self.addCleanup(self.client.close)
+        self.executor = VideoExecutor(self.asset_store, TaskStore(self.root), self.client)
+        token = CALLER.set(ACTOR)
+        self.addCleanup(CALLER.reset, token)
+        for m in (patch.dict(os.environ, VIDEO_PROJECT_SERVICE_URL="https://project.test",
+                             VIDEO_PROJECT_SERVICE_TOKEN="test", VIDEO_ARTIFACT_SERVICE_URL="https://store.test",
+                             VIDEO_ARTIFACT_SERVICE_TOKEN="test"),
+                  patch.object(server, "executor", self.executor),
+                  patch.object(image_source, "_client",
+                               side_effect=lambda: httpx.Client(transport=httpx.MockTransport(self.station)))):
+            m.start()
+            self.addCleanup(m.stop)
+        buffer = io.BytesIO()
+        Image.new("RGB", (1344, 768), (33, 66, 80)).save(buffer, "PNG")
+        self.raw = buffer.getvalue()
+        self.args = dict(project_id=PROJECT, filename="moss-image.png", size=len(self.raw),
+                         sha256=hashlib.sha256(self.raw).hexdigest(), purpose="reference",
+                         source_content_ref=REF, image_task_id="imgtask-1234567890abcdef",
+                         idempotency_key="selected-frame")
+        self.version = dict(REF, organization_id=ACTOR["organization_id"], size=len(self.raw),
+                            sha256=self.args["sha256"], mime="image/png",
+                            source=dict(kind="task_output", service_id="image", project_id=PROJECT,
+                                        run_id=self.args["image_task_id"]))
+
+    def project(self, request):
+        self.assertEqual(request.url.host, "project.test")
+        self.assertEqual(request.headers["x-user-id"], ACTOR["user_id"])
+        self.calls.append("write" if json.loads(request.content).get("require_write") else "read")
+        return httpx.Response(403 if self.deny else 200, json={})
+
+    def station(self, request):
+        self.assertEqual(request.method, "GET")
+        self.assertEqual(request.url.host, "store.test")
+        self.assertEqual(request.headers["x-organization-id"], ACTOR["organization_id"])
+        self.assertEqual(dict(request.url.params), {k: REF[k] for k in ("store_id", "artifact_id")})
+        if request.url.path.endswith("/content"):
+            self.calls.append("content")
+            self.deny = self.deny_after_read
+            if self.redirect:
+                return httpx.Response(302, headers={"Location": "https://elsewhere.test"})
+            return httpx.Response(200, content=self.raw)
+        self.calls.append("stat")
+        return httpx.Response(200, json={**self.version, **self.changes})
+
+    def prepare(self, **overrides):
+        return server.video_import_prepare(**{**self.args, **overrides}).structured_content
+
+    def test_schema_and_original_provenance_only_path(self):
+        schema = next(x for x in server.VIDEO_TOOLS_SCHEMA if x["name"] == "video.import_prepare")
+        self.assertIn("image_task_id", schema["inputSchema"]["properties"])
+        original = self.prepare(image_task_id=None)
+        self.assertEqual((original["source_verification"], original["offset"]), ("caller_supplied", 0))
+        self.assertEqual(self.calls, [])
+        self.assertIn("error", self.prepare())
+
+    def test_wrong_origin_project_version_or_metadata(self):
+        source = self.version["source"]
+        for change in ({"organization_id": REF["store_id"]}, {"source": dict(source, service_id="video")},
+                       {"source": dict(source, kind="user_import")}, {"source": dict(source, project_id="other")},
+                       {"source": dict(source, run_id="other")}, {"size": 42}, {"sha256": "0"*64},
+                       {"artifact_id": REF["store_id"]}, {"mime": "image/jpeg"}):
+            with self.subTest(change=change):
+                self.changes = change
+                self.assertEqual(self.prepare()["error"]["code"], "image_source_mismatch")
+        self.changes = {}
+        self.assertIn("error", self.prepare(source_content_ref=None))
+        self.assertIn("error", self.prepare(source_content_ref=dict(REF, version_id=REF["store_id"])))
+        self.assertIn("error", self.prepare(image_task_id=""))
+        self.assertIn("error", self.prepare(purpose="other"))
+        self.assertNotIn("content", self.calls)
+        self.assertFalse(self.asset_store.artifacts_root.exists())
+
+    def test_retries_and_manual_upload_cannot_interfere(self):
+        self.redirect = True
+        self.assertIn("error", self.prepare())
+        store = self.executor.imports
+        with store._transaction(write=False) as db:
+            iid = db.execute("SELECT id FROM imports").fetchone()[0]
+        key = dict(project_id=PROJECT, import_id=iid)
+        self.assertEqual(server.video_import_status(**key).structured_content["source_verification"], "pending")
+        for result in (server.video_import_chunk(**key, offset=0, sha256=self.args["sha256"],
+                                                content_base64=base64.b64encode(self.raw).decode()),
+                       server.video_import_commit(**key)):
+            self.assertEqual(result.structured_content["error"]["code"], "image_source_managed")
+        self.redirect = False
+        good = self.raw
+        for bad in (good[:-1], good+b"x", b"x"*len(good)):
+            self.raw = bad
+            self.assertEqual(self.prepare()["error"]["code"], "image_source_mismatch")
+        self.raw = good
+        self.assertFalse(list(store.root.glob("*.image")))
+        result = self.prepare()
+        self.assertEqual(result["import_id"], iid)
+        self.assertEqual(result["status"], "committed")
+        self.assertEqual(result["source_verification"], "station_artifact")
+        reads = self.calls.count("content")
+        self.assertEqual(self.prepare(), result)
+        self.assertEqual(reads, self.calls.count("content"))
+        self.assertIn("error", server.video_import_commit(**key).structured_content)
+        self.assertIn("error", self.prepare(filename="changed.png"))
+        self.deny = True
+        self.assertIn("error", server.video_import_status(**key).structured_content)
+
+    def test_denial_and_revocation_during_transfer(self):
+        self.deny = True
+        self.assertIn("error", self.prepare())
+        self.assertEqual(self.calls, ["write"])
+        self.deny = False
+        self.deny_after_read = True
+        self.assertIn("error", self.prepare())
+        self.assertFalse(self.asset_store.artifacts_root.exists())
+
+    def test_corrupt_native_bytes_not_reused(self):
+        row = self.prepare()
+        key = dict(project_id=PROJECT, import_id=row["import_id"])
+        asset = self.asset_store.get(row["artifact"]["artifact_id"])
+        self.asset_store.content_path(asset).write_bytes(b"x"*len(self.raw))
+        self.assertIn("error", self.prepare())
+        self.assertIn("error", server.video_import_status(**key).structured_content)
+
+    def test_concurrent_retries_publish_once(self):
+        def begin(_):
+            token = CALLER.set(ACTOR)
+            try:
+                return self.prepare()
+            finally:
+                CALLER.reset(token)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(begin, range(3)))
+        self.assertEqual(len({r["import_id"] for r in results}), 1)
+        self.assertEqual(len({r["artifact"]["artifact_id"] for r in results}), 1)
+        self.assertEqual(len(list(self.asset_store.artifacts_root.glob("art_*"))), 1)
+
+    def test_matching_hash_cannot_replace_real_image_decode(self):
+        self.raw = b"not an image"
+        self.args.update(size=len(self.raw), sha256=hashlib.sha256(self.raw).hexdigest())
+        self.version.update(size=len(self.raw), sha256=self.args["sha256"])
+        self.assertIn("error", self.prepare())
+        self.assertFalse(self.asset_store.artifacts_root.exists())
