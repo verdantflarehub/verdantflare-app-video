@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import re
 import ssl
-from tempfile import NamedTemporaryFile
+from tempfile import TemporaryDirectory
 
 import httpx
 
@@ -90,10 +90,14 @@ def import_moss(executor, authorize, *, project_id, image_task_id, source_conten
         if record["status"] != "committed":
             # Reserve the identity before streaming. A failed read leaves no usable
             # local artifact. Retrying re-reads the pinned version under fresh ACLs.
-            with NamedTemporaryFile(dir=store.root, suffix=".image") as tmp:
-                _download(client, path, query, headers(), tmp, size, sha256)
-                media = store.validate_media(Path(tmp.name), mime)
+            # Close the writer before the decoder and publisher reopen the file
+            # on Windows. The private directory is cleaned on every exit path.
+            with TemporaryDirectory(dir=store.root) as staging:
+                temp_path = Path(staging) / "source.image"
+                with temp_path.open("xb") as tmp:
+                    _download(client, path, query, headers(), tmp, size, sha256)
+                media = store.validate_media(temp_path, mime)
                 recheck()
-                record = store.commit_image(project_id, record["import_id"], Path(tmp.name), media)
+                record = store.commit_image(project_id, record["import_id"], temp_path, media)
     recheck()
     return record
