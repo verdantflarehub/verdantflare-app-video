@@ -354,6 +354,8 @@ class HiggsfieldAdapter(MembershipAccess):
                 dispatched_at=data.get("created_at") if identity else None,
                 error={"code": "submission_unknown", "message": "submission_unknown"} if data["stage"] == "submission_unknown" else None)
             if data["status"] == "failed":
+                if data.get("lifecycle", {}).get("cancellation") == "confirmed":
+                    return self.executor.tasks.update(record, status="cancelled", runtime_stage="cancelled")
                 accepted = True if identity else None
                 if not identity and data["stage"] == "not_accepted":
                     accepted = False

@@ -56,7 +56,19 @@ def snapshot(record):
     delivery = "unavailable"
     if stored and facts["integrity"] == "passed":
         delivery = "validated" if facts["validation"] == "passed" else "original_only"
-    return dict(order_id=record.order_id, task_id=record.video_task_id, output_id="0",
+    measured = {k: media[k] for k in ("width", "height", "duration_ms", "frame_rate",
+                "ratio_error_px", "ratio_tolerance_px", "sha256", "size") if k in media}
+    expected = {k: record.request[k] for k in ("resolution", "aspect_ratio", "duration_seconds")
+                if k in record.request}
+    if media.get("height") and media.get("width") and expected.get("aspect_ratio"):
+        try:
+            width = media["height"] * Fraction(expected["aspect_ratio"].replace(":", "/"))
+            expected["width_at_measured_height"] = round(width)
+            measured.setdefault("ratio_error_px", float(abs(media["width"] - width)))
+        except (ValueError, ZeroDivisionError, TypeError):
+            pass
+    return dict(order_id=record.order_id, task_id=record.video_task_id, output_id=state.get("output_id", "0"),
+                expected=expected, measured=measured,
                 generation=facts.get("generation", "unknown"), collection=facts.get("collection", "unknown"),
                 validation=facts.get("validation", "pending"), integrity=facts.get("integrity", "unverified"),
                 delivery=delivery, content_ref=ref, events=record.order_events,
@@ -179,3 +191,28 @@ def receipt(record):
     if record.service != "higgsfield":
         return {}
     return {"order_id": record.order_id, "order": snapshot(record)}
+
+
+def list_orders(records, selection):
+    """Use one snapshot for counts, filters and pages. Attempts never add outputs."""
+    groups = {}
+    for record in records:
+        if record.service != "higgsfield" or not record.order_id:
+            continue
+        entry = snapshot(record)
+        group = groups.setdefault(record.order_id, {})
+        group.setdefault(entry["output_id"], entry)
+    rows = []
+    for order_id, items in groups.items():
+        outputs = list(items.values())
+        failed = sum(o["collection"] in {"failed", "expired"} for o in outputs)
+        mismatch = sum(o["validation"] == "mismatch" for o in outputs)
+        readable = sum(o["delivery"] in {"validated", "original_only"} for o in outputs)
+        if selection and not {"collection_failed": failed, "mismatch": mismatch,
+                              "partial": 0 < readable < len(outputs)}[selection]:
+            continue
+        rows.append(dict(order_id=order_id, outputs=outputs, output_count=len(outputs),
+                         stored_count=sum(o["collection"] == "stored" for o in outputs),
+                         readable_count=readable, validated_count=sum(o["delivery"] == "validated" for o in outputs),
+                         recovery_count=failed, mismatch_count=mismatch))
+    return rows

@@ -419,7 +419,7 @@ class TaskStore:
         service: str | None = None,
         route: str | None = None,
         status: str | None = None,
-        limit: int = 50,
+        limit: int | None = 50,
         offset: int = 0,
         include_nsfw: bool = False,
         ratings_store: Any | None = None,
@@ -455,7 +455,7 @@ class TaskStore:
             filtered.append(rec)
 
         total = len(filtered)
-        return filtered[offset : offset + limit], total
+        return filtered[offset : None if limit is None else offset + limit], total
 
     def get_stats(
         self,

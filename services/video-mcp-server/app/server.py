@@ -9,7 +9,7 @@ import httpx
 import json
 import logging
 import os
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, StrictInt
 from mcp import types
@@ -136,6 +136,8 @@ VIDEO_TOOLS_SCHEMA = [
             "type": "object",
             "properties": {
                 "execution_proof_only": {"type": "boolean", "default": False},
+                "original": {"type": "boolean", "default": False,
+                             "description": "Explicitly request a verified original, including a specification mismatch."},
                 "task_id": {"type": "string", "description": "Video task ID"},
                 "video_task_id": {"type": "string", "description": "Alias for task_id"},
             },
@@ -1406,12 +1408,21 @@ def video_cancel(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
         executor.higgsfield.authorize_record(existing)
     if existing.service == "fal":
         executor.fal.authorize_record(existing)
+    if existing.service in {"google", "grok"}:
+        authorize(executor.client, existing.project_id)
     if existing.service == "lipsync" and t_store is executor.tasks:
         authorize(executor.client, existing.project_id)
         record = executor.processing["lipsync"].cancel(tid)
     else:
         record = executor.cancel_generation(existing) if t_store is executor.tasks else existing
+    from .generation_orders import receipt
+    remote = record.service in {"higgsfield", "google-flow", "fal", "grok", "google"}
+    confirmed = record.status == "cancelled" or (
+        (record.provider_state or {}).get("channel_lifecycle", {}).get("cancellation") == "confirmed")
+    cancellation = ("confirmed" if confirmed else "unsupported" if remote else
+                    "already_finished" if record.status in {"succeeded", "failed"} else "requested")
     return _result({
+        **receipt(record), "cancellation": cancellation,
         **titles.project(t_store, record),
         "task_id": record.video_task_id,
         "video_task_id": record.video_task_id,
@@ -1451,7 +1462,8 @@ def video_status(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
         raise TaskNotFound(f"NOT_FOUND: {tid}")
     gpu_queue = public_gpu_queue(record)
     admission_reconciliation = public_admission_reconciliation(record)
-    return _result({**titles.project(t_store, record), "task_id": record.video_task_id, "video_task_id": record.video_task_id, "status": record.status,
+    from .generation_orders import receipt
+    return _result({**receipt(record), **titles.project(t_store, record), "task_id": record.video_task_id, "video_task_id": record.video_task_id, "status": record.status,
                     "created_at": record.created_at, "updated_at": record.updated_at, "error": record.error,
                     "timing": record.timing, "runtime_metrics": record.runtime_metrics, "delivery": record.delivery,
                     "collection": public_collection(record),
@@ -1465,22 +1477,41 @@ def video_status(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
 
 @mcp.tool(name="video.result")
 @tool_errors
-def video_result(video_task_id: str = "", task_id: str = "", execution_proof_only: bool = False) -> types.CallToolResult:
+def video_result(video_task_id: str = "", task_id: str = "", execution_proof_only: bool = False,
+                 original: bool = False) -> types.CallToolResult:
     tid = video_task_id or task_id
     if not tid:
         return _result({"error": "task_id is required"})
-    if (forwarded := _operator_task(tid, "result")) is not None:
+    if original and execution_proof_only:
+        raise ValueError("conflicting_result_mode")
+    if original or execution_proof_only:
+        if operator_forward.operator_for_task(tid):
+            raise ValueError("unsupported_result_mode")
+    elif (forwarded := _operator_task(tid, "result")) is not None:
         return forwarded
     t_store = _active_tasks()
     a_store = _active_artifacts()
     existing = t_store.get(tid)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
+    if original:
+        if existing.service != "higgsfield" or t_store is not executor.tasks:
+            raise ValueError("original_not_available")
+        adapter = executor.higgsfield
+        adapter.content_path(existing, original=True)
+        from .generation_orders import receipt
+        return _result({**adapter.public_result(existing), **receipt(existing), "result_kind": "original"})
     if execution_proof_only:
         from .execution_proof import proof
         actor = authorize(executor.client, existing.project_id, require_write=False)
         if existing.authority and existing.authority.get('organization_id') != actor['organization_id']:
             raise PermissionError('execution_proof_access_denied')
+        if getattr(existing, "service", None) == "higgsfield" and existing.order_id:
+            executor.higgsfield.authorize_record(existing)
+            if existing.request.get("model") != "seedance_2_5" or existing.status != "succeeded":
+                return _result({"execution_proof": {"order_id": existing.order_id, "task_id": tid,
+                    "input_digest": existing.input_digest, "status": existing.status,
+                    "sha256": (existing.media or {}).get("sha256")}})
         return _result({'execution_proof': proof(existing, a_store)})
     if existing.service == 'comfyui':
         executor.comfyui.authorize_record(existing, require_write=False)
@@ -1531,20 +1562,51 @@ def video_list(
     status: str | None = None,
     limit: int = 50,
     offset: int = 0,
+    view: Literal["tasks", "orders"] = "tasks",
+    order_filter: Literal["collection_failed", "mismatch", "partial"] | None = None,
 ) -> types.CallToolResult:
-    """List video generation tasks (NSFW-rated tasks are unconditionally excluded from MCP)."""
+    """List visible tasks or generation orders. Apply order filters before pagination."""
+    if (view not in {"tasks", "orders"} or limit < 1 or offset < 0 or
+            order_filter not in {None, "collection_failed", "mismatch", "partial"} or
+            (order_filter and view != "orders")):
+        raise ValueError("invalid_list_parameters")
     t_store = _active_tasks()
     r_store = _active_ratings()
-    records, total = t_store.list_tasks(
-        project_id=project_id,
-        service=service,
-        route=route,
-        status=status,
-        limit=limit,
-        offset=offset,
-        include_nsfw=False,
-        ratings_store=r_store,
-    )
+    candidates, _ = t_store.list_tasks(project_id=project_id, service=service, route=route,
+        status=status, limit=None, offset=0, include_nsfw=False, ratings_store=r_store)
+    actor = CALLER.get()
+    projects = {}
+    records = []
+    for item in candidates:
+        if actor is not None or item.authority or item.service in {"higgsfield", "google-flow"}:
+            if not actor or not actor.get("user_id") or not actor.get("organization_id"):
+                continue
+            if item.authority and item.authority.get("organization_id") != actor["organization_id"]:
+                continue
+            if item.service in {"higgsfield", "google-flow"}:
+                adapter = executor.higgsfield if item.service == "higgsfield" else executor.google_flow
+                try:
+                    adapter.authorize_member()
+                except PermissionError:
+                    continue
+                if not item.authority:
+                    continue
+            key = (item.project_id, item.service in {"higgsfield", "google-flow"})
+            if key not in projects:
+                try:
+                    authorize(executor.client, item.project_id, require_write=key[1])
+                    projects[key] = True
+                except PermissionError:
+                    projects[key] = False
+            if not projects[key]:
+                continue
+        records.append(item)
+    if view == "orders":
+        from .generation_orders import list_orders
+        rows = list_orders(records, order_filter)
+        return _result({"orders": rows[offset:offset+limit], "total": len(rows), "limit": limit, "offset": offset})
+    total = len(records)
+    records = records[offset:offset+limit]
     _ui_only = {"content_rating", "content_rating_detail", "can_clear_rating", "can_mark_rating"}
     return _result({
         "tasks": [

@@ -440,6 +440,15 @@ class BoundLeaseRecoveryTest(unittest.TestCase):
         self.assertEqual(converged.status, "failed")
         self.assertEqual(converged.error["code"], "gpu_admission_expired")
 
+    def test_unconfirmed_cancellation_is_not_terminal(self):
+        self.runtime_mode.update({"by_idem": "200", "task_status": "in_progress", "delete": "503"})
+        rec = self._create_bound_expired_task(idem="waiting-confirmation")
+        waiting = self.executor.cancel_generation(rec)
+        self.assertNotEqual(waiting.status, "cancelled")
+        self.assertEqual(waiting.runtime_stage, "canceling")
+        self.assertFalse(waiting.provider_state["worker_settled"])
+        self.assertTrue(waiting.provider_state["_cancel_requested"])
+
     def test_cancel_bound_expired_task_cancels_accepted_or_seals_unstarted_without_stale_release(self) -> None:
         # Sub-case A: Runtime accepted task while runtime_task_id was still empty -> DELETE is delivered
         self.runtime_mode.update({"by_idem": "200", "task_status": "in_progress", "delete": "200_settled", "sealed": False})

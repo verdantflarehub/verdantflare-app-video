@@ -2586,7 +2586,18 @@ class VideoExecutor:
         return False
 
     def cancel_generation(self, record: TaskRecord, *, timeout_error: dict[str, object] | None = None) -> TaskRecord:
-        record = self.tasks.get(record.video_task_id)
+        with self.tasks.task_lock(record.video_task_id):
+            return self._cancel_locked(self.tasks.get(record.video_task_id), timeout_error)
+
+    def _cancel_locked(self, record, timeout_error):
+        if record.status in TERMINAL_TASK_STATUS:
+            return record
+        if record.service in {"higgsfield", "google-flow", "grok", "google", "fal"}:
+            if record.service == "higgsfield" and not any(
+                    e.get("kind") == "cancel_unsupported" for e in record.order_events):
+                from .generation_orders import event
+                return self.tasks.update(record, order_events=[*record.order_events, event("cancel_unsupported")])
+            return record
         if record.service == "comfyui":
             return self.comfyui.cancel(record)
         prev_state = dict(record.provider_state or {})
@@ -2673,6 +2684,7 @@ class VideoExecutor:
                 else:
                     force_backoff = True
 
+        confirmed = False
         if not uncertain_untracked and (prev_state.get("gpu_dispatched") is False or not record.runtime_task_id):
             worker_settled = True
             cancel_delivered = True
@@ -2687,6 +2699,10 @@ class VideoExecutor:
                 )
                 if resp.status_code == 200:
                     body = resp.json()
+                    if body.get("status") in {"succeeded", "completed", "failed"}:
+                        return self.tasks.update(record, provider_state={**prev_state,
+                            "cancel_delivered": True, "_cancel_requested": True})
+                    confirmed = body.get("status") in {"cancelled", "canceled"}
                     worker_settled = bool(body.get("worker_settled", False))
                     started_at = body.get("started_at", started_at)
                     finished_at = body.get("finished_at", finished_at)
@@ -2707,6 +2723,10 @@ class VideoExecutor:
                     )
                     if poll.status_code == 200:
                         body = poll.json()
+                        if body.get("status") in {"succeeded", "completed", "failed"}:
+                            return self.tasks.update(record, provider_state={**prev_state,
+                                "cancel_delivered": True, "_cancel_requested": True})
+                        confirmed = body.get("status") in {"cancelled", "canceled"}
                         worker_settled = bool(body.get("worker_settled", True))
                         started_at = body.get("started_at", started_at)
                         finished_at = body.get("finished_at", finished_at)
@@ -2742,6 +2762,9 @@ class VideoExecutor:
         provider_state.pop("waiting_reason", None)
         if prev_state.get("gpu_dispatched") is False:
             provider_state.pop("gpu_dispatched", None)
+        if timeout_error is None and (not worker_settled or (record.runtime_task_id and not confirmed)):
+            provider_state["worker_settled"] = False
+            return self.tasks.update(record, runtime_stage="canceling", provider_state=provider_state)
         if timeout_error is not None and not worker_settled:
             provider_state["_pending_timeout_error"] = timeout_error
             target_status = "running"

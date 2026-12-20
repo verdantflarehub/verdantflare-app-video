@@ -461,6 +461,81 @@ class HiggsfieldTest(unittest.TestCase):
                 self.assertNotEqual(self.executor.tasks.get(record.video_task_id).status, "succeeded")
                 self.clear_artifact_fixture()
 
+    def test_mcp_mismatch_list_result_cancel_and_proof(self):
+        from app import server
+        self.enterContext(patch.object(server.app.state, "tasks", self.executor.tasks))
+        self.enterContext(patch.object(server.app.state, "ratings",
+                                       server.ContentRatingStore(self.executor.tasks.db_path, domain="video")))
+        from app.generation_orders import list_orders
+        record, media, observed, upload = self.artifact_case()
+        media.update(integrity="passed", validation="mismatch", width=1916, height=1080,
+                     duration_ms=2000, frame_rate=24, ratio_tolerance_px=2)
+        with self.artifact_clients(upload):
+            saved = collect(self.executor.higgsfield, record, media)
+        tid = saved.video_task_id
+        version = dict(saved.provider_state["content_ref"], source=source(saved),
+                       sha256=media["sha256"], size=media["size"], organization_id=ORG, mime="video/mp4")
+        def metadata(req):
+            if req.url.host == "project.internal":
+                return self.respond(req)
+            self.assertEqual(req.url.path, "/v2/artifacts/" + version["version_id"])
+            return httpx.Response(200, json=version)
+        with patch.object(server, "executor", self.executor), self.artifact_clients(metadata):
+            def result(**kw):
+                return server.video_result(task_id=tid, **kw)
+            status = server.video_status(task_id=tid).structured_content["order"]
+            self.assertEqual(status["expected"]["width_at_measured_height"], 1920)
+            self.assertEqual(status["measured"]["width"], 1916)
+            self.assertEqual(status["measured"]["ratio_tolerance_px"], 2)
+            self.assertEqual(status["generation"], "completed")
+            self.assertEqual(status["validation"], "mismatch")
+            self.assertTrue(result().is_error)
+            with patch.object(self.executor, "result", side_effect=AssertionError):
+                self.assertIn("execution_proof", result(execution_proof_only=True).structured_content)
+            self.assertTrue(result(original=True, execution_proof_only=True).is_error)
+            original = result(original=True).structured_content
+            self.assertEqual(original["media"]["sha256"], media["sha256"])
+            self.assertEqual(original["result_kind"], "original")
+            cancelled = server.video_cancel(task_id=tid).structured_content
+            self.assertEqual(cancelled["cancellation"], "unsupported")
+            self.assertIsNone(cancelled["order"]["refunded_credits"])
+            self.assertEqual(cancelled["order"]["content_ref"], status["content_ref"])
+            page = server.video_list(view="orders", order_filter="mismatch", limit=1).structured_content
+            self.assertEqual(page["total"], 1)
+            self.assertEqual(page["orders"][0]["outputs"], [status])
+            self.assertEqual(server.video_list(view="orders", offset=1).structured_content["orders"], [])
+            second = saved.model_copy(update={"provider_state": {"output_id": "1"},
+                                             "runtime_stage": "collection_failed", "media": None})
+            partial = list_orders([saved, second, saved], "partial")
+            self.assertEqual((partial[0]["output_count"], partial[0]["recovery_count"]), (2, 1))
+            self.deny_project = True
+            self.assertEqual(server.video_list(view="orders").structured_content["total"], 0)
+            self.assertTrue(result(original=True).is_error)
+            self.deny_project = False
+            (self.executor.tasks.root / (tid + ".higgsfield.mp4")).write_bytes(b"bad")
+            self.assertTrue(result(original=True).is_error)
+        self.assertEqual(observed["downloads"], 1)
+
+    def test_cancel_unsupported_keeps_inflight_job_then_finish_wins(self):
+        from app import server
+        self.enterContext(patch.object(server.app.state, "tasks", self.executor.tasks))
+        self.enterContext(patch.object(server.app.state, "ratings",
+                                       server.ContentRatingStore(self.executor.tasks.db_path, domain="video")))
+        record = self.poll(self.create())
+        with patch.object(server, "executor", self.executor):
+            for _ in range(2):
+                response = server.video_cancel(task_id=record.video_task_id).structured_content
+                self.assertEqual(response["status"], "running")
+                self.assertEqual(response["cancellation"], "unsupported")
+            self.assertEqual(len(response["order"]["events"]), 1)
+            self.assertFalse(any(r.method == "DELETE" for r in self.calls))
+            self.gateway_status = self.gateway_stage = "completed"
+            with patch("app.providers.higgsfield_artifact.collect",
+                       side_effect=lambda a, r, m: self.executor.tasks.update(r, status="succeeded")):
+                finished = self.poll(self.executor.tasks.get(record.video_task_id))
+            self.assertEqual(finished.status, "succeeded")
+            self.assertEqual(self.executor.cancel_generation(record).status, "succeeded")
+
     def test_content_reauthorizes_fixed_version_and_detects_tampered_cache(self):
         record, media, observed, reply = self.artifact_case()
         with self.artifact_clients(reply):
