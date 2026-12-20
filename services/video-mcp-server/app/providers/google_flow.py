@@ -312,8 +312,7 @@ class GoogleFlowAdapter(MembershipAccess):
                 if stage == "succeeded" and accepted is True:
                     if defer_collect:
                         return record
-                    from .google_flow_artifact import collect
-                    return collect(self,record,headers)
+                    return self.collect_media(record)
                 return record
             except (httpx.HTTPError,ValueError,KeyError,TypeError,OSError,PermissionError) as exc:
                 record = tasks.get(record.video_task_id)
@@ -327,14 +326,15 @@ class GoogleFlowAdapter(MembershipAccess):
             if record.status in {"succeeded", "failed", "cancelled"}:
                 return record
             try:
+                if record.request.get("gateway_profile") != self.profile:
+                    raise ValueError("binding_changed")
                 actor = self.authorize(record.project_id, record.authority)
                 headers = self.headers(record.project_id, actor)
                 from .google_flow_artifact import collect
                 return collect(self, record, headers)
-            except (httpx.HTTPError, ValueError, KeyError, TypeError, OSError, PermissionError) as exc:
-                record = tasks.get(record.video_task_id)
-                err = exc if isinstance(exc, ChannelError) else ChannelError("channel_unavailable", source=ROUTE)
-                return tasks.update(record, error=err.public())
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, OSError, PermissionError):
+                from ..generation_orders import failed
+                return failed(tasks, record)
 
     def result(self, record):
         from ..executor import ExecutionError

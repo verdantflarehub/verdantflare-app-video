@@ -85,7 +85,7 @@ def publish(tasks, record, path, media, *, preverified: bool = False):
     if os.getenv("VIDEO_ARTIFACT_CA_FILE"):
         trust.load_verify_locations(os.environ["VIDEO_ARTIFACT_CA_FILE"])
     with httpx.Client(trust_env=False, follow_redirects=False, timeout=120, verify=trust) as client:
-        protected = record.service == "higgsfield" and bool(record.order_id)
+        protected = bool(record.order_id)
         if "artifact_upload_id" not in state:
             body = {"write_id": state["artifact_write_id"], "source": source(record),
                     "sha256": media["sha256"], "size": media["size"], "mime": "video/mp4"}
@@ -118,7 +118,7 @@ def publish(tasks, record, path, media, *, preverified: bool = False):
                 response = client.put(upload + "/content", headers={**headers, "Content-Type": "video/mp4",
                                       "Content-Length": str(media["size"])}, content=stream)
             if response.status_code == 400:
-                if record.service != "higgsfield":
+                if not protected:
                     path.unlink(missing_ok=True)
                 raise ArtifactContentMismatchError("artifact_content_mismatch")
             response.raise_for_status()

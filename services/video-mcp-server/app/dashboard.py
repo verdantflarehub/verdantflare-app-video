@@ -1110,7 +1110,7 @@ class Dashboard:
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)
         value = self._public_task(record, tasks_store)
-        if record.service == "higgsfield":
+        if record.order_id or record.service == "higgsfield":
             from .generation_orders import snapshot
             value["order"] = snapshot(record)
         value["task_id"] = record.video_task_id
@@ -1576,11 +1576,11 @@ class Dashboard:
             elif action.endswith(("/order/recover", "/order/revalidate", "/order/original")):
                 tasks_store, _, ratings_store = self._stores(request)
                 record = tasks_store.get(request.path_params["task_id"])
-                if (tasks_store is not self.executor.tasks or record.service != "higgsfield" or
+                if (tasks_store is not self.executor.tasks or record.service not in {"higgsfield", "google-flow"} or
                         (not include_nsfw_from_headers(request.headers) and
                          tasks_store.is_record_nsfw(record, ratings_store))):
                     raise TaskNotFound("order_not_found")
-                adapter = self.executor.higgsfield
+                adapter = self.member_adapter(record)
                 if action.endswith("/original"):
                     path = await run_in_threadpool(adapter.content_path, record, original=True)
                     return FileResponse(path, media_type="video/mp4", filename=record.video_task_id + ".original.mp4",

@@ -214,7 +214,7 @@ class TaskStore:
                        "h3-singularity" if route == "h3-singularity" else "h3")
         task_id = f"video_task_{uuid.uuid4().hex}"
         record = TaskRecord(video_task_id=task_id, service=service, project_id=project_id,
-                            order_id="video_order_" + uuid.uuid4().hex if service == "higgsfield" else None,
+                            order_id="video_order_" + uuid.uuid4().hex if service in {"higgsfield", "google-flow"} else None,
                             idempotency_key=idempotency_key, input_digest=input_digest,
                             request=request, runtime_task_id=task_id if runtime_task_id is None else runtime_task_id,
                             status=status, error=error, provider_state=provider_state,
@@ -371,7 +371,7 @@ class TaskStore:
             if not path.is_file():
                 raise TaskNotFound(f"Unknown task_id: {task_id}")
             latest = self.get(task_id)
-            if latest.service == "higgsfield" and (latest.order_id or latest.runtime_task_id):
+            if latest.order_id or (latest.service == "higgsfield" and latest.runtime_task_id):
                 raise TaskConflict("generation_order_retained")
             path.unlink(missing_ok=True)
             db = getattr(self._local, "connection", None)

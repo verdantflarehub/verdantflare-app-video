@@ -62,10 +62,10 @@ class GoogleFlowTests(unittest.TestCase):
     def artifact(self, req):
         path = req.url.path
         self.assertEqual(req.headers["X-User-Id"],self.user)
-        if path.endswith("/uploads"):
-            data = json.loads(req.content)
+        if path.endswith("/generation-originals"):
+            data = json.loads(req.content)["upload"]
             self.prepares.append(data["write_id"])
-            self.assertEqual(data["source"], {"kind":"task_output","service_id":"video","run_id":self.key,
+            self.assertEqual(data["source"], {"kind":"task_output","service_id":"video","run_id":self.exe.tasks.get(self.key).order_id,
                                              "task_id":str(uuid.UUID(self.call)),"project_id":self.project})
             self.source = data["source"]
             phase, result = "prepare", {"upload_id":self.upload}
@@ -128,6 +128,17 @@ class GoogleFlowTests(unittest.TestCase):
         with patch("app.artifact_output.httpx.Client",side_effect=lambda **kw:self.client_type(transport=self.transport,**kw)):
             return self.exe.status(record.video_task_id)
 
+    def test_mismatch_is_preserved_without_another_fetch(self):
+        from app.generation_orders import snapshot
+        actual = {"width": 1916, "height": 1080, "frame_rate": 24, "duration_ms": 4000}
+        rec = self.create()
+        with patch("app.providers.grok.GrokVideoAdapter.probe", return_value=actual):
+            saved = self.poll(rec)
+        self.assertEqual(snapshot(saved)["delivery"], "original_only")
+        self.assertEqual(saved.provider_state["content_ref"], self.receipt)
+        self.assertEqual(self.poll(saved).status, "failed")
+        self.assertEqual(self.reads, 1)
+
     def test_project_preflight_and_reference_bytes(self):
         asset = self.exe.artifacts.create_from_chunks(project_id=self.project,operation="import",filename="ref.png",
                                                       media_type="image/png",chunks=[b"fixture"])
@@ -174,7 +185,12 @@ class GoogleFlowTests(unittest.TestCase):
         partial=self.poll(rec)
         self.assertNotEqual(partial.status,"succeeded")
         self.assertTrue(self.lost)
-        ready=self.poll(partial)
+        self.assertEqual(self.poll(partial).runtime_stage, "collection_failed")
+        from app.generation_orders import action
+        with patch("app.artifact_output.httpx.Client",side_effect=lambda **kw:self.client_type(transport=self.transport,**kw)):
+            result = action(self.exe.google_flow, rec.video_task_id, "recover", "a"*32)
+        self.assertEqual(result["delivery"], "validated")
+        ready=self.exe.tasks.get(rec.video_task_id)
         self.assertEqual(ready.status,"succeeded")
         self.assertEqual(self.posts,1)
         self.assertEqual(self.reads,1)

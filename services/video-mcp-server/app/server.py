@@ -1495,9 +1495,9 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
     if original:
-        if existing.service != "higgsfield" or t_store is not executor.tasks:
+        if existing.service not in {"higgsfield", "google-flow"} or t_store is not executor.tasks:
             raise ValueError("original_not_available")
-        adapter = executor.higgsfield
+        adapter = executor.higgsfield if existing.service == "higgsfield" else executor.google_flow
         adapter.content_path(existing, original=True)
         from .generation_orders import receipt
         return _result({**adapter.public_result(existing), **receipt(existing), "result_kind": "original"})

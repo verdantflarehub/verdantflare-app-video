@@ -6,7 +6,7 @@ import subprocess
 from tempfile import NamedTemporaryFile
 from pathlib import Path
 
-from ..artifact_output import ArtifactContentMismatchError, publish
+from ..artifact_output import publish
 
 
 def _download_google_flow(adapter, record, headers, path, expected_media):
@@ -33,19 +33,8 @@ def _download_google_flow(adapter, record, headers, path, expected_media):
             with temp.open("rb") as stream:
                 if stream.read(8)[4:] != b"ftyp" or observed.hexdigest() != digest:
                     raise ValueError("media_integrity_failed")
-            from .grok import GrokVideoAdapter
-            try:
-                details = GrokVideoAdapter.probe(temp)
-            except (subprocess.SubprocessError, StopIteration, ArithmeticError, KeyError):
-                raise ValueError("media_integrity_failed") from None
-            width, height = details["width"], details["height"]
-            a, b = map(int, record.request["aspect_ratio"].split(":"))
-            dur_tol = 600 if record.request.get("mode") == "video_editing" or record.request.get("video_sources") else 100
-            if (min(width, height) <= 0 or abs(width * b - height * a) > max(a, b)
-                    or abs(details["duration_ms"] - 1000 * record.request["duration_seconds"]) > dur_tol):
-                raise ValueError("media_spec_mismatch")
             os.replace(temp, path)
-            return {"mime": "video/mp4", "sha256": digest, "size": size, **details}
+            return {"mime": "video/mp4", "sha256": digest, "size": size}
         finally:
             temp.unlink(missing_ok=True)
 
@@ -57,12 +46,24 @@ def collect(adapter, record, headers):
     if path.is_symlink():
         raise ValueError("invalid_media_file")
     downloaded_now = False
-    if media is None or not path.exists():
+    if not path.exists():
         media = _download_google_flow(adapter, record, headers, path, media)
         downloaded_now = True
+        record = tasks.update(record, provider_state={**(record.provider_state or {}), "produced_media": media})
+    if not media:
+        raise ValueError("unverified_local_original")
+    from .grok import GrokVideoAdapter
     try:
-        return publish(tasks, record, path, media, preverified=downloaded_now)
-    except ArtifactContentMismatchError:
-        record = tasks.get(record.video_task_id)
-        media = _download_google_flow(adapter, record, headers, path, (record.provider_state or {}).get("produced_media"))
-        return publish(tasks, record, path, media, preverified=True)
+        details = GrokVideoAdapter.probe(path)
+    except (subprocess.SubprocessError, StopIteration, ArithmeticError, KeyError):
+        raise ValueError("media_integrity_failed") from None
+    width, height = details["width"], details["height"]
+    a, b = map(int, record.request["aspect_ratio"].split(":"))
+    dur_tol = 600 if record.request.get("mode") == "video_editing" or record.request.get("video_sources") else 100
+    if min(width, height) <= 0:
+        raise ValueError("media_integrity_failed")
+    matches = (abs(width * b - height * a) <= max(a, b)
+               and abs(details["duration_ms"] - 1000 * record.request["duration_seconds"]) <= dur_tol)
+    media = dict({**media, **details}, integrity="passed", validation="passed" if matches else "mismatch",
+                 ratio_tolerance_px=max(a, b) / b, duration_tolerance_ms=dur_tol)
+    return publish(tasks, record, path, media, preverified=downloaded_now)

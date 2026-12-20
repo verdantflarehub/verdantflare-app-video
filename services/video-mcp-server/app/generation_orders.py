@@ -34,7 +34,7 @@ def finalize(tasks, record, media, ref, download):
         ok = validation == "passed" and integrity == "passed"
         state.update(content_ref=ref, download_path=download, next_poll_at=0)
         code = "media_contract_mismatch" if validation == "mismatch" else "media_validation_pending"
-        receipt = event("validation", rule="gateway-v1", version_id=ref["version_id"],
+        receipt = event("validation", rule=record.service + "-v1", version_id=ref["version_id"],
                         validation=validation, integrity=integrity)
         return tasks._update_current(current, provider_state=state, media=media,
             order_events=[*current.order_events, receipt], status="succeeded" if ok else "failed",
@@ -48,6 +48,12 @@ def snapshot(record):
     ref = state.get("content_ref")
     media = record.media or {}
     stored = bool(ref and record.order_id)
+    if record.service == "google-flow":
+        accepted = state.get("accepted")
+        facts.update(acceptance="accepted" if accepted is True else "rejected" if accepted is False else "unknown",
+                     charged_credits=state.get("actual_credits"))
+        if record.runtime_stage in {"collecting", "collection_failed"}:
+            facts["generation"] = "completed"
     if stored:
         facts.update(collection="stored", generation="completed",
                      validation=media.get("validation", "passed"), integrity=media.get("integrity", "passed"))
@@ -113,9 +119,15 @@ def revalidate(adapter, record, operation):
     diff = abs(width - height * ratio)
     aligned = (req["model"] == "grok_video_v15_lite" and width % 16 == height % 16 == 0
                and diff <= 8 and diff / (height * ratio) <= .01)
-    minimum = 1080 if req["resolution"] == "2K" else int(req["resolution"][:-1])
+    if record.service == "google-flow":
+        minimum = 1
+    else:
+        minimum = 1080 if req["resolution"] == "2K" else int(req["resolution"][:-1])
     passed = ((diff <= 2 or aligned) and min(width, height) >= minimum and
               abs(media["duration_ms"] / 1000 - req["duration_seconds"]) <= max(2 / fps, .5))
+    if record.service == "google-flow":
+        passed = (diff <= media["ratio_tolerance_px"] and
+                  abs(media["duration_ms"] - req["duration_seconds"] * 1000) <= media["duration_tolerance_ms"])
     validation = "passed" if passed else "mismatch"
     receipt = event("validation", operation_id=operation, rule="video-v1", validation=validation,
                     version_id=record.provider_state["content_ref"]["version_id"], ratio_error_px=float(diff))
@@ -132,9 +144,9 @@ def action(adapter, task_id, kind, operation):
     with tasks.task_lock(task_id):
         record = tasks.get(task_id)
         actor = adapter.authorize_record(record)
-        if (record.service != "higgsfield" or actor["user_id"] != record.authority["user_id"]
+        if (record.service != adapter.route or actor["user_id"] != record.authority["user_id"]
                 or record.request.get("gateway_profile") != adapter.profile
-                or record.request.get("binding_id") != adapter.binding):
+                or (record.service == "higgsfield" and record.request.get("binding_id") != adapter.binding)):
             raise PermissionError("order_scope_mismatch")
         for prior in record.order_events:
             if prior.get("operation_id") == operation:
@@ -148,6 +160,17 @@ def action(adapter, task_id, kind, operation):
         state = record.provider_state or {}
         if state.get("content_ref"):
             return snapshot(record)
+        if record.service == "google-flow":
+            if (not record.order_id or record.runtime_stage != "collection_failed"
+                    or not re.fullmatch("[0-9a-f]{32}", record.runtime_task_id)
+                    or state.get("accepted") is not True):
+                raise TaskConflict("recovery_unavailable")
+            record = tasks.update(record, order_events=[*record.order_events, event("recover", operation_id=operation)])
+            from .providers.google_flow_artifact import collect
+            try:
+                return snapshot(collect(adapter, record, adapter.headers(record.project_id, actor)))
+            except (OSError, ValueError, KeyError, TypeError, httpx.HTTPError):
+                return snapshot(failed(tasks, record))
         if (record.status != "failed" or not record.runtime_task_id or
                 str(uuid.UUID(record.runtime_task_id)) != record.runtime_task_id or
                 record.runtime_stage not in {"media_rejected", "original_only", "collection_failed",
@@ -181,14 +204,14 @@ def action(adapter, task_id, kind, operation):
 def capabilities(route):
     """Adapter features, independent of readiness or the caller's project rights."""
     name = route["route"]
-    hf = name == "higgsfield"
+    hf = name in {"higgsfield", "google-flow"}
     cancel = name == "comfyui" or name == "h3" or name.startswith("h3-")
     return {"track_original_request": hf, "cancel": cancel,
             "read_original": hf, "recover_in_dashboard": hf}
 
 
 def receipt(record):
-    if record.service != "higgsfield":
+    if record.service not in {"higgsfield", "google-flow"}:
         return {}
     return {"order_id": record.order_id, "order": snapshot(record)}
 
@@ -197,7 +220,7 @@ def list_orders(records, selection):
     """Use one snapshot for counts, filters and pages. Attempts never add outputs."""
     groups = {}
     for record in records:
-        if record.service != "higgsfield" or not record.order_id:
+        if not record.order_id:
             continue
         entry = snapshot(record)
         group = groups.setdefault(record.order_id, {})

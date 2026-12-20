@@ -68,7 +68,7 @@ class MembershipAccess:
         from ..artifact_output import source, uuid7
         actor = self.authorize_record(record)
         if original:
-            if (record.service != "higgsfield" or not record.order_id or
+            if (record.service not in {"higgsfield", "google-flow"} or not record.order_id or
                     (record.media or {}).get("integrity") != "passed" or
                     actor.get("user_id") != record.authority.get("user_id")):
                 raise PermissionError("original_access_denied")
