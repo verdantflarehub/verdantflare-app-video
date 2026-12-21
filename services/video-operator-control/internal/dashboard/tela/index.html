@@ -107,11 +107,17 @@
             </div>
           </div>
           <div id="screen"></div>
-          <div class="row">
-            <strong style="font-size: 13px">最近作品</strong
-            ><button class="mut" id="allWorks">查看全部 →</button>
-          </div>
-          <div id="strip"></div>
+          <section class="recent" aria-label="最近作品">
+            <div class="row">
+              <strong>最近作品</strong>
+              <div class="recent-actions">
+                <button id="prevFilms" aria-label="向左浏览最近作品">‹</button>
+                <button id="nextFilms" aria-label="向右浏览最近作品">›</button>
+                <button class="mut" id="allWorks">查看全部 →</button>
+              </div>
+            </div>
+            <div id="strip" tabindex="0" aria-label="最近成片"></div>
+          </section>
         </div>
       </section>
       <dialog id="modal">

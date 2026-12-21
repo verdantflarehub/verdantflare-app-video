@@ -686,7 +686,7 @@ function custom(id) {
   };
   modal(dims ? "自定义分辨率" : "自定义时长", form);
 }
-function load(t) {
+function load(t, open = true) {
   warn("");
   task = t;
   resetReferences(t);
@@ -712,7 +712,7 @@ function load(t) {
   if ($("length").selectedIndex < 0) $("length").value = "-1";
   material();
   result();
-  go("studio");
+  if (open) go("studio");
   if (
     t?.params?.weights &&
     Object.entries(t.params.weights).some(
@@ -746,21 +746,59 @@ function result() {
     box.textContent = t
       ? t.errorCode || statuses[t.status] || "暂无成片"
       : "视频生成后将在此显示";
-  $("strip").replaceChildren(
-    ...tasks
-      .filter((x) => x.outputArtifactId && x.status === "succeeded")
-      .slice(0, 7)
-      .map((x) => {
-        const b = btn(
-          "",
-          () => load(x),
-          "film" + (x.taskId === t?.taskId ? " on" : ""),
-        );
-        b.title = x.taskId;
-        b.append(video(x.outputArtifactId, false, x.taskId));
-        return b;
-      }),
-  );
+}
+
+function syncFilmControls() {
+  const strip = $("strip");
+  const end = strip.scrollWidth - strip.clientWidth;
+  $("prevFilms").hidden = $("nextFilms").hidden = end <= 1;
+  $("prevFilms").disabled = strip.scrollLeft <= 1;
+  $("nextFilms").disabled = strip.scrollLeft >= end - 1;
+}
+for (const [id, direction] of [["prevFilms", -1], ["nextFilms", 1]]) {
+  $(id).onclick = () => {
+    const strip = $("strip");
+    strip.scrollBy({left: direction * Math.max(150, strip.clientWidth - 150), behavior: "smooth"});
+  };
+}
+$("strip").addEventListener("scroll", syncFilmControls);
+new ResizeObserver(syncFilmControls).observe($("strip"));
+
+let recentState = "loading";
+function renderRecent() {
+  const strip = $("strip");
+  const rows = tasks
+    .filter(t => t.status === "succeeded" && t.outputArtifactId)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  if (!rows.length) {
+    const text = recentState === "loading" ? "正在加载最近作品…" :
+      profile.projectRequired ? "关联项目后可查看最近作品" : "暂无成片";
+    strip.replaceChildren(recentState === "error"
+      ? btn("最近作品加载失败，点击重试", refresh, "mut")
+      : el("span", text, "mut"));
+  } else {
+    // Reuse videos during polling so the current scroll position and decoded frames survive.
+    const existing = new Map(Array.from(strip.children, node => [node.dataset.key, node]));
+    const cards = rows.map(t => {
+      const key = t.taskId + ":" + t.outputArtifactId;
+      let card = existing.get(key);
+      if (!card) {
+        card = el("button", null, "film");
+        card.dataset.key = key;
+        const movie = video(t.outputArtifactId, false, t.taskId);
+        movie.onerror = () => card.replaceChildren(el("span", "预览不可用"));
+        card.append(movie);
+      }
+      card.onclick = () => load(t);
+      card.title = t.params?.prompt || t.taskId;
+      card.setAttribute("aria-label", "编辑视频 " + card.title);
+      card.classList.toggle("on", t.taskId === task?.taskId);
+      return card;
+    });
+    if (cards.length !== strip.children.length || cards.some((c, i) => strip.children[i] !== c))
+      strip.replaceChildren(...cards);
+  }
+  syncFilmControls();
 }
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme === "dark" ? "dark" : "light";
@@ -900,6 +938,7 @@ async function refresh() {
     if ($("notice").dataset.source === "tasks") warn("");
     if (typeof data.projectRequired === "boolean") profile.projectRequired = data.projectRequired;
     tasks = data.items || [];
+    recentState = "ready";
     gallery();
     if (page === "task") {
       const current = tasks.find(t => t.taskId === viewed.taskId);
@@ -912,7 +951,11 @@ async function refresh() {
       result();
     }
   } catch (e) {
-    if (seq === serial) warn(e, "tasks");
+    if (seq !== serial) return;
+    recentState = "error";
+    warn(e, "tasks");
+  } finally {
+    if (seq === serial && page === "studio") renderRecent();
   }
 }
 
@@ -1160,7 +1203,8 @@ function go(p) {
   }
   if (p !== "studio") $("screen").querySelector("video")?.pause();
   if (p === "engine") monitor();
-  if (p === "works") refresh();
+  if (p === "studio") renderRecent();
+  if (p === "works" || p === "studio") refresh();
 }
 const terminal = t => ["failed","cancelled","succeeded"].includes(t.status);
 const menu = $("taskMenu");
@@ -1345,7 +1389,7 @@ $("submit").disabled = true;
 (async () => {
   try {
     profile = await api("profile");
-    load(null);
+    load(null, false);
     go("works");
     if (!profile.capabilities?.available)
       warn("环境清单不可用，请检查引擎配置");

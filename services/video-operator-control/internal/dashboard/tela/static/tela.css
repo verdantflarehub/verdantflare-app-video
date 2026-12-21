@@ -1594,20 +1594,48 @@ textarea {
   object-fit: contain;
   display: block;
 }
+.recent {
+  flex: 0 0 120px;
+  min-width: 0;
+  display: grid;
+  grid-template-rows: 24px 84px;
+  gap: 12px;
+  font-size: 13px;
+}
+.recent-actions { display: flex; gap: 8px; align-items: center; }
+.recent-actions button:not(.mut) {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--panel);
+  font-size: 18px;
+}
 #strip {
   display: flex;
   gap: 8px;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  scroll-snap-type: x proximity;
+}
+#strip::-webkit-scrollbar { display: none; }
+#strip .mut {
+  width: 100%;
+  display: grid;
+  place-items: center;
+  background: var(--panel-2);
+  border-radius: 8px;
 }
 .film {
-  flex: 1;
-  min-width: 0;
-  max-width: 134px;
-  aspect-ratio: 16/9;
+  flex: none;
+  height: 84px;
+  aspect-ratio: 16 / 9;
+  scroll-snap-align: start;
   border-radius: 7px;
   overflow: hidden;
-  opacity: 0.65;
+  opacity: 0.85;
   border: 2px solid transparent;
+  background: var(--panel-2);
 }
 .film.on,
 .film:hover {
@@ -1964,7 +1992,7 @@ body {
 .operator-app:has(> #studio:not([hidden])) {
   min-height: 0;
   height: calc(100dvh - 5px);
-  margin: 4px 4px 1px;
+  margin: 4px 12px 1px;
 }
 .operator-app:has(> #studio:not([hidden])) .app-header {
   flex: none;
@@ -1982,7 +2010,7 @@ body:has(.studio-embedded) {
 .operator-app.studio-embedded:has(> #studio:not([hidden])) {
   position: relative;
   top: -20px;
-  margin: 0 -32px;
+  margin: 0 -24px;
 }
 @media (max-width: 830px) {
   .operator-app:has(> #studio:not([hidden])) {
