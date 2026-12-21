@@ -2001,7 +2001,7 @@ body {
 }
 .app-title-group { min-width: 0; white-space: nowrap; }
 .page-nav { flex: none; }
-.operator-app > section:not([hidden]) {
+.operator-app > :is(#works, #studio, #taskPage, #pageEngine):not([hidden]) {
   min-width: 0;
   min-height: 0;
   height: auto;
