@@ -81,7 +81,22 @@ const url = (id) =>
   encodeURIComponent(id) +
   "/content";
 const loading = new Map();
+// Studio allows 16 in-flight calls per dashboard. Share eight slots across
+// gallery previews, recent videos and task inputs, leaving room for user actions.
+const mediaQueue = [];
+let activeMedia = 0;
 async function readMovie(taskId, role = "") {
+  if (activeMedia < 8) activeMedia++;
+  else await new Promise(resolve => mediaQueue.push(resolve));
+  try {
+    return await readMediaParts(taskId, role);
+  } finally {
+    const next = mediaQueue.shift();
+    if (next) next();
+    else activeMedia--;
+  }
+}
+async function readMediaParts(taskId, role) {
   let type;
   let bytes, hash, offset = 0;
   for (let part = 0; ; part++) {
