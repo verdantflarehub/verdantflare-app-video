@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/lease"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/tela"
 )
 
 // Workload is one heavy Deployment inside an operator's resource scope.
@@ -381,7 +382,7 @@ func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload ma
 				body[k] = v
 			}
 		}
-		for field, kind := range map[string]string{"source": "tela-video", "mask": "tela-mask", "reference": "image", "first": "image", "last": "image"} {
+		for field, kind := range tela.InputKinds() {
 			id, exists := payload[field]
 			if !exists {
 				continue

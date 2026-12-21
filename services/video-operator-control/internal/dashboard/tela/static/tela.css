@@ -1932,3 +1932,60 @@ body {
 #inside img{max-width:100%;max-height:70vh}
 #inside p{overflow-wrap:anywhere}
 @media(max-width:950px){.takeGrid{grid-template-columns:1fr}#taskPage{padding:12px}}
+
+.rail{gap:12px;position:relative;overflow:hidden}
+.composer,#slots.multi,.writing{display:flex;flex-direction:column;gap:12px}
+.composer{flex:1;min-height:0;overflow:auto;padding:2px}
+.writing{flex:1;gap:7px;min-height:138px}
+.rail #desc{flex:1;min-height:78px;height:auto;padding:12px}
+.writing.full{position:fixed;inset:0;z-index:500;background:var(--rail-bg);padding:4vh max(5vw, (100vw - 950px)/2)}
+.writing.full #desc{font-size:16px;padding:22px}
+.rail button:hover:not(:disabled){color:var(--accent);background:var(--accent-soft)}
+.rail button:disabled{opacity:.5;cursor:default}
+#slots.multi{align-items:stretch}
+.assetRow{display:grid;align-items:center;grid-template-columns:72px minmax(0,1fr);gap:8px;border-radius:10px}
+.assetRow .row{display:grid;gap:4px}
+.tray .add:only-child{width:100%;aspect-ratio:auto;background:transparent;display:flex;align-items:center;justify-content:center;gap:7px}
+.tray .add:only-child:after{content:"点击或拖入";font-size:12px}
+.assetRow.drag{background:var(--accent-soft);outline:1px dashed var(--accent)}
+.assetRow b,.writing b{font-size:13px}
+.assetRow small,.rail .mut{font-size:12px;color:var(--muted)}
+.tray{display:flex;gap:8px;overflow:auto;padding:6px 0 2px}
+.tray button{flex:none;border-radius:9px;overflow:hidden;position:relative;height:clamp(48px,7vh,74px);aspect-ratio:1;background:var(--panel);border:1px solid var(--line)}
+.tray .add{border:1px dashed var(--line-strong);font-size:21px;color:var(--muted)}
+.tray img,.tray video{width:100%;height:100%;object-fit:cover}
+.tray .sound{width:135px;aspect-ratio:auto;color:var(--accent)}
+.tray span{position:absolute;inset:auto 0 0;background:#10221ed4;color:white;padding:3px;font-size:11px}
+.tray canvas{width:90%;height:45%;margin-bottom:15px}
+.rail #spec{position:relative;flex:none;gap:8px;font-size:13px}
+.quick{display:grid;grid-template-columns:repeat(3,1fr);background:var(--panel);padding:4px;border:1px solid var(--line);border-radius:10px}
+.quick button,.stepper button,.popup button,#expand,#mention{padding:7px;border-radius:7px;font-size:13px}
+.quick button{display:flex;gap:7px;align-items:center;justify-content:center;white-space:nowrap}
+.quick svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6}
+.stepper{display:flex;align-items:center;gap:9px}
+.stepper button{background:var(--panel);border:1px solid var(--line);width:28px;padding:4px}
+#mention{align-self:flex-start;color:var(--accent);background:var(--accent-soft)}
+.popup{position:absolute;bottom:calc(100% - 5px);left:0;right:0;border-radius:12px;padding:14px;background:var(--panel);box-shadow:0 6px 32px #0002;border:1px solid var(--line);z-index:3;max-height:47vh;overflow:auto}
+.popup button{display:flex;align-items:center;gap:9px;text-align:left;width:100%}
+.popup .chosen{color:var(--accent);background:var(--accent-soft)}
+.popup .chosen:after{content:'✓';margin-left:auto}
+.popup .ticks button{width:auto;padding:6px 0;justify-content:center;min-width:22px}
+.popup input{width:100%;margin:10px 0;padding:0}
+.popup i{display:inline-block;border:1.5px solid currentColor;border-radius:2px}
+.options{display:grid;grid-template-columns:1fr 1fr;gap:4px}
+#mentions{position:relative;flex:none}
+#mentions .popup{max-height:26vh;bottom:100%}
+#spec .primary{margin-top:0}
+#spec .primary:hover:not(:disabled){background:var(--accent-hover);color:var(--accent-ink)}
+#inside .assetPreview{display:block;width:100%;max-height:60vh;object-fit:contain;margin:15px 0}
+#modal:has(.assetPreview){width:min(860px,94vw);max-width:94vw}
+#inside .actions button:disabled{opacity:.4}
+@media(max-height:850px){.composer,#slots.multi,.rail{gap:7px}.rail{padding:10px 15px}.writing{gap:3px;min-height:124px}.rail #spec{gap:5px;padding-top:7px}.tray{padding-top:3px}.tray button{height:46px}}
+@media(max-width:830px){#studio .rail{height:calc(100dvh - 100px);min-height:480px}}
+
+.rail .popup button,.rail .quick button,.rail .tray button,.rail .stepper button{cursor:pointer}
+.rail .tray button{padding:0}
+.rail .tray .videoRef{aspect-ratio:16/9}
+.rail .tray span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#spec .primary{width:100%}
+#studio:has(.writing.full){position:relative;z-index:20}

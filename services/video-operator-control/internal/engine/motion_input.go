@@ -49,6 +49,9 @@ func (c *HTTPClient) VerifyInputDigest(project, id, kind string) (string, error)
 	if kind == "tela-video" {
 		validType = meta.MediaType == "video/mp4"
 	}
+	if kind == "tela-audio" {
+		validType = meta.MediaType == "audio/wav"
+	}
 	if kind == "tela-mask" {
 		validType = meta.MediaType == "image/png" || meta.MediaType == "video/mp4"
 	}

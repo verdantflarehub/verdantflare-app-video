@@ -91,11 +91,16 @@ func RenderArgs(params map[string]any, maskPNG bool, sourceFrames int) ([]string
 			}
 		}
 	case "REF2VA":
-		if params["reference"] != nil {
-			args = append(args, "--ref", "reference.png:0.92mp")
+		for _, r := range References {
+			for n := 1; n <= r.Limit; n++ {
+				key := r.Key(n)
+				if params[key] != nil {
+					args = append(args, "--ref", key+r.Suffix)
+				}
+			}
 		}
-		if params["source"] != nil {
-			args = append(args, "--ref", "source.mp4", "--audio", "forced")
+		if params["source"] != nil && params["source_2"] == nil && params["audio"] == nil {
+			args = append(args, "--audio", "forced")
 		} else {
 			args = append(args, "--audio", "generate")
 		}

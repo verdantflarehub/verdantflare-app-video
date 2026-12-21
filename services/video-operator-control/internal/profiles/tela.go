@@ -9,9 +9,12 @@ import (
 // TelaProfile reads a deployment-owned inventory on every request so a stale
 // client cannot silently run against a replacement engine version.
 func TelaProfile(path string) operator.Profile {
-	kinds := map[string]string{"source": "tela-video", "first": "image", "last": "image", "reference": "image", "mask": "tela-mask"}
+	kinds := tela.InputKinds()
 	fields := map[string]any{"mode": map[string]any{"type": "string", "enum": tela.Modes}}
 	for _, k := range []string{"idempotency_key", "parent_task_id", "example", "revision", "version", "prompt", "project_id", "source", "first", "last", "reference", "mask"} {
+		fields[k] = map[string]any{"type": "string"}
+	}
+	for k := range kinds {
 		fields[k] = map[string]any{"type": "string"}
 	}
 	for _, k := range []string{"width", "height", "seed"} {
@@ -43,7 +46,7 @@ func TelaProfile(path string) operator.Profile {
 					reasons[m] = e.Error()
 				}
 			}
-			return map[string]any{"available": true, "inventory": inv, "revision": inv.Revision(), "exampleProblem": inv.ExampleProblem(), "crushInputs": map[string]string{"source": tela.CrushVideo, "reference": tela.CrushSheet}, "dataset": tela.Dataset, "blocked": reasons}
+			return map[string]any{"available": true, "referenceLimits": map[string]int{"reference": 8, "source": 16, "audio": 16}, "inventory": inv, "revision": inv.Revision(), "exampleProblem": inv.ExampleProblem(), "crushInputs": map[string]string{"source": tela.CrushVideo, "reference": tela.CrushSheet}, "dataset": tela.Dataset, "blocked": reasons}
 		},
 	}
 }

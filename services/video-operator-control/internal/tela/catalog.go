@@ -82,7 +82,9 @@ func Validate(inv Inventory, a map[string]any) (map[string]any, string, error) {
 		return reject("version")
 	}
 	prompt, _ := a["prompt"].(string)
-	if strings.TrimSpace(prompt) == "" || strings.HasPrefix(strings.TrimSpace(prompt), "@") || strings.ContainsRune(prompt, 0) {
+	trimmed := strings.TrimSpace(prompt)
+	prefix := mention.FindStringIndex(trimmed)
+	if trimmed == "" || (strings.HasPrefix(trimmed, "@") && (mode != "REF2VA" || prefix == nil || prefix[0] != 0)) || strings.ContainsRune(prompt, 0) {
 		return reject("prompt")
 	}
 	out := map[string]any{"prompt": prompt, "mode": mode, "version": inv.Version, "weights": weights}
@@ -101,12 +103,27 @@ func Validate(inv Inventory, a map[string]any) (map[string]any, string, error) {
 	}
 	if mode == "REF2VA" {
 		allow["source"] = true
-		if a["source"] == nil && a["reference"] == nil {
-			return reject("source or reference")
+		if a["source"] == nil && a["reference"] == nil && a["audio"] == nil {
+			return reject("source, reference or audio")
 		}
 	}
 	first := ""
-	for _, field := range []string{"source", "first", "last", "mask", "reference"} {
+	fields := []string{"source", "first", "last", "mask", "reference"}
+	for _, r := range References {
+		for n := 1; n <= r.Limit; n++ {
+			field := r.Key(n)
+			if n > 1 || r.Role == "audio" {
+				fields = append(fields, field)
+			}
+			if mode == "REF2VA" && a["example"] == nil {
+				allow[field] = true
+				if n > 1 && a[field] != nil && a[r.Key(n-1)] == nil {
+					return reject(field)
+				}
+			}
+		}
+	}
+	for _, field := range fields {
 		if v, ok := a[field]; ok {
 			id, _ := v.(string)
 			if !allow[field] || !validID.MatchString(id) {
@@ -176,6 +193,9 @@ func Validate(inv Inventory, a map[string]any) (map[string]any, string, error) {
 		if !allow[k] {
 			return reject(k)
 		}
+	}
+	if _, err := EnginePrompt(out); err != nil {
+		return reject("prompt references")
 	}
 	return out, first, nil
 }

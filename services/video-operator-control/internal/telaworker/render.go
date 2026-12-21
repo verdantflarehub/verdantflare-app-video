@@ -89,6 +89,9 @@ func (r Renderer) stage(dir, project, id, field, kind, digest string) (bool, err
 		return false, errors.New("expected MP4 input")
 	}
 	ext := ".png"
+	if kind == "tela-audio" {
+		ext = ".wav"
+	}
 	if meta.MediaType == "video/mp4" {
 		ext = ".mp4"
 	}
@@ -152,7 +155,7 @@ func (r Renderer) Run(ctx context.Context, body map[string]any) (res Result, err
 	// the control plane verifies the digest and retires this pod.
 	maskPNG := false
 	project, _ := body["project_id"].(string)
-	for k, kind := range map[string]string{"source": "tela-video", "first": "image", "last": "image", "mask": "tela-mask", "reference": "image"} {
+	for k, kind := range tela.InputKinds() {
 		if id, ok := params[k].(string); ok {
 			digest, _ := digests[k].(string)
 			png, e := r.stage(dir, project, id, k, kind, digest)
@@ -182,7 +185,11 @@ func (r Renderer) Run(ctx context.Context, body map[string]any) (res Result, err
 			return res, errors.New("unexpected source length")
 		}
 	}
-	if e = os.WriteFile(filepath.Join(dir, "prompt.txt"), []byte(params["prompt"].(string)), 0600); e != nil {
+	prompt, e := tela.EnginePrompt(params)
+	if e != nil {
+		return res, e
+	}
+	if e = os.WriteFile(filepath.Join(dir, "prompt.txt"), []byte(prompt), 0600); e != nil {
 		return res, e
 	}
 	args, e := tela.RenderArgs(params, maskPNG, sourceFrames)

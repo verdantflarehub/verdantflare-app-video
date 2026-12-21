@@ -239,7 +239,7 @@ func Registration(r Release) []byte {
 	}
 	rules := Rules()
 	if r.AppID == "tela" {
-		rules = append(rules, same("POST", "/api/v1/tasks/remove", 65536, 30, false), same("GET", "/api/v1/tasks/:taskId/inputs/:role/:part", 0, 30, false), same("GET", "/api/v1/tasks/:taskId/content/:part", 0, 30, false), same("GET", "/api/v1/materials", 0, 15, false))
+		rules = append(rules, same("POST", "/api/v1/tasks/remove", 65536, 30, false), same("GET", "/api/v1/tasks/:taskId/inputs/:role/:part", 0, 30, false), same("GET", "/api/v1/tasks/:taskId/content/:part", 0, 30, false), same("GET", "/api/v1/materials", 0, 15, false), same("POST", "/api/v1/materials", 600<<10, 30, false))
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)

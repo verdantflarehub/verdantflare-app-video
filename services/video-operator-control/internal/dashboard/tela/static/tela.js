@@ -45,14 +45,14 @@ const slotList = {
   T2VA: [],
   I2VA: ["first"],
   FL2VA: ["first", "last"],
-  REF2VA: ["source", "reference"],
+  REF2VA: ["reference","source","audio"],
   Extend: ["source"],
   Dub: ["source"],
   Inpaint: ["source", "mask"],
   FaceFix: ["source", "mask", "reference"],
 };
 const labels = {
-  source: "视频",
+  source: "视频",audio:"参考音频",
   reference: "参考图",
   mask: "遮罩 PNG / MP4",
   first: "首帧",
@@ -224,6 +224,7 @@ $("example").onclick = () => {
       ...Object.fromEntries(new FormData(form)),
       example: "crush",
     };
+    refs.reference=[args.reference];refs.source=[args.source];
     $("modes").selectedIndex = 3;
     $("desc").value = c.inventory.crushPrompt;
     $("length").value = "0";
@@ -245,7 +246,7 @@ function check() {
         ? "环境清单不可用"
         : c.blocked?.[m] || (!c.revision ? "模型摘要不可用" : "");
   const fixed = ["Inpaint", "FaceFix", "Dub"].includes(m),
-    follow = fixed || (m === "REF2VA" && args.source);
+    follow = fixed || (m === "REF2VA" && refs.source.length);
   for (const id of ["size", "length"]) {
     const n = $(id);
     n.disabled = fixed;
@@ -267,6 +268,9 @@ function check() {
         " 帧 / " +
         (frames / 24).toFixed(2) +
         " 秒");
+  const pixels=$("size").selectedIndex===8?args.width+"×"+args.height:$("size").value
+  if(!problem)$("summarySpec").textContent=pixels+" · "+$("summarySpec").textContent
+  syncQuick(problem?null:{pixels})
   $("runInfo").textContent =
     "Tela " +
     (c?.inventory?.version || "—") +
@@ -334,10 +338,279 @@ async function pickMaterial(k) {
     feedback.textContent = e.message;
   }
 }
+const types={reference:['图像','image','img',8],source:['视频','video','video',16],audio:['音频','audio','audio',16]}
+const refs={reference:[],source:[],audio:[]}
+const assets=k=>refs[k]
+let sourceInfo=null
+const toast=warn
+const promptBox=$('desc')
+const token=/@(图像|视频|音频)(\d+)/g
+function action(parent,label,fn){
+ const b=document.createElement('button')
+ b.textContent=label;b.onclick=fn;parent.append(b);return b
+}
+function updateAssets(k,list,order){
+ if(order)promptBox.value=promptBox.value.replace(token,(text,type,n)=>{
+  if(type!==types[k][0])return text
+  const index=order.indexOf(Number(n)-1)
+  return index<0?'@失效'+type+n:'@'+type+(index+1)
+ })
+ for(const old of refs[k])if(!list.includes(old)&&fileRefs.has(old)){URL.revokeObjectURL(old);fileRefs.delete(old)}
+ refs[k]=list
+ if(k==='source')sourceInfo=null
+ material()
+}
+function chooseFiles(k,index){
+ const input=document.createElement('input')
+ input.type='file';input.accept={reference:'image/png,image/jpeg,image/webp',source:'video/mp4',audio:'audio/*'}[k];input.multiple=index==null
+ input.onchange=()=>addFiles(k,input.files,index)
+ input.click()
+}
+function addFiles(k,files,index){
+ const list=[...assets(k)],[label,mime]=types[k],max=profile.capabilities?.referenceLimits?.[k]||types[k][3]
+ if(!files.length)return
+ warn('')
+ if([...files].some(f=>!f.size||f.size>128*1024*1024))return warn('每个文件须非空且不超过 128 MiB')
+ if([...files].some(f=>k!=='audio'&&!['video/mp4','image/png','image/jpeg','image/webp'].includes(f.type)))return warn('请使用 MP4、PNG、JPEG 或 WebP')
+ if([...files].some(f=>!f.type.startsWith(mime+'/')))return toast('请添加'+label+'文件')
+ if(index==null&&list.length+files.length>max)return toast('最多添加 '+max+' 个'+label)
+ list.splice(index??list.length,index==null?0:1,...Array.from(files,f=>{const src=URL.createObjectURL(f);fileRefs.set(src,{file:f});return src}))
+ updateAssets(k,list)
+}
+function previewAsset(k,i){
+ const list=[...assets(k)],order=list.map((_,j)=>j)
+ modal('参考'+types[k][0]+' '+(i+1),el('div',null,'actions'))
+ const bar=$('inside').firstChild,media=document.createElement(types[k][2])
+ media.className='assetPreview';media.controls=true;media.src=clip(list[i])
+ media.onerror=()=>media.replaceWith('无法预览，请替换素材')
+ bar.before(media)
+ $('modal').addEventListener('close',()=>media.pause?.(),{once:true})
+ function move(to){
+  order.splice(to,0,...order.splice(i,1))
+  $('modal').close();updateAssets(k,order.map(j=>list[j]),order)
+ }
+ action(bar,'前移',()=>move(i-1)).disabled=!i
+ action(bar,'后移',()=>move(i+1)).disabled=i===list.length-1
+ action(bar,'替换',()=>{$('modal').close();chooseFiles(k,i)})
+ action(bar,'移除',()=>{order.splice(i,1);list.splice(i,1);$('modal').close();updateAssets(k,list,order)})
+ for(const b of bar.children)b.className='btn'
+}
+async function waveform(url,canvas){
+ try{
+  const data=await (await fetch(url)).arrayBuffer()
+  const buffer=await new OfflineAudioContext(1,1,16000).decodeAudioData(data)
+  const channel=buffer.getChannelData(0),ctx=canvas.getContext('2d')
+  ctx.fillStyle='#159875'
+  for(let i=0;i<60;i++){
+   let peak=0
+   for(let j=Math.floor(channel.length*i/60);j<channel.length*(i+1)/60;j++)peak=Math.max(peak,Math.abs(channel[j]))
+   const h=Math.max(4,peak*145);ctx.fillRect(i*5,75-h/2,3,h)
+  }
+ }catch{canvas.replaceWith('试听')}
+}
+function referenceRow(k){
+ const [label]=types[k],max=profile.capabilities?.referenceLimits?.[k]||types[k][3],list=assets(k),group=document.createElement('div')
+ group.className='assetRow'
+ group.innerHTML='<div class="row"><b>参考'+label+'</b><small>'+list.length+' / '+max+'</small></div><div class="tray"></div>'
+ const tray=group.lastChild
+ group.ondragover=e=>{e.preventDefault();group.classList.add('drag')}
+ group.ondragleave=()=>group.classList.remove('drag')
+ group.ondrop=e=>{e.preventDefault();group.classList.remove('drag');addFiles(k,e.dataTransfer.files)}
+ list.forEach((v,i)=>{
+  const b=action(tray,'',()=>previewAsset(k,i)),caption=document.createElement('span')
+  const media=document.createElement(types[k][2]),url=clip(v)
+  if(k==='source')b.className='videoRef'
+  b.title='预览与管理'+label+(i+1);caption.textContent=label+(i+1)
+  if(k==='audio'){
+   b.className='sound';const canvas=document.createElement('canvas');b.append(canvas);waveform(url,canvas)
+  }else b.append(media)
+  media.muted=true;media.preload='metadata'
+  media.onloadedmetadata=()=>{if(k==='source'&&i===0&&media.isConnected)sourceInfo={pixels:media.videoWidth+'×'+media.videoHeight};caption.textContent='▶ '+label+(i+1)+' · '+Math.round(media.duration)+'s'}
+  media.onerror=()=>caption.textContent='请替换'
+  media.src=k==='source'?url+'#t=0.1':url;b.append(caption)
+ })
+ if(list.length<max){
+  const add=action(tray,'＋',()=>chooseFiles(k))
+  add.className='add';add.title='添加参考'+label;add.setAttribute('aria-label',add.title)
+ }
+ $('slots').append(group)
+}
+function mentions(typed){
+ const menu=$('mentionList'),end=promptBox.selectionEnd,start=promptBox.selectionStart-(typed?1:0)
+ menu.replaceChildren()
+ for(const k of Object.keys(types))assets(k).forEach((v,i)=>{
+  const name='@'+types[k][0]+(i+1)
+  action(menu,name,()=>{promptBox.setRangeText(name+' ',start,end,'end');menu.hidden=true;promptBox.focus()})
+ })
+ if(!menu.childElementCount)menu.textContent='请先添加参考素材'
+ menu.hidden=false
+}
+$('mention').onclick=()=>mentions(false)
+promptBox.oninput=e=>{if(mode()==='REF2VA'&&e.data==='@')mentions(true);else $('mentionList').hidden=true}
+$('expand').onclick=()=>{
+ const expanded=$('writing').classList.toggle('full')
+ $('expand').textContent=expanded?'退出全屏':'⛶ 全屏编辑'
+ $('spec').inert=expanded;promptBox.focus()
+}
+document.addEventListener('keydown',e=>{
+ if(e.key!=='Escape'||$('modal').open)return
+ if(!$('mentionList').hidden)$('mentionList').hidden=true
+ else if($('writing').classList.contains('full'))$('expand').click()
+ $('choices').hidden=true
+})
+document.addEventListener('pointerdown',e=>{
+ if(!e.target.closest('#mentions'))$('mentionList').hidden=true
+ if(!e.target.closest('.quick,#choices'))$('choices').hidden=true
+})
+const ratios=['自动','21:9','16:9','4:3','1:1','3:4','9:16']
+function setBatch(n){
+ args.batch=Math.max(1,Math.min(4,n))
+ $('less').disabled=args.batch===1;$('plus').disabled=args.batch===4
+ $('count').textContent=args.batch+' / 4'
+}
+$('less').onclick=()=>setBatch(args.batch-1)
+$('plus').onclick=()=>setBatch(args.batch+1)
+function syncQuick(spec){
+ const customSeconds=args.seconds
+ const follow=$('size').selectedIndex===3
+ const dims=spec?.pixels.split('×').map(Number)
+ const ratio=follow?'原片':args.ratio||'自动'
+ const quality=follow?'原片':args.quality?args.quality+'p':dims?Math.min(...dims)+'p':'自定义'
+ const time=$('length').selectedIndex===3?'原片':($('length').value==='-1'?customSeconds:$('length').value)+'s'
+ for(const [id,value] of [['timeBtn',time],['ratioBtn',ratio],['qualityBtn',quality]]){
+  $(id).firstElementChild.nextElementSibling.textContent=value
+  $(id).title=$('summarySpec').textContent;$(id).disabled=$('size').disabled
+ }
+ $('specError').hidden=!!spec;$('specError').textContent=$('summarySpec').textContent
+}
+function applyPixels(){
+ const parts=(args.ratio||'自动').split(':').map(Number)
+ const [w,h]=sourceInfo?sourceInfo.pixels.split('×').map(Number):[16,9]
+ const aspect=parts[0]?parts[0]/parts[1]:w/h
+ const short=args.quality||704,wide=Math.max(aspect,1/aspect)
+ const long=wide===16/9?({704:1280,768:1344,1088:1920}[short]||864):Math.round(short*wide/32)*32
+ ;[args.width,args.height]=aspect>=1?[long,short]:[short,long]
+ $('size').selectedIndex=8;check()
+}
+function openChoices(mode){
+ const box=$('choices'),time=mode==='时长',el=$(time?'length':'size')
+ if(!box.hidden&&box.dataset.mode===mode){box.hidden=true;return}
+ box.dataset.mode=mode;box.hidden=false
+ box.innerHTML='<div class="row"><b>'+mode+'</b><small></small></div><div class="items"></div><p class="mut"></p>'
+ const items=box.children[1],note=box.lastChild
+ function option(label,on,fn){
+  const b=action(items,label,()=>{box.hidden=true;fn()})
+  b.classList.toggle('chosen',on);return b
+ }
+ if(time){
+  const steps=[3,5,10,15],range=document.createElement('input')
+  range.type='range';range.min=0;range.max=3;range.value=Math.max(0,steps.indexOf(+el.value))
+  range.setAttribute('aria-label','目标时长')
+  items.append(range)
+  const ticks=document.createElement('div');ticks.className='row ticks';items.append(ticks)
+  range.oninput=()=>{el.value=steps[range.value];check();note.textContent=$('summarySpec').textContent;box.querySelector('small').textContent=el.value+' 秒'}
+  steps.forEach((s,i)=>action(ticks,s+'s',()=>{range.value=i;range.oninput()}))
+ }else if(mode==='画面比例'){
+  items.className='options'
+  for(const r of ratios){
+   const b=option(r,($('size').selectedIndex!==3&&(args.ratio||'自动')===r),()=>{args.ratio=r;applyPixels()})
+   const [w,h]=r==='自动'?[1,1]:r.split(':').map(Number),icon=document.createElement('i')
+   icon.style.width=18*w/Math.max(w,h)+'px';icon.style.height=18*h/Math.max(w,h)+'px'
+   if(r==='自动')icon.style.borderStyle='dashed'
+   b.prepend(icon)
+  }
+ }else{
+  for(const q of [480,704,768,1088])option(q+'p',$('qualityBtn').textContent===q+'p',()=>{if(args.ratio==='自定义')args.ratio='自动';args.quality=q;applyPixels()})
+ }
+ if(!el.options[3].disabled)option('跟随原片',el.selectedIndex===3,()=>{el.selectedIndex=3;check()})
+ option(time?'自定义时长…':'自定义分辨率…',false,()=>{el.selectedIndex=time?5:8;custom(time?'length':'size')})
+ note.textContent=$('summarySpec').textContent
+}
+$('timeBtn').onclick=()=>openChoices('时长')
+$('ratioBtn').onclick=()=>openChoices('画面比例')
+$('qualityBtn').onclick=()=>openChoices('画质')
+const fileRefs=new Map()
+const refKey=(key,n)=>n===1?key:key+'_'+n
+function roleList(data){
+ const list=[]
+ for(const [k,type] of Object.entries(types)){
+  for(let n=1;n<=type[3];n++){
+   const key=refKey(k,n)
+   if(data[key])list.push(key)
+  }
+ }
+ return list
+}
+function resetReferences(t){
+ for(const src of fileRefs.keys())URL.revokeObjectURL(src)
+ fileRefs.clear()
+ sourceInfo=null
+ for(const k of Object.keys(types))refs[k]=[]
+ if(t?.params?.mode!=='REF2VA')return
+ for(const role of roleList(t.params)){
+  const key=role.split('_')[0],id=t.params[role]
+  refs[key].push(id)
+  const group=refs[key]
+  readMovie(t.taskId,role).then(blob=>{
+   if(group!==refs[key]||!group.includes(id))return
+   const src=URL.createObjectURL(blob)
+   fileRefs.set(src,{id})
+   group[group.indexOf(id)]=src
+   if(mode()==='REF2VA')material()
+  }).catch(()=>warn('部分参考素材无法预览，请替换后再生成'))
+ }
+}
+function clip(v){return fileRefs.has(v)?v:url(v)}
+async function wavFile(file){
+ if(['audio/wav','audio/x-wav','audio/wave'].includes(file.type))return file
+ const audio=await new OfflineAudioContext(1,1,44100).decodeAudioData(await file.arrayBuffer())
+ const channels=Math.min(2,audio.numberOfChannels),size=audio.length*channels*2
+ if(size+44>128*1024*1024)throw Error('转换后音频超过 128 MiB')
+ const out=new Uint8Array(size+44),v=new DataView(out.buffer)
+ for(const [offset,s] of [[0,'RIFF'],[8,'WAVEfmt '],[36,'data']])out.set(new TextEncoder().encode(s),offset)
+ for(const [offset,n] of [[4,size+36],[16,16],[24,audio.sampleRate],[28,audio.sampleRate*channels*2],[40,size]])v.setUint32(offset,n,true)
+ for(const [offset,n] of [[20,1],[22,channels],[32,channels*2],[34,16]])v.setUint16(offset,n,true)
+ for(let k=0;k<channels;k++){
+  const samples=audio.getChannelData(k)
+  for(let i=0;i<samples.length;i++)v.setInt16(44+2*(i*channels+k),Math.max(-1,Math.min(1,samples[i]))*32767,true)
+ }
+ return new Blob([out],{type:'audio/wav'})
+}
+async function uploadRef(src){
+ const entry=fileRefs.get(src)
+ if(!entry)return src
+ if(entry.id)return entry.id
+ const file=entry.file.type.startsWith('audio/')?await wavFile(entry.file):entry.file
+ const bytes=new Uint8Array(await file.arrayBuffer())
+ const sha256=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),x=>x.toString(16).padStart(2,'0')).join('')
+ let session=''
+ const block=384*1024
+ for(let offset=0;offset<bytes.length;offset+=block){
+  const slice=bytes.subarray(offset,offset+block)
+  let raw=''
+  for(let i=0;i<slice.length;i+=8192)raw+=String.fromCharCode(...slice.subarray(i,i+8192))
+  $('submit').textContent='上传素材 '+Math.ceil((offset+slice.length)*100/bytes.length)+'%'
+  const result=await api('materials',{session,offset,size:file.size,sha256,data:btoa(raw)})
+  if(result.id&&offset+slice.length===file.size){entry.id=result.id;return entry.id}
+  if(!result.session)throw Error('上传不完整，请重试')
+  session=result.session
+ }
+ throw Error('素材上传失败')
+}
+
 function material() {
-  const keys = slotList[mode()];
-  $("materials").hidden = !keys.length;
-  $("fromWorks").hidden = !keys.includes("source");
+  const keys=slotList[mode()],multi=mode()==='REF2VA'
+  $("materials").hidden=!keys.length
+  $("slots").classList.toggle('multi',multi)
+  $("mentions").hidden=!multi
+  $("mentionList").hidden=$("choices").hidden=true
+  setBatch(args.batch||1)
+  if(multi){
+    $("slots").replaceChildren()
+    for(const k of keys)referenceRow(k)
+    check()
+    return
+  }
   $("slots").replaceChildren(
     ...keys.map((k) => {
       const b = btn(
@@ -415,6 +688,7 @@ function custom(id) {
   form.onsubmit = (e) => {
     e.preventDefault();
     for (const [k, v] of new FormData(form)) args[k] = Number(v);
+    if(dims){args.ratio="自定义";args.quality=null}
     applied = true;
     $("modal").close();
   };
@@ -423,6 +697,7 @@ function custom(id) {
 function load(t) {
   warn("");
   task = t;
+  resetReferences(t);
   args = { seed: 1489, denoise: 0.55, ...t?.params };
   $("modes").selectedIndex = Math.max(
     0,
@@ -661,7 +936,14 @@ async function submit() {
     };
   if (args.window_frames && args.mode === m) data.window_frames = args.window_frames;
   if (!data.prompt) return warn("请填写提示词");
-  for (const key of slotList[m]) if (args[key]) data[key] = args[key];
+  if(m==="REF2VA"){
+    for(const key of slotList[m])assets(key).forEach((src,i)=>data[refKey(key,i+1)]=src)
+    const invalid=[...data.prompt.matchAll(token)].some(([,label,n])=>{
+      const key=Object.keys(types).find(k=>types[k][0]===label)
+      return +n<1||+n>assets(key).length
+    })
+    if(invalid||data.prompt.includes("@失效"))return warn("请修复失效的素材引用")
+  }else for(const key of slotList[m])if(args[key])data[key]=args[key];
   if (m === "Inpaint" || m === "FaceFix") data.denoise = args.denoise;
   if ($("size").selectedIndex !== 3) {
     const pair =
@@ -683,8 +965,8 @@ async function submit() {
   };
   for (const k of required[m] || [])
     if (!data[k]) return warn("请提供" + labels[k]);
-  if (m === "REF2VA" && !data.source && !data.reference)
-    return warn("请提供视频或参考图");
+  if (m === "REF2VA" && !data.source && !data.reference && !data.audio)
+    return warn("请添加参考素材");
   if (args.example) {
     if (
       m !== "REF2VA" ||
@@ -701,27 +983,35 @@ async function submit() {
   }
   if (task && ["succeeded", "failed", "cancelled"].includes(task.status))
     data.parent_task_id = task.taskId;
-  const body = JSON.stringify(data);
+  const count=args.batch||1
+  if(data.seed+count-1>2147483647)return warn("批量种子超出范围")
+  if(data.example&&count>1)return warn("官方案例仅支持单条生成")
+  const body=JSON.stringify([data,count]);
   if (lastBody !== body) {
-    lastKey = crypto.randomUUID();
+    lastKey=Array.from({length:count},()=>crypto.randomUUID());
     lastBody = body;
   }
   busy = true;
   check();
   warn("");
   try {
-    const t = await api("tasks", {
-      tool: "tela.render",
-      arguments: data,
-      idempotencyKey: lastKey,
-    });
+    $("studio").inert=true
+    if(m==="REF2VA")for(const key of roleList(data))data[key]=await uploadRef(data[key])
+    for(let i=0;i<count;i++){
+      if(!lastKey[i])continue
+      $("submit").textContent="提交 "+(i+1)+" / "+count
+      task=await api("tasks",{tool:"tela.render",arguments:{...data,seed:data.seed+i},idempotencyKey:lastKey[i]})
+      lastKey[i]=null
+    }
     lastBody = "";
-    task = t;
     result();
     await refresh();
   } catch (e) {
-    warn(e);
+    const done=lastKey.filter(k=>!k).length
+    warn(done?"已提交 "+done+" 条，保持参数重试仅提交剩余项。"+e.message:e)
   } finally {
+    $("studio").inert=false
+    $("submit").textContent="生成视频"
     busy = false;
     check();
   }
@@ -883,19 +1173,6 @@ function go(p) {
   if (p === "engine") monitor();
   if (p === "works") refresh();
 }
-$("fromWorks").onclick = () =>
-  modal(
-    "选择作品",
-    ...tasks
-      .filter((t) => t.status === "succeeded" && t.outputArtifactId)
-      .map((t) =>
-        btn(t.taskId, () => {
-          args.source = t.outputArtifactId;
-          material();
-          $("modal").close();
-        }),
-      ),
-  );
 const terminal = t => ["failed","cancelled","succeeded"].includes(t.status);
 const menu = $("taskMenu");
 function cancelQueued(t) {
@@ -988,7 +1265,7 @@ function openTask(t) {
     if (parent) info.append(btn("原任务",() => openTask(parent)));
   }
   const shelf = el("div",null,"inputShelf");
-  const roles = (a.mode === "REF2VA" ? ["reference","source"] : slotList[a.mode] || []).filter(k => a[k]);
+  const roles = (a.mode === "REF2VA" ? roleList(a) : slotList[a.mode] || []).filter(k => a[k]);
   if (roles.length) info.append(el("h4","输入素材"),shelf);
   function attach(node,blob) {
     const src = URL.createObjectURL(blob);
@@ -998,14 +1275,15 @@ function openTask(t) {
     return src;
   }
   for (const role of roles) {
-    const title = role === "source" ? (a.mode === "REF2VA" ? "参考视频" : "源视频") : labels[role];
+    const [kind,num="1"]=role.split("_")
+    const title=a.mode==="REF2VA"?"参考"+types[kind][0]+num:kind==="source"?"源视频":labels[role]
     const item = el("div"), slot = el("span","加载中…");
     item.append(el("strong",title),slot);
     shelf.append(item);
     readMovie(t.taskId,role).then(blob => {
       if (!item.isConnected) return;
       const image = blob.type.startsWith("image/");
-      const media = el(image ? "img" : "video");
+      const media = el(image ? "img" : blob.type.startsWith("audio/")?"audio":"video");
       media.onerror = () => item.replaceChildren(el("span",title+" 无法预览，请重新选择"));
       if (image) {
         media.alt = title;
@@ -1016,7 +1294,7 @@ function openTask(t) {
         media.controls = true;
         media.playsInline = true;
         slot.replaceWith(media);
-        if (role === "source" && ["REF2VA","Extend","Inpaint","FaceFix"].includes(a.mode)) {
+        if (role === "source" && !a.audio && !a.source_2 && ["REF2VA","Extend","Inpaint","FaceFix"].includes(a.mode)) {
           if (blob.hasAudio) {
             const audio = el("audio"), track = el("div");
             audio.controls = true;

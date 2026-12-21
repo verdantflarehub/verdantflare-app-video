@@ -54,6 +54,7 @@
       <div id="taskMenu" hidden></div>
       <section id="studio" hidden>
         <div class="rail">
+<div class="composer">
           <div class="row">
             <strong>MiniMax H3</strong
             ><button id="example" class="soft">官方案例</button>
@@ -74,60 +75,30 @@
               </optgroup>
             </select></label
           >
-          <div id="materials">
-            <div class="row" style="margin-bottom: 8px">
-              <b>参考素材</b
-              ><button id="fromWorks" class="mut">从作品选择</button>
-            </div>
-            <div class="lineup" id="slots"></div>
-          </div>
-          <label
-            >提示词<textarea
-              id="desc"
-              placeholder="描述人物、动作、运镜和光线…"
-              maxlength="8192"
-            ></textarea>
-          </label>
-          <div id="spec">
-            <div class="row">
-              <strong>输出规格</strong
-              ><button class="mut" id="more">高级参数 ⌄</button>
-            </div>
-            <div class="specrow">
-              <label
-                >分辨率<select id="size">
-                  <option>1280×704</option>
-                  <option>1920×1088</option>
-                  <option>2048×1152</option>
-                  <option>跟随原片</option>
-                  <option>704×1280</option>
-                  <option>768×1344</option>
-                  <option>1344×768</option>
-                  <option>1024×1024</option>
-                  <option>自定义…</option>
-                </select></label
-              >
-              <label
-                ><span id="durLabel">时长</span
-                ><select id="length">
-                  <option value="5">5 秒</option>
-                  <option value="10">10 秒</option>
-                  <option value="15">15 秒</option>
-                  <option value="0">跟随原片</option>
-                  <option value="3">3 秒</option>
-                  <option value="-1">自定义…</option>
-                </select></label
-              >
-            </div>
-            <div id="summarySpec" class="num" aria-live="polite"></div>
-          </div>
-          <div style="margin-top: auto">
-            <div class="row mut">
-              <span id="runInfo"></span><span id="source"></span>
-            </div>
-            <button class="btn primary" id="submit">创建任务</button>
-          </div>
-        </div>
+          <div id="materials"><div class="lineup" id="slots"></div></div>
+<div class="writing" id="writing">
+<div class="row"><b><label for="desc">提示词</label></b><button id="expand" class="mut">⛶ 全屏编辑</button></div>
+<textarea id="desc" placeholder="描述人物、动作、运镜和光线…" maxlength="8192"></textarea>
+<div id="mentions"><button id="mention">@ 引用素材</button><div class="popup" id="mentionList" hidden></div></div>
+</div></div>
+<div id="spec">
+<div hidden>
+<label>分辨率<select id="size"><option>1280×704</option><option>1920×1088</option><option>2048×1152</option><option>跟随原片</option><option>704×1280</option><option>768×1344</option><option>1344×768</option><option>1024×1024</option><option>自定义…</option></select></label>
+<label><span id="durLabel">时长</span><select id="length"><option value="5">5 秒</option><option value="10">10 秒</option><option value="15">15 秒</option><option value="0">跟随原片</option><option value="3">3 秒</option><option value="-1">自定义…</option></select></label>
+<div id="summarySpec" class="num" aria-live="polite"></div></div>
+<div id="choices" class="popup" hidden></div>
+<div class="quick">
+<button id="timeBtn" aria-label="时长"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><path d="M10 5v5l4 2"/></svg><span></span></button>
+<button id="ratioBtn" aria-label="画面比例"><svg viewBox="0 0 20 20"><path d="M2 8V4h5m6 0h5v4m0 4v4h-5m-6 0H2v-4"/></svg><span></span></button>
+<button id="qualityBtn" aria-label="画质"><svg viewBox="0 0 20 20"><path d="M2 8l4-5h8l4 5-8 9zM2 8h16"/></svg><span></span></button>
+</div>
+<div class="row"><span>批量大小</span><div class="stepper"><button id="less" aria-label="减少批量">−</button><b id="count" class="num"></b><button id="plus" aria-label="增加批量">＋</button></div></div>
+<div class="row mut"><span id="runInfo"></span><span id="source"></span><button class="mut" id="more">高级参数 ›</button></div>
+<small id="specError" hidden></small>
+<button class="btn primary" id="submit">生成视频</button></div>
+
+
+</div>
         <div class="viewer">
           <div class="row">
             <strong id="workName"></strong>

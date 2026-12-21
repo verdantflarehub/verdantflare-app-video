@@ -242,6 +242,7 @@ func (v *AppProjectVerifier) VerifyProject(ctx context.Context, userID, orgID, p
 
 // Server is the HTTP handler of one operator control plane.
 type Server struct {
+	uploads                 engine.TelaUploads
 	VideoTransport          http.RoundTripper
 	TelaValidationProject   string
 	MotionValidationProject string
@@ -321,7 +322,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "appId": s.Profile.AppID})
 	case path == "/mcp" && r.Method == http.MethodPost:
 		s.handleMCP(w, r)
-	case s.Profile.AppID == "tela" && path == "/api/v1/materials" && r.Method == http.MethodGet:
+	case s.Profile.AppID == "tela" && path == "/api/v1/materials" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
 		p, ok := s.principalOf(r)
 		if !ok {
 			writeErr(w, 401, "UNAUTHENTICATED", "missing identity headers")
@@ -329,6 +330,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if code, err := s.taskProjectAccess(r.Context(), p, p.ProjectID, ""); err != nil {
 			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
+		if r.Method == http.MethodPost {
+			if p.ProjectID == "" || s.ProjectACL == nil || !s.Profile.ProjectScopedReads || s.stopped(r.Context()) {
+				writeErr(w, 403, "FORBIDDEN", "项目不可用")
+				return
+			}
+			var chunk engine.TelaChunk
+			if json.NewDecoder(http.MaxBytesReader(w, r.Body, 600<<10)).Decode(&chunk) != nil {
+				writeErr(w, 400, "INVALID_ARGUMENT", "上传分段无效")
+				return
+			}
+			session, id, err := s.uploads.Append(p.OrgID+"\x00"+p.UserID, p.ProjectID, chunk)
+			if err != nil {
+				writeErr(w, 400, "INVALID_ARGUMENT", err.Error())
+				return
+			}
+			writeJSON(w, 200, map[string]string{"session": session, "id": id})
 			return
 		}
 		if s.Materials == nil {

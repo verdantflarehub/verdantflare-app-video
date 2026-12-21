@@ -136,7 +136,7 @@ func (c *HTTPClient) TelaMediaPart(project, id string, index int, digest string)
 		if m.Operation != "tela.output" || m.Filename != "output.mp4" || m.MediaType != "video/mp4" {
 			return nil, errMotionDigest
 		}
-	} else if digest != m.SHA256 || (m.MediaType != "video/mp4" && m.MediaType != "image/jpeg" && m.MediaType != "image/png" && m.MediaType != "image/webp") {
+	} else if digest != m.SHA256 || (m.MediaType != "video/mp4" && m.MediaType != "image/jpeg" && m.MediaType != "image/png" && m.MediaType != "image/webp" && m.MediaType != "audio/wav") {
 		return nil, errMotionDigest
 	}
 	f, err := root.Open(filepath.Join(dir, m.Filename))

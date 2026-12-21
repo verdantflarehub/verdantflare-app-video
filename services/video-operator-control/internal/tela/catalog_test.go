@@ -219,3 +219,30 @@ func TestCrushCalibration(t *testing.T) {
 		t.Fatal("changed ordinary REF2VA")
 	}
 }
+func TestOrderedReferences(t *testing.T) {
+	a := map[string]any{"revision": fixture().Revision(), "version": "0.5.22", "mode": "REF2VA", "seed": 42, "prompt": "@图像2 跟随 @视频1 使用 @音频1", "reference": "a", "reference_2": "b", "source": "c", "source_2": "d", "audio": "e"}
+	p, _, err := Validate(fixture(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt, err := EnginePrompt(p)
+	if err != nil || prompt != "<Picture 2> 跟随 <Video 1> 使用 <Audio 1>" {
+		t.Fatal(prompt, err)
+	}
+	args, err := RenderArgs(p, false, 73)
+	if err != nil || !strings.Contains(strings.Join(args, " "), "--ref reference.png:0.92mp --ref reference_2.png:0.92mp --ref source.mp4 --ref source_2.mp4 --ref audio.wav --audio generate") {
+		t.Fatal(args, err)
+	}
+	delete(a, "reference")
+	if _, _, err := Validate(fixture(), a); err == nil {
+		t.Fatal("gap accepted")
+	}
+	delete(a, "reference_2")
+	if _, _, err := Validate(fixture(), a); err == nil {
+		t.Fatal("dangling mention")
+	}
+	a["mode"] = "Extend"
+	if _, _, err := Validate(fixture(), a); err == nil {
+		t.Fatal("wrong mode")
+	}
+}
