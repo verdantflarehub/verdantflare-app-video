@@ -973,8 +973,19 @@ class Dashboard:
 
         if status_filter == "unknown":
             filtered = [r for r in filtered if _is_cleanup_unknown_record(r, now=now)]
-        elif status_filter != "all":
+        elif status_filter not in {"all", "orders", "order_failed", "order_mismatch"}:
             filtered = [r for r in filtered if r.status == status_filter]
+
+        order_rows = {}
+        if status_filter in {"orders", "order_failed", "order_mismatch"}:
+            from .generation_orders import list_orders
+            selection = {"order_failed": "collection_failed", "order_mismatch": "mismatch"}.get(status_filter)
+            order_rows = {o["order_id"]: o for o in list_orders(filtered, selection)}
+            representatives = {}
+            for task in filtered:
+                if task.order_id in order_rows:
+                    representatives.setdefault(task.order_id, task)
+            filtered = list(representatives.values())
 
         elapsed = []
         completion_times = []
@@ -1003,6 +1014,11 @@ class Dashboard:
             }
             for r in page_records
         ]
+        for item, record in zip(page_rows, page_records):
+            if record.order_id in order_rows:
+                order = order_rows[record.order_id]
+                item["order_summary"] = {k: order[k] for k in ("readable_count", "output_count", "mismatch_count", "recovery_count")}
+                item["order"] = next(o for o in order["outputs"] if o["task_id"] == record.video_task_id)
         return {"tasks": page_rows, "total": len(filtered), "page": page,
                 "page_size": size, "projects": projects, "project_options": options, "channels": channels, "counts": counts,
                 "completion_times": completion_times,

@@ -22,7 +22,16 @@ type ReferenceAsset = {
   unavailable?: boolean
 }
 
+type VideoOrder = {
+  generation: string; collection: string; integrity: string; validation: string; delivery: string
+  measured: {width?: number; height?: number; ratio_error_px?: number; ratio_tolerance_px?: number; sha256?: string}
+  expected: {width_at_measured_height?: number; aspect_ratio?: string; resolution?: string}
+  quoted_credits?: number; charged_credits?: number; refunded_credits?: number; price_ceiling?: number; budget_limit?: number
+  events: {kind: string; at: string; rule?: string; validation?: string}[]
+}
 type Task = {
+  order?: VideoOrder
+  order_summary?: {readable_count: number; output_count: number; mismatch_count: number; recovery_count: number}
   video_task_id: string
   project_id: string
   idempotency_key?: string
@@ -201,7 +210,19 @@ const modelName = (task: Task) => generation.has(task.service) ? (task.presentat
 const routeName = (task: Task) => task.presentation?.channel_label || (localProcessing.has(task.service) ? '本地' : '未记录渠道')
 const isLocalIcon = (task: Task) => task.presentation?.channel_icon === 'local' || localProcessing.has(task.service)
 const isDrainingQueue = (task: Task) => Boolean(task.status === 'queued' && task.gpu_queue && (task.gpu_queue.lease_state === 'draining' || task.gpu_queue.waiting_reason === 'draining_peer' || task.gpu_queue.blocking_reason === 'draining_evictable_peer'))
+const orderStage = (value: string) => ({
+  passed:'通过', completed:'已完成', stored:'已保存', mismatch:'规格偏差', original_only:'仅原片',
+  unavailable:'不可取', validated:'合格可取', expired:'已过期', failed:'失败', pending:'处理中',
+  staged:'待入库', unverified:'待核验', running:'进行中', succeeded:'已完成', cancelled:'已取消',
+} as Record<string,string>)[value] || '待核对'
 const statusLabel = (task: Task) => {
+  if (task.order_summary) {
+    const s = task.order_summary
+    return `${orderStage(task.order?.generation || '')} · 可取 ${s.readable_count}/${s.output_count}` +
+      (s.recovery_count ? ' · 取件异常' : s.mismatch_count ? ' · 规格偏差' : '')
+  }
+  if (task.order?.delivery === 'original_only') return '原片可取 · 待验收'
+  if (task.order?.collection === 'failed') return '取件失败'
   if (task.status === 'running' && task.runtime_stage === 'submission_unknown') {
     return '提交待确认'
   }
@@ -866,7 +887,20 @@ onBeforeUnmount(() => {
                 <span> · 耗时 {{ duration(detailTask) }}</span>
               </p>
               <p v-if="queueReasonText(detailTask)" class="card-queue-reason">阻塞原因：{{ queueReasonText(detailTask) }}</p>
-              <p v-if="detailTask.error?.message" class="detail-error-banner">执行错误：{{ detailTask.error.message }}</p>
+              <section v-if="detailTask.order" class="order-facts">
+                <h3>订单详情</h3>
+                <p>生成 {{ orderStage(detailTask.order.generation) }} · 取件 {{ orderStage(detailTask.order.collection) }} · 完整性 {{ orderStage(detailTask.order.integrity) }}</p>
+                <p>验收 {{ orderStage(detailTask.order.validation) }} · 交付 {{ orderStage(detailTask.order.delivery) }}</p>
+                <p>目标 {{ detailTask.order.expected.resolution || '未记录' }} {{ detailTask.order.expected.aspect_ratio }}
+                  <span v-if="detailTask.order.expected.width_at_measured_height">（按实测高度应宽 {{ detailTask.order.expected.width_at_measured_height }} px）</span>
+                  · 实测 {{ detailTask.order.measured.width ?? '—' }} × {{ detailTask.order.measured.height ?? '—' }}
+                  · 宽度偏差 {{ detailTask.order.measured.ratio_error_px ?? '未知' }} px · 容差 {{ detailTask.order.measured.ratio_tolerance_px ?? (detailTask.service==='higgsfield' && detailTask.model!=='grok_video_v15_lite' ? 2 : '未知') }} px</p>
+                <p>积分 · 报价 {{ detailTask.order.quoted_credits ?? '未知' }} · 上限 {{ detailTask.order.price_ceiling ?? detailTask.order.budget_limit ?? '未知' }} · 实扣 {{ detailTask.order.charged_credits ?? '未知' }} · 退款 {{ detailTask.order.refunded_credits ?? '未知' }}</p>
+                <details v-if="detailTask.order.events.length"><summary>阶段与验收历史</summary>
+                  <p v-for="(e,i) in detailTask.order.events" :key="i">{{ date(e.at) }} · {{ e.rule || e.kind }} {{ e.validation ? orderStage(e.validation) : '' }}</p>
+                </details>
+              </section>
+              <p v-if="!detailTask.order && detailTask.error?.message" class="detail-error-banner">执行错误：{{ detailTask.error.message }}</p>
               <p v-if="detailError" class="detail-error-banner">{{ detailError }}</p>
             </div>
 
@@ -922,10 +956,13 @@ onBeforeUnmount(() => {
               <button type="button" class="button" :class="{ 'amber-cleanup': (counts.unknown || 0) > 0 }" :disabled="!canCleanup" @click="openCleanupModal">清理</button>
             </div>
           </div>
+          <div class="market-filter-row" aria-label="订单视图">
+            <button v-for="item in [['orders','生成订单'],['order_failed','取件异常'],['order_mismatch','规格偏差']]" :key="item[0]" :class="{active:status===item[0]}" @click="status=item[0]">{{ item[1] }}</button>
+          </div>
           <div class="market-filter-row"><button v-for="item in [['all','全部状态'],['queued','⏳ 排队中'],['running','⚡ 渲染中'],['unknown','⚠ 待核对'],['succeeded','✓ 已完成'],['failed','✕ 失败'],['cancelled','已取消']]" :key="item[0]" :class="{ active: status === item[0], 'amber-chip': item[0] === 'unknown' && (counts.unknown || 0) > 0 }" @click="status = item[0]">{{ item[1] }} <span v-if="item[0] !== 'all'">{{ counts[item[0]] || 0 }}</span></button></div>
           <p v-if="loading" class="empty">正在读取任务…</p>
           <p v-else-if="error" class="empty">{{ error }} <button class="button" @click="load()">重试</button></p>
-          <p v-else-if="!filtered.length" class="empty">暂无符合条件的任务。</p>
+          <p v-else-if="!filtered.length" class="empty">暂无匹配记录，请清除筛选后重试。</p>
           <div v-else-if="viewMode === 'gallery'" class="model-results grid"><article v-for="task in filtered" :key="task.video_task_id" data-testid="task-card" class="model-card" :class="{ 'menu-open': openMenuId === task.video_task_id }" role="link" tabindex="0" :aria-label="`查看 ${task.title || '视频任务'}`" @click="openTask(task)" @keydown.enter="openTask(task)"><div class="card-thumb-wrap"><img v-if="thumbUrls[task.video_task_id]" :src="thumbUrls[task.video_task_id]" alt="生成视频首帧" class="card-thumb-img" /><span v-else class="thumb-placeholder" :class="{ 'thumb-error': thumbErrors[task.video_task_id] }"><span>{{ thumbStatusText(task) }}</span><button v-if="thumbErrors[task.video_task_id]" type="button" class="button thumb-retry-btn" @click.stop="fetchThumbnail(task, true)">重试首帧</button></span><div class="task-identity generation-identity" :title="`${modelName(task)} × ${routeName(task)}`"><strong class="identity-model">{{ modelName(task) }}</strong><span class="identity-separator" aria-hidden="true">×</span><strong class="identity-channel"><svg v-if="task.service === 'google-flow'" class="channel-logo" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect width="24" height="24" rx="6" fill="#1a73e8"/><path d="M5 15c3-7 5-7 7 0s4 6 7-1" stroke="white" stroke-width="2" stroke-linecap="round"/></svg><i v-else-if="task.presentation?.channel_icon === 'higgsfield'" class="channel-logo" aria-hidden="true" v-html="higgsfieldLogo" /><svg v-else-if="isLocalIcon(task)" class="channel-logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><svg v-else-if="isFalChannel(task)" class="channel-logo" width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#6C3AED"/><path d="M8.5 7H15.5M8.5 12H13.5M8.5 7V17" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="15.5" cy="15.5" r="1.8" fill="#4CE39A"/></svg>{{ routeName(task) }}</strong></div><span class="card-badges"><span v-if="task.content_rating === 'nsfw'" class="badge-tag badge-nsfw" data-rating="nsfw">18+</span><span class="badge-status" :class="[task.status, { draining: isDrainingQueue(task) }]">{{ statusLabel(task) }}</span></span><div class="card-times"><span>{{ date(task.created_at) }}</span><span>总耗时 {{ duration(task) }}</span></div></div><div class="card-body"><div><div class="card-title-row">{{ task.title || '视频任务' }}</div><p class="card-prompt">{{ task.service === 'world_reconstruct' ? (task.prompt || operations[task.service]) : (generation.has(task.service) ? (task.prompt || '未提供提示词') : operations[task.service] || '视频处理') }}</p><p v-if="queueReasonText(task)" class="card-queue-reason" data-testid="card-queue-reason">阻塞原因：{{ queueReasonText(task) }}</p></div><div class="card-footer"><div class="model-tags"><span v-if="task.presentation?.generation_code" class="generation-type" tabindex="0" :title="task.presentation.generation_label" :data-tooltip="task.presentation.generation_label" :aria-label="`${task.presentation.generation_code} · ${task.presentation.generation_label}`">{{ task.presentation.generation_code }}</span><span v-if="generation.has(task.service) && taskResolution(task)">{{ taskResolution(task) }}</span><span v-if="generation.has(task.service) && task.aspect_ratio">{{ task.aspect_ratio }}</span><span v-if="taskDuration(task)">{{ taskDuration(task) }}</span><span v-if="generation.has(task.service)">{{ taskFps(task) }}</span></div><div class="card-more-wrap"><button type="button" class="card-more-btn" :data-menu-toggle="task.video_task_id" aria-label="更多操作" aria-haspopup="menu" :aria-expanded="openMenuId === task.video_task_id ? 'true' : 'false'" @click.stop="toggleMenu(task)">···</button><div v-if="openMenuId === task.video_task_id" class="card-action-menu open" role="menu" :data-menu-for="task.video_task_id" @click.stop><button type="button" class="card-action-item" role="menuitem" data-task-action="edit" :data-task-id="task.video_task_id" @click.stop="editTaskTitle(task)">编辑</button><button type="button" class="card-action-item danger" role="menuitem" data-task-action="delete" :data-task-id="task.video_task_id" @click.stop="deleteTask(task)">删除</button></div></div></div></div></article></div>
           <div v-else class="task-table-wrap">
             <table class="task-table">

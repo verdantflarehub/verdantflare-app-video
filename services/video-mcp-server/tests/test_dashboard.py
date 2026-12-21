@@ -186,6 +186,25 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(complete.completed_at, updated.completed_at)
         self.assertIsNotNone(updated.completed_at)
 
+    def test_order_view_filters_before_pagination(self):
+        for i in range(2):
+            task = self.tasks.create(project_id='demo', idempotency_key='order-'+str(i),
+                              request={'route':'fal', 'prompt':'boat'}, input_digest=str(i),
+                              runtime_task_id=str(i), status='failed')
+            self.tasks.update(task, runtime_stage='collection_failed')
+        seen = set()
+        for page in (1, 2):
+            data = self.client.post('/api/dashboard/query', json=dict(status='order_failed',
+                                    page_size=1, page=page), headers=self.headers).json()
+            self.assertEqual(data['total'], 2)
+            row, = data['tasks']
+            self.assertEqual(row['order']['collection'], 'failed')
+            self.assertEqual(row['order_summary']['recovery_count'], 1)
+            seen.add(row['task_id'])
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(self.client.get('/api/dashboard?status=order_mismatch',
+                                         headers=self.headers).json()['total'], 0)
+
     def test_filter_pagination_and_safe_untrusted_prompt(self):
         for i in range(27):
             self.tasks.create(project_id='demo' if i < 26 else 'other', idempotency_key=str(i),
