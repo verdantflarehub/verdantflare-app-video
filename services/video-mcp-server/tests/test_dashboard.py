@@ -579,5 +579,102 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(res.status_code, 400)
         self.assertEqual(res.json()["error"], "empty_cleanup_selection")
 
+    def test_cleanup_failed_deletes_pure_order_failures_and_retains_recoverable_orders(self):
+        from app.tasks import TaskNotFound
+        pure_failed_order = self.tasks.update(
+            self.tasks.create(
+                project_id="demo",
+                idempotency_key="hf-pure-fail",
+                request={"prompt": "pure fail", "route": "higgsfield"},
+                input_digest="hf1",
+                runtime_task_id="11111111-1111-1111-1111-111111111111",
+                status="failed",
+                error={"code": "upstream_failed", "message": "generation failed"},
+            ),
+            runtime_stage="failed",
+        )
+        legacy_pure_failed = self.tasks.create(
+            project_id="demo",
+            idempotency_key="hf-legacy-fail",
+            request={"prompt": "legacy fail", "route": "higgsfield"},
+            input_digest="hf2",
+            runtime_task_id="22222222-2222-2222-2222-222222222222",
+            status="failed",
+        )
+        legacy_pure_failed = self.tasks.update(legacy_pure_failed, order_id=None)
+
+        collection_failed = self.tasks.update(
+            self.tasks.create(
+                project_id="demo",
+                idempotency_key="hf-collect-fail",
+                request={"prompt": "collect fail", "route": "higgsfield"},
+                input_digest="hf3",
+                runtime_task_id="33333333-3333-3333-3333-333333333333",
+                status="failed",
+            ),
+            runtime_stage="collection_failed",
+        )
+        mismatch_retained = self.tasks.update(
+            self.tasks.create(
+                project_id="demo",
+                idempotency_key="hf-mismatch",
+                request={"prompt": "mismatch", "route": "higgsfield"},
+                input_digest="hf4",
+                runtime_task_id="44444444-4444-4444-4444-444444444444",
+                status="failed",
+                provider_state={"content_ref": {"version_id": "ver_1"}},
+            ),
+            runtime_stage="original_only",
+        )
+        completed_generation = self.tasks.create(
+            project_id="demo",
+            idempotency_key="hf-gen-completed",
+            request={"prompt": "gen completed", "route": "higgsfield"},
+            input_digest="hf5",
+            runtime_task_id="55555555-5555-5555-5555-555555555555",
+            status="failed",
+            provider_state={"channel_lifecycle": {"generation": "completed"}},
+        )
+
+        with mock.patch.object(self.executor.higgsfield, "authorize_record"):
+            snap = self.client.get("/api/dashboard", headers=self.headers).json()
+            self.assertEqual(snap["counts"]["failed"], 5)
+            self.assertEqual(snap["counts"]["cleanable_failed"], 2)
+
+            res = self.client.post(
+                "/api/tasks/cleanup",
+                headers=self.headers,
+                json={"clean_unknown": False, "clean_failed": True},
+            )
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(
+            set(body["cleaned_failed_task_ids"]),
+            {pure_failed_order.video_task_id, legacy_pure_failed.video_task_id},
+        )
+        self.assertEqual(body["cleaned_failed_count"], 2)
+        self.assertEqual(
+            set(body["retained_order_task_ids"]),
+            {
+                collection_failed.video_task_id,
+                mismatch_retained.video_task_id,
+                completed_generation.video_task_id,
+            },
+        )
+        self.assertEqual(body["retained_order_count"], 3)
+        self.assertEqual(body["skipped_count"], 3)
+
+        for deleted_id in (pure_failed_order.video_task_id, legacy_pure_failed.video_task_id):
+            with self.assertRaises(TaskNotFound):
+                self.tasks.get(deleted_id)
+        for retained_id in (
+            collection_failed.video_task_id,
+            mismatch_retained.video_task_id,
+            completed_generation.video_task_id,
+        ):
+            self.assertEqual(self.tasks.get(retained_id).status, "failed")
+
+
 
 

@@ -113,6 +113,7 @@ const editTitleValue = ref('')
 const showCleanupModal = ref(false)
 const cleanUnknown = ref(true)
 const cleanFailed = ref(false)
+const cleanupNotice = ref('')
 const actionBusy = ref(false)
 
 const detailTaskId = ref<string | null>(null)
@@ -809,11 +810,13 @@ async function confirmDeleteTask() {
     actionBusy.value = false
   }
 }
-const canCleanup = computed(() => (counts.value.unknown || 0) > 0 || (counts.value.failed || 0) > 0)
-const cleanupSelectedCount = computed(() => (cleanUnknown.value ? (counts.value.unknown || 0) : 0) + (cleanFailed.value ? (counts.value.failed || 0) : 0))
+const cleanableFailedCount = computed(() => counts.value.cleanable_failed ?? counts.value.failed ?? 0)
+const retainedFailedCount = computed(() => Math.max(0, (counts.value.failed || 0) - cleanableFailedCount.value))
+const canCleanup = computed(() => (counts.value.unknown || 0) > 0 || cleanableFailedCount.value > 0)
+const cleanupSelectedCount = computed(() => (cleanUnknown.value ? (counts.value.unknown || 0) : 0) + (cleanFailed.value ? cleanableFailedCount.value : 0))
 function openCleanupModal() {
   const u = counts.value.unknown || 0
-  const f = counts.value.failed || 0
+  const f = cleanableFailedCount.value
   cleanUnknown.value = u > 0
   cleanFailed.value = u === 0 && f > 0
   showCleanupModal.value = true
@@ -822,7 +825,14 @@ async function confirmCleanup() {
   if (actionBusy.value || (!cleanUnknown.value && !cleanFailed.value)) return
   actionBusy.value = true
   try {
-    await apiRequest({
+    const result = await apiRequest<{
+      ok?: boolean
+      recovered_count?: number
+      cleaned_unknown_count?: number
+      cleaned_failed_count?: number
+      retained_order_count?: number
+      skipped_count?: number
+    }>({
       method: 'POST',
       path: '/api/tasks/cleanup',
       body: { clean_unknown: cleanUnknown.value, clean_failed: cleanFailed.value },
@@ -830,6 +840,18 @@ async function confirmCleanup() {
       base,
     })
     showCleanupModal.value = false
+    const parts: string[] = []
+    const recovered = Number(result?.recovered_count || 0)
+    const cleanedUnknown = Number(result?.cleaned_unknown_count || 0)
+    const cleanedFailed = Number(result?.cleaned_failed_count || 0)
+    const retained = Number(result?.retained_order_count || 0)
+    const otherSkipped = Math.max(0, Number(result?.skipped_count || 0) - retained)
+    if (recovered > 0) parts.push(`追回 ${recovered} 项待核对任务`)
+    if (cleanedUnknown > 0) parts.push(`清理 ${cleanedUnknown} 项待核对/超时任务`)
+    if (cleanedFailed > 0) parts.push(`清理 ${cleanedFailed} 项失败任务`)
+    if (retained > 0) parts.push(`保留 ${retained} 项含原片或可恢复的失败订单`)
+    if (otherSkipped > 0) parts.push(`跳过 ${otherSkipped} 项未就绪任务`)
+    cleanupNotice.value = parts.length ? `清理完成：${parts.join('，')}。` : '无可清理项。'
     await load()
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '清理任务失败'
@@ -1058,6 +1080,7 @@ onBeforeUnmount(() => {
             <button v-for="item in [['orders','生成订单'],['order_failed','取件异常'],['order_mismatch','规格偏差']]" :key="item[0]" :class="{active:status===item[0]}" @click="status=item[0]">{{ item[1] }}</button>
           </div>
           <div class="market-filter-row"><button v-for="item in [['all','全部状态'],['queued','⏳ 排队中'],['running','⚡ 渲染中'],['unknown','⚠ 待核对'],['succeeded','✓ 已完成'],['failed','✕ 失败'],['cancelled','已取消']]" :key="item[0]" :class="{ active: status === item[0], 'amber-chip': item[0] === 'unknown' && (counts.unknown || 0) > 0 }" @click="status = item[0]">{{ item[1] }} <span v-if="item[0] !== 'all'">{{ counts[item[0]] || 0 }}</span></button></div>
+          <div v-if="cleanupNotice" class="cleanup-notice-banner" role="status"><span>{{ cleanupNotice }}</span><button type="button" class="button" @click="cleanupNotice = ''">关闭</button></div>
           <p v-if="loading" class="empty">正在读取任务…</p>
           <p v-else-if="error" class="empty">{{ error }} <span v-if="lastQueryAt">上次更新 {{ lastQueryAt }}</span> <button class="button" @click="load()">重试</button></p>
           <p v-else-if="!filtered.length" class="empty">暂无匹配记录，请清除筛选后重试。</p>
@@ -1143,7 +1166,7 @@ onBeforeUnmount(() => {
 
         <div v-if="pendingDelete" class="modal-backdrop" role="dialog" aria-modal="true"><div class="modal-window modal-window-sm"><div class="modal-head"><strong>删除任务</strong><button type="button" class="button" @click="pendingDelete = null">关闭</button></div><div class="dialog-body"><p>确认删除任务「{{ pendingDelete.title || pendingDelete.video_task_id }}」吗？此操作不可恢复。</p><div class="actions"><button type="button" class="button" @click="pendingDelete = null">取消</button><button type="button" class="button danger" :disabled="actionBusy" @click="confirmDeleteTask">{{ actionBusy ? '删除中…' : '确认删除' }}</button></div></div></div></div>
         <div v-if="pendingEdit" class="modal-backdrop" role="dialog" aria-modal="true"><div class="modal-window modal-window-sm"><div class="modal-head"><strong>编辑任务名称</strong><button type="button" class="button" @click="pendingEdit = null">关闭</button></div><form class="dialog-body" @submit.prevent="submitEditTitle"><div class="form-grid"><label class="full">任务名称（1–64 字）<input v-model="editTitleValue" maxlength="64" required /></label></div><div class="actions"><button type="button" class="button" @click="pendingEdit = null">取消</button><button type="submit" class="button primary" :disabled="actionBusy">{{ actionBusy ? '保存中…' : '保存名称' }}</button></div></form></div></div>
-        <div v-if="showCleanupModal" class="modal-backdrop" role="dialog" aria-modal="true"><div class="modal-window modal-window-sm"><div class="modal-head"><strong>清理任务</strong><button type="button" class="button" @click="showCleanupModal = false">关闭</button></div><div class="dialog-body"><p class="cleanup-dialog-desc">请选择需要批量统一清理的任务类别：</p><div class="cleanup-options"><label class="cleanup-check-card" :class="{ 'checked-amber': cleanUnknown }"><input v-model="cleanUnknown" type="checkbox" /><div class="cleanup-check-body"><div class="cleanup-check-top"><span class="cleanup-check-title">待核对 / 超时任务 <span class="cleanup-default-pill">默认勾选</span></span><span class="cleanup-count-badge amber">{{ counts.unknown || 0 }} 项</span></div><div class="cleanup-check-sub">先向渠道核对结果：若实际已成片则自动追回为「已完成」；若仍卡死、超时或连接断开，直接清理移除。</div></div></label><label class="cleanup-check-card" :class="{ 'checked-danger': cleanFailed }"><input v-model="cleanFailed" type="checkbox" /><div class="cleanup-check-body"><div class="cleanup-check-top"><span class="cleanup-check-title">已失败任务</span><span class="cleanup-count-badge danger">{{ counts.failed || 0 }} 项</span></div><div class="cleanup-check-sub">一并批量清理移除列表中所有「失败」的任务记录。</div></div></label></div><div class="cleanup-dialog-foot"><span class="cleanup-dialog-hint">共 {{ cleanupSelectedCount }} 项待清理</span><div class="actions"><button type="button" class="button" @click="showCleanupModal = false">取消</button><button type="button" class="button primary" :disabled="actionBusy || cleanupSelectedCount === 0" @click="confirmCleanup">{{ actionBusy ? '清理中…' : '确认清理' }}</button></div></div></div></div></div>
+        <div v-if="showCleanupModal" class="modal-backdrop" role="dialog" aria-modal="true"><div class="modal-window modal-window-sm"><div class="modal-head"><strong>清理任务</strong><button type="button" class="button" @click="showCleanupModal = false">关闭</button></div><div class="dialog-body"><p class="cleanup-dialog-desc">请选择需要批量统一清理的任务类别：</p><div class="cleanup-options"><label class="cleanup-check-card" :class="{ 'checked-amber': cleanUnknown }"><input v-model="cleanUnknown" type="checkbox" /><div class="cleanup-check-body"><div class="cleanup-check-top"><span class="cleanup-check-title">待核对 / 超时任务 <span class="cleanup-default-pill">默认勾选</span></span><span class="cleanup-count-badge amber">{{ counts.unknown || 0 }} 项</span></div><div class="cleanup-check-sub">先向渠道核对结果：若实际已成片则自动追回为「已完成」；若仍卡死、超时或连接断开，直接清理移除。</div></div></label><label class="cleanup-check-card" :class="{ 'checked-danger': cleanFailed }"><input v-model="cleanFailed" type="checkbox" /><div class="cleanup-check-body"><div class="cleanup-check-top"><span class="cleanup-check-title">已失败任务</span><span class="cleanup-count-badge danger">{{ cleanableFailedCount }} 项</span></div><div class="cleanup-check-sub">一并批量清理移除列表中无结果视频的「失败」任务记录。<template v-if="retainedFailedCount > 0">另有 {{ retainedFailedCount }} 项含原片或可恢复的失败订单受保护，不会被清理。</template></div></div></label></div><div class="cleanup-dialog-foot"><span class="cleanup-dialog-hint">共 {{ cleanupSelectedCount }} 项待清理</span><div class="actions"><button type="button" class="button" @click="showCleanupModal = false">取消</button><button type="button" class="button primary" :disabled="actionBusy || cleanupSelectedCount === 0" @click="confirmCleanup">{{ actionBusy ? '清理中…' : '确认清理' }}</button></div></div></div></div></div>
         <div v-if="previewModalImage" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="previewModalImage = null"><div class="modal-window"><div class="modal-head"><strong>{{ previewModalImage.title }}</strong><button type="button" class="button" @click="previewModalImage = null">关闭</button></div><div class="dialog-body preview-img-dialog"><img :src="previewModalImage.url" :alt="previewModalImage.title" /></div></div></div>
       </main>
     </div>
@@ -1204,6 +1227,7 @@ onBeforeUnmount(() => {
 .detail-title-line h2 { margin:0; font-size:18px }
 .detail-badges { display:flex; align-items:center; gap:8px }
 .detail-error-banner { margin:8px 0 0; padding:8px 12px; border-radius:8px; border:1px solid var(--rose,#ff8068); color:var(--rose,#ff8068); font-size:12px }
+.cleanup-notice-banner { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:0 0 12px; padding:10px 14px; border-radius:10px; border:1px solid var(--line); background:var(--studio-panel,rgba(255,255,255,0.03)); color:var(--paper,var(--ink)); font-size:13px }
 .detail-grid { display:grid; grid-template-columns:minmax(0,1.35fr) minmax(0,1fr); gap:16px }
 .detail-media-card,.detail-meta-card { padding:16px 18px }
 .detail-media-card h3,.detail-meta-card h3 { margin:0 0 12px; font-size:15px }

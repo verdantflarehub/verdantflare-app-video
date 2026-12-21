@@ -30,7 +30,7 @@ from .content_rating import ContentRatingError, ContentRatingStore, include_nsfw
 from .delivery import CALLER, authorize as delivery_authorize
 from .executor import ExecutionError
 from .resources import Resources
-from .tasks import TaskConflict, TaskNotFound, TaskRecord, TaskStore
+from .tasks import TaskConflict, TaskNotFound, TaskRecord, TaskStore, is_generation_order_retained
 from .collection import public_collection
 from . import __version__, titles
 from .project_labels import project_options
@@ -964,10 +964,12 @@ class Dashboard:
             filtered = matched
 
         now = datetime.now(UTC)
-        counts = {s: 0 for s in ("queued", "running", "succeeded", "failed", "cancelled", "unknown")}
+        counts = {s: 0 for s in ("queued", "running", "succeeded", "failed", "cancelled", "unknown", "cleanable_failed")}
         for r in filtered:
             if r.status in counts:
                 counts[r.status] += 1
+            if r.status == "failed" and not is_generation_order_retained(r):
+                counts["cleanable_failed"] += 1
             if _is_cleanup_unknown_record(r, now=now):
                 counts["unknown"] += 1
 
@@ -1444,6 +1446,7 @@ class Dashboard:
         cleaned_unknown_ids: list[str] = []
         cleaned_failed_ids: list[str] = []
         cleaned_cancelled_ids: list[str] = []
+        retained_order_ids: list[str] = []
         skipped_ids: list[str] = []
 
         if clean_unknown:
@@ -1476,6 +1479,10 @@ class Dashboard:
                     cleaned_unknown_ids.append(rec.video_task_id)
                 except TaskNotFound:
                     pass
+                except TaskConflict as exc:
+                    if str(exc) == "generation_order_retained":
+                        retained_order_ids.append(rec.video_task_id)
+                    skipped_ids.append(rec.video_task_id)
                 except Exception:
                     skipped_ids.append(rec.video_task_id)
 
@@ -1488,6 +1495,10 @@ class Dashboard:
                     cleaned_failed_ids.append(rec.video_task_id)
                 except TaskNotFound:
                     pass
+                except TaskConflict as exc:
+                    if str(exc) == "generation_order_retained":
+                        retained_order_ids.append(rec.video_task_id)
+                    skipped_ids.append(rec.video_task_id)
                 except Exception:
                     skipped_ids.append(rec.video_task_id)
 
@@ -1500,6 +1511,10 @@ class Dashboard:
                     cleaned_cancelled_ids.append(rec.video_task_id)
                 except TaskNotFound:
                     pass
+                except TaskConflict as exc:
+                    if str(exc) == "generation_order_retained":
+                        retained_order_ids.append(rec.video_task_id)
+                    skipped_ids.append(rec.video_task_id)
                 except Exception:
                     skipped_ids.append(rec.video_task_id)
 
@@ -1509,11 +1524,13 @@ class Dashboard:
             "cleaned_unknown_count": len(cleaned_unknown_ids),
             "cleaned_failed_count": len(cleaned_failed_ids),
             "cleaned_cancelled_count": len(cleaned_cancelled_ids),
+            "retained_order_count": len(retained_order_ids),
             "skipped_count": len(skipped_ids),
             "recovered_task_ids": recovered_ids,
             "cleaned_unknown_task_ids": cleaned_unknown_ids,
             "cleaned_failed_task_ids": cleaned_failed_ids,
             "cleaned_cancelled_task_ids": cleaned_cancelled_ids,
+            "retained_order_task_ids": retained_order_ids,
             "skipped_task_ids": skipped_ids,
         }
 

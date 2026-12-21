@@ -62,6 +62,45 @@ class TaskRecord(BaseModel):
     runtime_endpoint: str | None = None
 
 
+_RETAINED_FAILED_ORDER_STAGES = frozenset({
+    "media_rejected",
+    "original_only",
+    "collection_failed",
+    "inspection_incomplete",
+    "collecting",
+    "completed",
+})
+
+
+def is_generation_order_retained(record: TaskRecord) -> bool:
+    """Return True when a task's generation order must be retained against deletion.
+
+    Pure generation failures (status == 'failed' with no stored/staged original and
+    not in a recoverable/collection-failed/mismatch stage) may be deleted cleanly.
+    """
+    if not (record.order_id or (record.service == "higgsfield" and record.runtime_task_id)):
+        return False
+    if record.status != "failed":
+        return True
+    state = record.provider_state or {}
+    if (
+        record.artifact_id
+        or state.get("content_ref")
+        or state.get("produced_media")
+        or state.get("artifact_upload_id")
+    ):
+        return True
+    if record.runtime_stage in _RETAINED_FAILED_ORDER_STAGES:
+        return True
+    lifecycle = state.get("channel_lifecycle")
+    if isinstance(lifecycle, dict):
+        if lifecycle.get("generation") == "completed":
+            return True
+        if lifecycle.get("collection") in {"staged", "stored", "failed"}:
+            return True
+    return False
+
+
 _FALLBACK_LOCKS_GUARD = threading.Lock()
 _FALLBACK_TASK_LOCKS: dict[tuple[str, str, str], threading.Lock] = {}
 
@@ -371,7 +410,7 @@ class TaskStore:
             if not path.is_file():
                 raise TaskNotFound(f"Unknown task_id: {task_id}")
             latest = self.get(task_id)
-            if latest.order_id or (latest.service == "higgsfield" and latest.runtime_task_id):
+            if is_generation_order_retained(latest):
                 raise TaskConflict("generation_order_retained")
             path.unlink(missing_ok=True)
             db = getattr(self._local, "connection", None)
