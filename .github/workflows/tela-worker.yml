@@ -16,7 +16,7 @@ concurrency:
 
 env:
   SERVICE: tela-worker
-  VERSION: 0.1.22
+  VERSION: 0.1.23
 
 jobs:
   build:
