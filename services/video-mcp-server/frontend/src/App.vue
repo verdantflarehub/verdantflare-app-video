@@ -24,6 +24,8 @@ type ReferenceAsset = {
 
 type VideoOrder = {
   can_recover?: boolean
+  target_width?: number
+  correction?: {width:number; height:number; sha256:string; method:string}
   generation: string; collection: string; integrity: string; validation: string; delivery: string
   measured: {width?: number; height?: number; ratio_error_px?: number; ratio_tolerance_px?: number; sha256?: string}
   expected: {width_at_measured_height?: number; aspect_ratio?: string; resolution?: string}
@@ -92,6 +94,7 @@ const viewMode = ref<'gallery' | 'table'>('gallery')
 const tasks = ref<Task[]>([])
 const query = ref('')
 const status = ref('all')
+const lastQueryAt = ref('')
 const channel = ref('all')
 const project = ref('all')
 const channels = ref<{ id: string; label: string }[]>([])
@@ -222,7 +225,8 @@ const statusLabel = (task: Task) => {
     return `${orderStage(task.order?.generation || '')} · 可取 ${s.readable_count}/${s.output_count}` +
       (s.recovery_count ? ' · 取件异常' : s.mismatch_count ? ' · 规格偏差' : '')
   }
-  if (task.order?.delivery === 'original_only') return '原片可取 · 待验收'
+  if (task.order?.delivery === 'original_only') return '原片可取 · ' + orderStage(task.order.validation)
+  if (task.order?.can_recover) return '待恢复'
   if (task.order?.collection === 'failed') return '取件失败'
   if (task.status === 'running' && task.runtime_stage === 'submission_unknown') {
     return '提交待确认'
@@ -254,6 +258,10 @@ const queueReasonText = (task: Task) => {
 }
 const hasResultPreview = (task: Task) => task.status === 'succeeded' && Boolean(task.artifact_id || task.delivery?.final_artifact_id || (['higgsfield', 'google-flow'].includes(task.service) && task.media?.sha256))
 const thumbStatusText = (task: Task) => {
+  if (task.order?.delivery === 'original_only') return '原片已保存，可在订单详情下载。校正版单独提供。'
+  if (task.order?.collection === 'failed' || task.order?.can_recover) return '尚未取回原片，请在订单详情核对并按原单恢复。'
+  if (task.order?.collection === 'expired') return '渠道已确认原片过期'
+  if (task.order && task.status === 'failed' && task.order.generation !== 'failed') return '结果待核对，请查看订单详情。'
   if (thumbErrors.value[task.video_task_id]) return '首帧提取失败'
   if (hasResultPreview(task)) return '正在加载首帧…'
   if (task.status === 'succeeded') return '结果视频待取回'
@@ -407,6 +415,7 @@ async function load(silent = false) {
     )
     if (revision !== loadRevision) return
     tasks.value = data.tasks || []
+    lastQueryAt.value = new Date().toLocaleTimeString()
     channels.value = data.channels || []
     projects.value = data.project_options || (data.projects || []).map((id: string, i: number) => ({ id, label: `未分类 · 历史项目 ${i + 1}（名称不可用）` }))
     counts.value = data.counts || {}
@@ -519,7 +528,7 @@ async function loadTaskDetailMedia(task: Task, rev: number) {
 }
 
 async function openTaskById(taskId: string, pushNav = true) {
-  if (taskId !== detailTaskId.value) orderMessage.value = ''
+  if (taskId !== detailTaskId.value) { orderMessage.value = ''; showCorrection.value=false; correctionMethod.value='' }
   const rev = ++detailRevision
   revokeDetailMedia()
   detailTaskId.value = taskId
@@ -565,20 +574,62 @@ function closeTaskDetail(pushNav = true) {
 }
 
 const orderMessage = ref('')
-async function actOnOrder(kind: 'recover' | 'revalidate') {
+const correctionMethod = ref('')
+const showCorrection = ref(false)
+async function downloadOrder(corrected: boolean) {
+  const task = detailTask.value
+  const digest = corrected ? task?.order?.correction?.sha256 : task?.order?.measured.sha256
+  if (!task || !digest || actionBusy.value) return
+  actionBusy.value = true
+  orderMessage.value = '正在校验所选版本…'
+  try {
+    const parts: ArrayBuffer[] = []
+    let total = 1
+    for (let index = 0; index < total; index++) {
+      const chunk: {sha256:string; data_b64:string; total_chunks:number; chunk_index:number} = await apiRequest({
+        method:'POST',path:`/api/tasks/${encodeURIComponent(task.video_task_id)}/order/read`,
+        body:{version:corrected ? 'corrected' : 'original', sha256:digest, index}, token:token.value, base,
+      })
+      if (detailTaskId.value !== task.video_task_id) return
+      if (chunk.sha256 !== digest || chunk.chunk_index !== index || !Number.isSafeInteger(chunk.total_chunks) ||
+          chunk.total_chunks < 1 || (index && chunk.total_chunks !== total)) throw Error()
+      total = chunk.total_chunks
+      parts.push(Uint8Array.from(atob(chunk.data_b64), c => c.charCodeAt(0)).buffer)
+      orderMessage.value = `已读取 ${index+1}/${total} 块`
+    }
+    const blob = new Blob(parts,{type:'video/mp4'})
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer()))
+    if (Array.from(hash,x=>x.toString(16).padStart(2,'0')).join('')!==digest) throw Error()
+    if (detailTaskId.value !== task.video_task_id) return
+    const link=document.createElement('a')
+    const url=URL.createObjectURL(blob)
+    link.href=url
+    link.download=corrected?'校正版.mp4':'原片.mp4'
+    link.click()
+    setTimeout(()=>URL.revokeObjectURL(url),30000)
+    orderMessage.value='摘要校验通过，已发起下载'
+  } catch {
+    if (detailTaskId.value===task.video_task_id) orderMessage.value='所选版本不可读或校验失败，未下载。'
+  } finally { actionBusy.value=false }
+}
+
+async function actOnOrder(kind: 'recover' | 'revalidate' | 'correct') {
   const taskId = detailTaskId.value
   if (!taskId || actionBusy.value || detailLoading.value) return
   actionBusy.value = true
-  orderMessage.value = kind === 'recover' ? '正在按原单取件，不重新生成…' : '正在复验已保存的原片…'
+  orderMessage.value = kind === 'correct' ? '正在制作独立校正版…' : kind === 'recover' ? '正在按原单取件，不重新生成…' : '正在复验已保存的原片…'
   try {
     const order = await apiRequest<VideoOrder>({
       method:'POST', path:`/api/tasks/${encodeURIComponent(taskId)}/order/${kind}`,
-      body:{operation_id:crypto.randomUUID().replaceAll('-', '')}, token:token.value, base,
+      body:{operation_id:crypto.randomUUID().replaceAll('-', ''),
+        ...(kind === 'correct' ? {method:correctionMethod.value, source_sha256:detailTask.value?.order?.measured.sha256} : {})}, token:token.value, base,
     })
     if (detailTaskId.value !== taskId) return
     await openTaskById(taskId,false)
     if (detailTaskId.value !== taskId) return
-    orderMessage.value = order.collection === 'stored' ? (kind === 'recover' ? '原片已保存' : '复验已记录') :
+    showCorrection.value=false
+    correctionMethod.value=''
+    orderMessage.value = kind === 'correct' && order.correction ? '校正版已另存，原片保持不变' : order.collection === 'stored' ? (kind === 'recover' ? '原片已保存' : '复验已记录') :
       order.collection === 'expired' ? '渠道已确认原件过期' : '本次未取回，请核对订单后重试'
     void load(true)
   } catch {
@@ -903,9 +954,7 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <p class="business-muted">
-                <span>任务 ID：<code>{{ detailTask.video_task_id }}</code></span>
-                <span> · 项目：<code>{{ detailTask.project_id }}</code></span>
-                <span> · 模型：{{ modelName(detailTask) }} × {{ routeName(detailTask) }}</span>
+                <span>模型：{{ modelName(detailTask) }} × {{ routeName(detailTask) }}</span>
                 <span v-if="taskResolution(detailTask)"> · {{ taskResolution(detailTask) }}</span>
                 <span v-if="detailTask.aspect_ratio"> · {{ detailTask.aspect_ratio }}</span>
                 <span v-if="taskDuration(detailTask)"> · {{ taskDuration(detailTask) }}</span>
@@ -913,25 +962,43 @@ onBeforeUnmount(() => {
                 <span> · 耗时 {{ duration(detailTask) }}</span>
               </p>
               <p v-if="queueReasonText(detailTask)" class="card-queue-reason">阻塞原因：{{ queueReasonText(detailTask) }}</p>
+              <details class="business-muted"><summary>技术详情</summary>
+                任务 ID <code>{{ detailTask.video_task_id }}</code> · 项目 <code>{{ detailTask.project_id }}</code>
+              </details>
               <section v-if="detailTask.order" class="order-facts">
                 <h3>订单详情</h3>
                 <div v-if="detailTask.order.can_recover">
                   <button class="button" :disabled="actionBusy || detailLoading" @click="actOnOrder('recover')">按原单恢复</button>
                   仅取回已有成果，不重新生成
                 </div>
+                <div class="order-actions" v-if="detailTask.order.delivery !== 'unavailable' && detailTask.order.measured.sha256">
+                  <button class="button" :disabled="actionBusy" @click="downloadOrder(false)">下载原片</button>
+                  <button class="button" :disabled="actionBusy" @click="actOnOrder('revalidate')">复验原片</button>
+                  <button v-if="detailTask.order.target_width" class="button" :disabled="actionBusy" @click="showCorrection=true">制作校正版</button>
+                  <fieldset v-if="showCorrection && detailTask.order.target_width">
+                    <legend>另存为 {{ detailTask.order.target_width }} × {{ detailTask.order.measured.height }} · 本地处理 0 积分</legend>
+                    <label><input v-model="correctionMethod" type="radio" value="pad">两侧补黑边，保留完整画面</label>
+                    <label><input v-model="correctionMethod" type="radio" value="stretch">横向拉伸，画面比例会改变</label>
+                    <button class="button" :disabled="actionBusy || !correctionMethod" @click="actOnOrder('correct')">确认制作</button>
+                    <button class="button" :disabled="actionBusy" @click="showCorrection=false; correctionMethod=''">取消</button>
+                  </fieldset>
+                  <p v-if="detailTask.order.correction">校正版 · {{ detailTask.order.correction.method==='pad'?'补边':'拉伸' }} · {{ detailTask.order.correction.width }} × {{ detailTask.order.correction.height }} · 已验收
+                    <button class="button" :disabled="actionBusy" @click="downloadOrder(true)">下载校正版</button>
+                  </p>
+                </div>
                 <p v-if="orderMessage" role="status">{{ orderMessage }}</p>
-                <p>生成 {{ orderStage(detailTask.order.generation) }} · 取件 {{ orderStage(detailTask.order.collection) }} · 完整性 {{ orderStage(detailTask.order.integrity) }}</p>
-                <p>验收 {{ orderStage(detailTask.order.validation) }} · 交付 {{ orderStage(detailTask.order.delivery) }}</p>
-                <p>目标 {{ detailTask.order.expected.resolution || '未记录' }} {{ detailTask.order.expected.aspect_ratio }}
+                <p class="order-steps">生成 {{ orderStage(detailTask.order.generation) }} · 取件 {{ orderStage(detailTask.order.collection) }} · 完整性 {{ orderStage(detailTask.order.integrity) }}</p>
+                <p class="order-verdict">验收 {{ orderStage(detailTask.order.validation) }} · 交付 {{ orderStage(detailTask.order.delivery) }}</p>
+                <p class="order-measure">目标 {{ detailTask.order.expected.resolution || taskResolution(detailTask) || '' }} {{ detailTask.order.expected.aspect_ratio }}
                   <span v-if="detailTask.order.expected.width_at_measured_height">（按实测高度应宽 {{ detailTask.order.expected.width_at_measured_height }} px）</span>
                   · 实测 {{ detailTask.order.measured.width ?? '—' }} × {{ detailTask.order.measured.height ?? '—' }}
                   · 宽度偏差 {{ detailTask.order.measured.ratio_error_px ?? '未知' }} px · 容差 {{ detailTask.order.measured.ratio_tolerance_px ?? (detailTask.service==='higgsfield' && detailTask.model!=='grok_video_v15_lite' ? 2 : '未知') }} px</p>
-                <p>积分 · 报价 {{ detailTask.order.quoted_credits ?? '未知' }} · 上限 {{ detailTask.order.price_ceiling ?? detailTask.order.budget_limit ?? '未知' }} · 实扣 {{ detailTask.order.charged_credits ?? '未知' }} · 退款 {{ detailTask.order.refunded_credits ?? '未知' }}</p>
+                <p class="order-credits">积分 · 报价 {{ detailTask.order.quoted_credits ?? '未知' }} · 上限 {{ detailTask.order.price_ceiling ?? detailTask.order.budget_limit ?? '未知' }} · 实扣 {{ detailTask.order.charged_credits ?? '未知' }} · 退款 {{ detailTask.order.refunded_credits ?? '未知' }}</p>
                 <details v-if="detailTask.order.events.length"><summary>阶段与验收历史</summary>
                   <p v-for="(e,i) in detailTask.order.events" :key="i">{{ date(e.at) }} · {{ e.rule || e.kind }} {{ e.validation ? orderStage(e.validation) : '' }}</p>
                 </details>
               </section>
-              <p v-if="!detailTask.order && detailTask.error?.message" class="detail-error-banner">执行错误：{{ detailTask.error.message }}</p>
+              <p v-if="(!detailTask.order || detailTask.order.generation==='failed') && detailTask.error?.message" class="detail-error-banner">执行错误：{{ detailTask.error.message }}</p>
               <p v-if="detailError" class="detail-error-banner">{{ detailError }}</p>
             </div>
 
@@ -992,7 +1059,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="market-filter-row"><button v-for="item in [['all','全部状态'],['queued','⏳ 排队中'],['running','⚡ 渲染中'],['unknown','⚠ 待核对'],['succeeded','✓ 已完成'],['failed','✕ 失败'],['cancelled','已取消']]" :key="item[0]" :class="{ active: status === item[0], 'amber-chip': item[0] === 'unknown' && (counts.unknown || 0) > 0 }" @click="status = item[0]">{{ item[1] }} <span v-if="item[0] !== 'all'">{{ counts[item[0]] || 0 }}</span></button></div>
           <p v-if="loading" class="empty">正在读取任务…</p>
-          <p v-else-if="error" class="empty">{{ error }} <button class="button" @click="load()">重试</button></p>
+          <p v-else-if="error" class="empty">{{ error }} <span v-if="lastQueryAt">上次更新 {{ lastQueryAt }}</span> <button class="button" @click="load()">重试</button></p>
           <p v-else-if="!filtered.length" class="empty">暂无匹配记录，请清除筛选后重试。</p>
           <div v-else-if="viewMode === 'gallery'" class="model-results grid"><article v-for="task in filtered" :key="task.video_task_id" data-testid="task-card" class="model-card" :class="{ 'menu-open': openMenuId === task.video_task_id }" role="link" tabindex="0" :aria-label="`查看 ${task.title || '视频任务'}`" @click="openTask(task)" @keydown.enter="openTask(task)"><div class="card-thumb-wrap"><img v-if="thumbUrls[task.video_task_id]" :src="thumbUrls[task.video_task_id]" alt="生成视频首帧" class="card-thumb-img" /><span v-else class="thumb-placeholder" :class="{ 'thumb-error': thumbErrors[task.video_task_id] }"><span>{{ thumbStatusText(task) }}</span><button v-if="thumbErrors[task.video_task_id]" type="button" class="button thumb-retry-btn" @click.stop="fetchThumbnail(task, true)">重试首帧</button></span><div class="task-identity generation-identity" :title="`${modelName(task)} × ${routeName(task)}`"><strong class="identity-model">{{ modelName(task) }}</strong><span class="identity-separator" aria-hidden="true">×</span><strong class="identity-channel"><svg v-if="task.service === 'google-flow'" class="channel-logo" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect width="24" height="24" rx="6" fill="#1a73e8"/><path d="M5 15c3-7 5-7 7 0s4 6 7-1" stroke="white" stroke-width="2" stroke-linecap="round"/></svg><i v-else-if="task.presentation?.channel_icon === 'higgsfield'" class="channel-logo" aria-hidden="true" v-html="higgsfieldLogo" /><svg v-else-if="isLocalIcon(task)" class="channel-logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><svg v-else-if="isFalChannel(task)" class="channel-logo" width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#6C3AED"/><path d="M8.5 7H15.5M8.5 12H13.5M8.5 7V17" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="15.5" cy="15.5" r="1.8" fill="#4CE39A"/></svg>{{ routeName(task) }}</strong></div><span class="card-badges"><span v-if="task.content_rating === 'nsfw'" class="badge-tag badge-nsfw" data-rating="nsfw">18+</span><span class="badge-status" :class="[task.status, { draining: isDrainingQueue(task) }]">{{ statusLabel(task) }}</span></span><div class="card-times"><span>{{ date(task.created_at) }}</span><span>总耗时 {{ duration(task) }}</span></div></div><div class="card-body"><div><div class="card-title-row">{{ task.title || '视频任务' }}</div><p class="card-prompt">{{ task.service === 'world_reconstruct' ? (task.prompt || operations[task.service]) : (generation.has(task.service) ? (task.prompt || '未提供提示词') : operations[task.service] || '视频处理') }}</p><p v-if="queueReasonText(task)" class="card-queue-reason" data-testid="card-queue-reason">阻塞原因：{{ queueReasonText(task) }}</p></div><div class="card-footer"><div class="model-tags"><span v-if="task.presentation?.generation_code" class="generation-type" tabindex="0" :title="task.presentation.generation_label" :data-tooltip="task.presentation.generation_label" :aria-label="`${task.presentation.generation_code} · ${task.presentation.generation_label}`">{{ task.presentation.generation_code }}</span><span v-if="generation.has(task.service) && taskResolution(task)">{{ taskResolution(task) }}</span><span v-if="generation.has(task.service) && task.aspect_ratio">{{ task.aspect_ratio }}</span><span v-if="taskDuration(task)">{{ taskDuration(task) }}</span><span v-if="generation.has(task.service)">{{ taskFps(task) }}</span></div><div class="card-more-wrap"><button type="button" class="card-more-btn" :data-menu-toggle="task.video_task_id" aria-label="更多操作" aria-haspopup="menu" :aria-expanded="openMenuId === task.video_task_id ? 'true' : 'false'" @click.stop="toggleMenu(task)">···</button><div v-if="openMenuId === task.video_task_id" class="card-action-menu open" role="menu" :data-menu-for="task.video_task_id" @click.stop><button type="button" class="card-action-item" role="menuitem" data-task-action="edit" :data-task-id="task.video_task_id" @click.stop="editTaskTitle(task)">编辑</button><button type="button" class="card-action-item danger" role="menuitem" data-task-action="delete" :data-task-id="task.video_task_id" @click.stop="deleteTask(task)">删除</button></div></div></div></div></article></div>
           <div v-else class="task-table-wrap">
@@ -1084,6 +1151,18 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.order-facts {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 20px;margin-top:16px;padding-top:16px;border-top:1px solid #8796a538;font-size:14px;line-height:1.6}
+.order-facts>* {grid-column:1/-1;margin:0;overflow-wrap:anywhere}
+.order-facts h3 {font-size:16px;order:-4}
+.order-facts .order-steps,.order-facts .order-verdict {grid-column:auto;order:-3;padding:12px 14px;background:#8796a514;border-radius:10px}
+.order-facts .order-measure {order:-2}
+.order-facts .order-credits {order:-1;opacity:.8}
+.order-facts .order-actions,.order-facts fieldset {display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.order-facts fieldset,.order-actions p {width:100%;box-sizing:border-box;margin:0;padding:12px;border:1px solid #8796a54d;border-radius:10px}
+.order-facts fieldset label,.order-facts summary {cursor:pointer}
+.order-actions p button {margin-inline-start:12px}
+@media(max-width:760px){.order-facts {grid-template-columns:1fr}}
+
 .token-form { display:flex; gap:12px; max-width:560px; margin-top:24px }
 .token-form input { flex:1; min-width:0; border:1px solid var(--line); border-radius:8px; padding:10px 12px; background:var(--subtle); color:var(--ink) }
 .video-detail-heading { margin-bottom:16px }

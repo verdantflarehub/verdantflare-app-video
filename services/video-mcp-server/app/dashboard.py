@@ -1595,7 +1595,7 @@ class Dashboard:
                 return await run_in_threadpool(
                     self.artifact_chunk_json, request.path_params["artifact_id"], chunk_idx, request
                 )
-            elif action.endswith(("/order/recover", "/order/revalidate", "/order/original")):
+            elif action.endswith(("/order/recover", "/order/revalidate", "/order/original", "/order/read", "/order/correct")):
                 tasks_store, _, ratings_store = self._stores(request)
                 record = tasks_store.get(request.path_params["task_id"])
                 if (tasks_store is not self.executor.tasks or record.service not in {"higgsfield", "google-flow", "google", "grok", "fal"} or
@@ -1603,7 +1603,7 @@ class Dashboard:
                          tasks_store.is_record_nsfw(record, ratings_store))):
                     raise TaskNotFound("order_not_found")
                 from .native_orders import order_adapter
-                self._authorize_record_for_caller(record, require_write=request.method == "POST")
+                await run_in_threadpool(self._authorize_record_for_caller, record, require_write=request.method == "POST" and not action.endswith("/read"))
                 adapter = order_adapter(self.executor, record)
                 if action.endswith("/original"):
                     path = await run_in_threadpool(adapter.content_path, record, original=True)
@@ -1611,6 +1611,15 @@ class Dashboard:
                                         headers={"Cache-Control": "private, no-store"})
                 from .generation_orders import action as order_action
                 body = await request.json()
+                if not isinstance(body, dict):
+                    raise ValueError("invalid_order_action")
+                if action.endswith(("/correct", "/read")):
+                    from .order_delivery import correct, read_chunk
+                    if action.endswith("/correct"):
+                        result = await run_in_threadpool(correct, adapter, record.video_task_id, body)
+                    else:
+                        result = await run_in_threadpool(read_chunk, adapter, record, body, self._read_media_chunk)
+                    return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
                 if not isinstance(body, dict) or set(body) != {"operation_id"}:
                     raise ValueError("invalid_order_action")
                 value = await run_in_threadpool(order_action, adapter, record.video_task_id,
@@ -1932,7 +1941,7 @@ class Dashboard:
                 Route("/video/api/tasks/{task_id:str}/video-chunk/{chunk_index:str}", self.endpoint, methods=["GET"]),
                 *[Route(prefix + "/tasks/{task_id:str}/order/" + kind, self.endpoint,
                         methods=["GET" if kind == "original" else "POST"])
-                  for prefix in ("/api", "/video/api") for kind in ("recover", "revalidate", "original")],
+                  for prefix in ("/api", "/video/api") for kind in ("recover", "revalidate", "original", "correct", "read")],
                 Route("/api/tasks/{task_id:str}/content", self.endpoint),
                 Route("/video/api/tasks/{task_id:str}/content", self.endpoint),
                 Route("/api/tasks/{task_id:str}/result", self.endpoint, methods=["POST"]),

@@ -90,7 +90,11 @@ def snapshot(record):
     settlement = state.get("settlement")
     if not isinstance(settlement, dict):
         settlement = {}
-    return dict(order_id=record.order_id, task_id=record.video_task_id, output_id=state.get("output_id", "0"),
+    from .order_delivery import target_width
+    correction = next((e for e in reversed(record.order_events) if e.get("kind") == "correction"
+                       and e.get("source_sha256") == media.get("sha256")), None)
+    return dict(target_width=target_width(record) if delivery == "original_only" and not correction else None,
+                correction=correction, order_id=record.order_id, task_id=record.video_task_id, output_id=state.get("output_id", "0"),
                 expected=expected, measured=measured,
                 generation=facts.get("generation", "unknown"), collection=facts.get("collection", "unknown"),
                 validation=facts.get("validation", "pending"), integrity=facts.get("integrity", "unverified"),
@@ -157,10 +161,8 @@ def replayed(record, operation, expected):
     return False
 
 
-def revalidate(adapter, record, operation):
-    # content_path authorizes this exact version and rehashes the saved bytes.
-    adapter.content_path(record, original=True)
-    media, req = record.media, record.request
+def specifications_match(record, media):
+    req = record.request
     width, height, fps = media["width"], media["height"], media["frame_rate"]
     from .native_orders import NATIVE_CHANNELS
     diff = None
@@ -170,17 +172,27 @@ def revalidate(adapter, record, operation):
     if record.service in NATIVE_CHANNELS:
         passed = matches_native(record, media)
     elif record.service == "google-flow":
-        passed = (diff <= media["ratio_tolerance_px"] and
+        passed = ((diff is None or diff <= media["ratio_tolerance_px"]) and
                   abs(media["duration_ms"] - req["duration_seconds"] * 1000) <= media["duration_tolerance_ms"])
+    elif diff is None:
+        return False
     else:
         aligned = (req["model"] == "grok_video_v15_lite" and width % 16 == height % 16 == 0
                    and diff <= 8 and diff / (height * ratio) <= .01)
         minimum = 1080 if req["resolution"] == "2K" else int(req["resolution"][:-1])
         passed = ((diff <= 2 or aligned) and min(width, height) >= minimum and
                   abs(media["duration_ms"] / 1000 - req["duration_seconds"]) <= max(2 / fps, .5))
+    return passed
+
+
+def revalidate(adapter, record, operation):
+    # content_path authorizes this exact version and rehashes the saved bytes.
+    adapter.content_path(record, original=True)
+    media = record.media
+    passed = specifications_match(record, media)
     validation = "passed" if passed else "mismatch"
     receipt = event("validation", operation_id=operation, rule="video-v1", validation=validation,
-                    version_id=record.provider_state["content_ref"]["version_id"], ratio_error_px=float(diff) if diff is not None else None)
+                    version_id=record.provider_state["content_ref"]["version_id"], ratio_error_px=snapshot(record)["measured"].get("ratio_error_px"))
     return adapter.executor.tasks.update(record, media={**media, "validation": validation},
         order_events=[*record.order_events, receipt], status="succeeded" if passed else "failed",
         runtime_stage="completed" if passed else "original_only",
