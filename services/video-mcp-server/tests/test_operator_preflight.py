@@ -236,6 +236,12 @@ director:
         self.assertEqual(self.operator_requests, [])
         self.assertEqual(len(self.runtime_requests), 1)
 
+    def test_film_real_preflight_projection(self):
+        from app.film import check_preflight, FIXED
+        spec = {**self.args, **FIXED}
+        check_preflight(spec, self.preflight(**FIXED))
+        self.assert_no_production()
+
     def test_singularity_uses_same_operator_admission_without_gpu_probe(self):
         result = self.preflight(route="h3-singularity")
         self.assertFalse(result.is_error)

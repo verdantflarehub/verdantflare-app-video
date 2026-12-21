@@ -1277,6 +1277,17 @@ def artifact_import(project_id: str, source_url: str, filename: str, expected_sh
                     "download_path": artifacts.download_path(record.artifact_id)})
 
 
+@mcp.tool(name="video.production_shoot")
+@tool_errors
+def video_production_shoot(project_id: str, attempt: str, input_digest: str, action: str,
+                           preflight_digest: str = "") -> types.CallToolResult:
+    """Use the current approved project.production_apply attempt. preflight is read-only.
+    submit requires its exact preflight_digest and starts one local free H3 shot with automatic
+    project collection. status never starts work. No prompts or alternate models are accepted."""
+    from .film import start
+    return _result(start(executor, video_preflight, project_id, attempt, input_digest, action, preflight_digest))
+
+
 @mcp.tool(name="video.shot_preview")
 @tool_errors
 def video_shot_preview(shot_yaml: str, bindings: dict[str, str] | None = None) -> types.CallToolResult:
@@ -1737,7 +1748,7 @@ def video_title_update(video_task_id: str, title: str, expected_title_revision: 
         return types.CallToolResult(isError=True, content=[types.TextContent(type='text', text='title_conflict: read the latest task before editing')])
 
 
-for _name in ('video.shot_preview', 'video.shot_generate', 'video.title_update', 'video.list', 'video.rate_content', 'video.cancel'):
+for _name in ('video.production_shoot', 'video.shot_preview', 'video.shot_generate', 'video.title_update', 'video.list', 'video.rate_content', 'video.cancel'):
     _registered_tool = mcp._tool_manager.get_tool(_name)
     VIDEO_TOOLS_SCHEMA.append({'name': _name, 'description': _registered_tool.description,
                                'inputSchema': _registered_tool.parameters})
@@ -1926,6 +1937,15 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
 async def lifespan(app: Starlette):
     artifacts.ensure_ready(); tasks.ensure_ready(); ratings.ensure_ready()
     await registry.start()
+    async def film_poll():
+        from .film import sync
+        while True:
+            try:
+                await asyncio.to_thread(sync, executor)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Film reconciliation deferred (%s)", type(exc).__name__)
+            await asyncio.sleep(5)
+
     async def delivery_poll():
         while True:
             try:
@@ -1949,7 +1969,7 @@ async def lifespan(app: Starlette):
             await asyncio.sleep(20)
     async with mcp.session_manager.run():
         dashboard.recover_incomplete_submissions()
-        pollers = [asyncio.create_task(coro) for coro in (dashboard.poll(), dashboard.resources.poll_protocol(), delivery_poll(), collection_poll(), gpu_poll())]
+        pollers = [asyncio.create_task(coro) for coro in (dashboard.poll(), dashboard.resources.poll_protocol(), delivery_poll(), collection_poll(), gpu_poll(), film_poll())]
         try:
             yield
         finally:
