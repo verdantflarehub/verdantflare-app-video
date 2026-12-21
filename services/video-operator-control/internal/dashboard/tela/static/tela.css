@@ -1987,19 +1987,30 @@ body {
 #spec .primary{width:100%}
 #studio:has(.writing.full){position:relative;z-index:20}
 
-/* Studio embeds dashboards with 24px 36px 48px padding. Keep its flow
-   height intact while extending only the Tela composer into that space. */
-.operator-app:has(> #studio:not([hidden])) {
+/* Shared shell. Studio supplies 24px 36px 48px of host padding. */
+.operator-app {
   min-height: 0;
   height: calc(100dvh - 5px);
   margin: 4px 12px 1px;
+  overflow: clip;
 }
-.operator-app:has(> #studio:not([hidden])) .app-header {
+.operator-app > .app-header {
   flex: none;
+  flex-wrap: nowrap;
+  padding-inline: 0;
 }
-#studio {
+.app-title-group { min-width: 0; white-space: nowrap; }
+.page-nav { flex: none; }
+.operator-app > section:not([hidden]) {
+  min-width: 0;
+  min-height: 0;
   height: auto;
   flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.operator-app > :is(#works, #taskPage, #pageEngine) {
+  padding: 0;
 }
 html:has(.studio-embedded),
 body:has(.studio-embedded) {
@@ -2007,13 +2018,14 @@ body:has(.studio-embedded) {
   min-height: 0;
   height: calc(100dvh - 72px);
 }
-.operator-app.studio-embedded:has(> #studio:not([hidden])) {
-  position: relative;
-  top: -20px;
+body:has(.studio-embedded) { container-type: inline-size; }
+.operator-app.studio-embedded {
+  position: fixed;
+  top: 4px;
+  width: calc(100cqw + 48px);
   margin: 0 -24px;
 }
 @media (max-width: 830px) {
-  .operator-app:has(> #studio:not([hidden])) {
-    height: auto;
-  }
+  .operator-app > .app-header { overflow-x: auto; overflow-y: hidden; }
+
 }

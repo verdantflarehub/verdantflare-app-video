@@ -1,6 +1,7 @@
 const $ = (id) => document.getElementById(id);
 const host = window.$wujie?.props;
 const sdk = host?.appSDK || host?.sdk || window.AppSDK || window.__VF_APP_SDK__;
+document.querySelector(".operator-app").classList.toggle("studio-embedded", !!sdk?.app?.request);
 async function api(path, body, method = body ? "POST" : "GET") {
   if (sdk?.app?.request) {
     const r = await sdk.app.request({
@@ -1198,7 +1199,7 @@ function go(p) {
   if (p === "works" && page === "task" && worksScroll)
     requestAnimationFrame(() => worksScroll.forEach(([node,y]) => node.scrollTop = y));
   page = p;
-  $("studio").parentElement.classList.toggle("studio-embedded", p === "studio" && !!sdk?.app?.request);
+  if (p === "task") $("taskPage").scrollTop = 0;
   $("taskPage").hidden = p !== "task";
   if (p !== "task") $("taskPage").replaceChildren();
   document.querySelectorAll("video,audio").forEach(node => node.pause());
