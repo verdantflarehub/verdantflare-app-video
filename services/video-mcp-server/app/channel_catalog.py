@@ -16,6 +16,8 @@ from .channel_registry import ChannelRegistry, RegistryUnavailable
 
 def connections(executor):
     return {
+        **({'apimart': (executor.apimart.url, executor.apimart.token)}
+           if getattr(executor, 'apimart', None) and executor.apimart.url else {}),
         **({'google-flow': (executor.google_flow.url, executor.google_flow.token)}
            if getattr(executor, 'google_flow', None) and executor.google_flow.url else {}),
         'fal': (executor.fal.gateway_url, executor.fal.gateway_token),
@@ -123,7 +125,9 @@ def supported_models(executor):
     from .providers.google import MODELS as GOOGLE_MODELS
     from .providers.google_flow import MODELS as FLOW_MODELS
     from .providers.higgsfield import MODELS as HF_MODELS
-    return {'fal': {FAL_MODEL_ID: FAL_PUBLIC_MODEL, FAL_SD2_MODEL_ID: FAL_SD2_PUBLIC_MODEL,
+    from .providers.apimart import MODELS as APIMART_MODELS
+    return {'apimart': {model: model for model in APIMART_MODELS},
+            'fal': {FAL_MODEL_ID: FAL_PUBLIC_MODEL, FAL_SD2_MODEL_ID: FAL_SD2_PUBLIC_MODEL,
                     FAL_LIP_MODEL_ID: FAL_LIP_PUBLIC_MODEL},
             'grok': {model: model for model in GROK_MODELS},
             'google': {model: model for model in GOOGLE_MODELS},
@@ -148,6 +152,8 @@ def adapter_facts(executor):
         facts['higgsfield'] = {item['model']: item for item in executor.higgsfield.capabilities()}
     if getattr(executor, "google_flow", None):
         facts["google-flow"] = {item["model"]: item for item in executor.google_flow.capabilities()}
+    if getattr(executor, 'apimart', None):
+        facts['apimart'] = {item['model']: item for item in executor.apimart.capabilities()}
     return facts
 
 
@@ -264,7 +270,7 @@ def project(executor):
                 for field in ('team_profiles', 'supplier_profiles', 'billing_modes'):
                     model.setdefault(field, [])
                 adapter = facts.get(channel, {})
-                if channel in {'higgsfield', 'google-flow'}:
+                if channel in {'higgsfield', 'google-flow', 'apimart'}:
                     adapter = adapter.get(identity, {})
                 declared = declaration_profiles(cap)
                 if declared:

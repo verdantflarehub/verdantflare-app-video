@@ -8,7 +8,7 @@ from .tasks import TaskConflict
 from .providers.membership import MembershipAccess
 
 
-NATIVE_CHANNELS = {"google", "grok", "fal"}
+NATIVE_CHANNELS = {"google", "grok", "fal", "apimart"}
 
 
 def staged_path(tasks, record):
@@ -101,6 +101,8 @@ def recover(executor, record, operation):
         elif current.request.get("endpoint_profile_id") != adapter.profile:
             raise TaskConflict("channel_binding_changed")
         current = tasks.update(current, order_events=[*current.order_events, event("recover", operation_id=operation)])
+        if current.service == "apimart":
+            return adapter.orders.collect(current, operation=operation)
         if current.service == "fal":
             result = adapter.collect_original(current)
             if result.status == "succeeded" and result.collection:

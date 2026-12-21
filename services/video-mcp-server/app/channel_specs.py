@@ -11,7 +11,10 @@ from .providers.google import MAX_SOURCE_IMAGE_BYTES, MAX_SOURCE_IMAGE_PIXELS
 def reference_limits(route, model):
     mib = 1024 * 1024
     value = {'scope': 'video_adapter', 'max_total_bytes': None}
-    if route == 'fal' and model == FAL_LIP_PUBLIC_MODEL:
+    if route == 'apimart':
+        from .providers.apimart import limits
+        value.update(limits(model))
+    elif route == 'fal' and model == FAL_LIP_PUBLIC_MODEL:
         value.update(images=1, videos=0, audios=1, total=2, minimum_total=2,
             max_bytes={'images': MAX_FAL_IMAGE_BYTES, 'videos': 0, 'audios': MAX_FAL_AUDIO_BYTES},
             formats={'images': ['PNG', 'JPEG', 'WebP'], 'videos': [], 'audios': ['WAV/PCM']},
@@ -144,7 +147,13 @@ def effective_route(template, declaration, entry):
     value['channel_parameter_schema'] = channel_schema
     value['parameter_schema'] = {'type': 'object', 'properties': effective}
     value['defaults'] = {'resolution': '720p'}
-    if route == 'google-flow':
+    if route == 'apimart':
+        from .providers.apimart import MUSE
+        if model == MUSE:
+            effective['references']['properties']['documents'] = {'type': 'array', 'maxItems': 10}
+        options = {k: deepcopy(props[k]) for k in ('generate_audio', 'source_video_task_id') if k in props}
+        effective['workflow_params'] = {'type': 'object', 'properties': options, 'additionalProperties': False}
+    elif route == 'google-flow':
         from .providers.google_flow import MODEL_SPECS
         value['defaults'] = {'aspect_ratio': '16:9'}
         effective['duration_seconds']['enum'] = list(MODEL_SPECS.get(model, {}).get('durations', (4, 6, 8)))

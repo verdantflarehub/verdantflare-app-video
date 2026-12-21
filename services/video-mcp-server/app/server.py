@@ -1119,6 +1119,14 @@ def video_preflight(project_id: str, prompt: str = "",
     from .image_guides import check_route as check_image_guides, runtime_supports as supports_image_guides
     check_image_guides(image_guides, executor._service_for_route(selected), image_guidance)
     norm_post = normalize_postprocess(postprocess, selected)
+    if selected == "apimart":
+        if any(val is not None for val in (quality_profile, upscale, audio_guidance, image_guidance,
+                                            image_guides, postprocess, seed)):
+            raise ValueError("unsupported_parameter")
+        return _result(executor.apimart.orders.preflight(
+            project_id=project_id, model=model, prompt=prompt, mode=mode, duration_seconds=duration_seconds,
+            aspect_ratio=aspect_ratio, resolution=resolution, references=references, workflow_params=workflow_params,
+            channel_account_id=channel_account_id, budget_limit=budget_limit, price_ceiling=price_ceiling))
     if selected != "comfyui" and workflow_params is not None:
         raise ValueError("unsupported_parameter")
     if selected != "google-flow" and upscale is not None:
@@ -1411,7 +1419,7 @@ def video_cancel(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
     existing = t_store.get(tid)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
-    if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal"}:
+    if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal", "apimart"}:
         from .native_orders import check_actor
         check_actor(executor, existing, write=True)
     if existing.service == "comfyui":
@@ -1430,7 +1438,7 @@ def video_cancel(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
     else:
         record = executor.cancel_generation(existing) if t_store is executor.tasks else existing
     from .generation_orders import receipt
-    remote = record.service in {"higgsfield", "google-flow", "fal", "grok", "google"}
+    remote = record.service in {"higgsfield", "google-flow", "fal", "grok", "google", "apimart"}
     confirmed = record.status == "cancelled" or (
         (record.provider_state or {}).get("channel_lifecycle", {}).get("cancellation") == "confirmed")
     cancellation = ("confirmed" if confirmed else "unsupported" if remote else
@@ -1461,7 +1469,7 @@ def video_status(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
     existing = t_store.get(tid)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
-    if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal"}:
+    if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal", "apimart"}:
         from .native_orders import check_actor
         check_actor(executor, existing, write=False)
     if existing.service == 'comfyui':
@@ -1511,7 +1519,7 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
     existing = t_store.get(tid)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
-    if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal"}:
+    if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal", "apimart"}:
         from .native_orders import check_actor
         check_actor(executor, existing, write=False)
     if original:
@@ -1612,7 +1620,7 @@ def video_list(
                 continue
             if item.authority and item.authority.get("organization_id") != actor["organization_id"]:
                 continue
-            if item.order_id and item.service in {"google", "grok", "fal"} and (
+            if item.order_id and item.service in {"google", "grok", "fal", "apimart"} and (
                     not item.authority or item.authority.get("user_id") != actor["user_id"]):
                 continue
             if item.service in {"higgsfield", "google-flow"}:

@@ -216,6 +216,9 @@ class VideoExecutor:
         self.higgsfield = HiggsfieldAdapter(self)
         from .providers.google_flow import GoogleFlowAdapter
         self.google_flow = GoogleFlowAdapter(self)
+        from .providers.apimart import APIMartAdapter
+        from .providers.apimart_orders import APIMartOrders
+        self.apimart = APIMartAdapter(self.client, orders=APIMartOrders(self))
         from .providers.comfyui import ComfyUIVideoAdapter
         self.comfyui = ComfyUIVideoAdapter(self)
         from .delivery import Delivery
@@ -1480,7 +1483,7 @@ class VideoExecutor:
 
     @staticmethod
     def _service_for_route(route: str) -> str:
-        return (route if route in {"comfyui", "google-flow"} else
+        return (route if route in {"comfyui", "google-flow", "apimart"} else
                 "google" if route == "google" else "grok" if route == "grok" else "fal" if route == "fal" else
                 "h3-vdn" if route == "h3-vdn" else
                 "h3-sol" if route.startswith("h3-sol") else
@@ -1634,6 +1637,7 @@ class VideoExecutor:
                        "resolutions": ["480p", "720p"]})
         routes.extend(self.higgsfield.capabilities())
         routes.extend(self.google_flow.capabilities())
+        routes.extend(self.apimart.capabilities())
         routes.append({"route": "fal", "model": FAL_LIP_PUBLIC_MODEL,
                        "configured": self.fal.connected() and self.fal.lip_sync_declared(),
                        "readiness": "not_checked", "limit_scope": "adapter",
@@ -1648,7 +1652,7 @@ class VideoExecutor:
                 if entry.get("model"):
                     dynamic_models.append({"model": entry["model"], "routes": [channel],
                         "execution_state": entry["state"], "can_submit": entry.get("can_submit", False)})
-        external = {"fal", "grok", "google", "higgsfield", "google-flow"}
+        external = {"fal", "grok", "google", "higgsfield", "google-flow", "apimart"}
         from .channel_specs import external_routes
         route_templates = [item for item in routes if item["route"] in external]
         routes = [item for item in routes if item["route"] not in external]
@@ -1912,6 +1916,14 @@ class VideoExecutor:
             existing_hint = self.tasks.find_idempotency(project_id, idempotency_key) if explicit_route is None else None
             route = explicit_route if explicit_route is not None else (self._record_route(existing_hint) if existing_hint is not None else self.runtime_route)
             service = self._service_for_route(route)
+            if route == "apimart":
+                return self.apimart.create(project_id=project_id, idempotency_key=idempotency_key,
+                    model=model, prompt=prompt, mode=mode, duration_seconds=duration_seconds,
+                    aspect_ratio=aspect_ratio, resolution=resolution, references=references,
+                    channel_account_id=channel_account_id, budget_limit=budget_limit,
+                    price_ceiling=price_ceiling, workflow_params=workflow_params,
+                    quality_profile=quality_profile, postprocess=postprocess, audio_guidance=audio_guidance,
+                    image_guidance=image_guidance, image_guides=image_guides, upscale=upscale)
             from .singularity import check_audio_guidance, check_image_guidance
             check_audio_guidance(audio_guidance, service)
             check_image_guidance(image_guidance, service)
@@ -2592,7 +2604,7 @@ class VideoExecutor:
     def _cancel_locked(self, record, timeout_error):
         if record.status in TERMINAL_TASK_STATUS:
             return record
-        if record.service in {"higgsfield", "google-flow", "grok", "google", "fal"}:
+        if record.service in {"higgsfield", "google-flow", "grok", "google", "fal", "apimart"}:
             if record.service == "higgsfield" and not any(
                     e.get("kind") == "cancel_unsupported" for e in record.order_events):
                 from .generation_orders import event
@@ -2830,6 +2842,8 @@ class VideoExecutor:
         record = self.tasks.get(video_task_id)
         if record.service == "comfyui":
             return self.comfyui.status(record)
+        if record.service == "apimart":
+            return self.apimart.orders.status(record)
         if record.service == "google-flow":
             return self.google_flow.status(record, defer_collect=defer_collect)
         if record.service == "higgsfield":
@@ -3158,6 +3172,10 @@ class VideoExecutor:
         record = self.tasks.get(video_task_id)
         if record.service == "comfyui":
             return self.comfyui.result(record)
+        if record.service == "apimart":
+            if record.status != "succeeded":
+                raise ExecutionError("video_task_not_succeeded")
+            return record
         if record.service == "google-flow":
             return self.google_flow.result(record)
         if record.service == "higgsfield":

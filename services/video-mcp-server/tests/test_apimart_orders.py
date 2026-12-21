@@ -1,0 +1,133 @@
+"""Exercise both MCP entry points, native original handoff, and user recovery."""
+import hashlib
+import json
+import shutil
+import subprocess
+import uuid
+
+import httpx
+import pytest
+
+from app import server
+from app.artifacts import ArtifactStore
+from app.artifact_output import uuid7
+from app.executor import VideoExecutor
+from app.generation_orders import action
+from app.native_orders import order_adapter
+from app.providers.apimart import PIX, MUSE
+from app.tasks import TaskStore
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="media tools required")
+@pytest.mark.parametrize("model,fail_first", [(PIX, False), (MUSE, True)])
+def test_video_order(tmp_path, monkeypatch, model, fail_first):
+    monkeypatch.setenv("APIMART_VIDEO_CHANNEL_URL", "https://channel.example")
+    monkeypatch.setenv("APIMART_VIDEO_EXECUTION_TOKEN", "x"*40)
+    monkeypatch.setenv("VIDEO_ARTIFACT_SERVICE_URL", "https://artifact.example")
+    monkeypatch.setenv("VIDEO_ARTIFACT_SERVICE_TOKEN", "y"*40)
+    actor = {"organization_id": "org", "user_id": "user"}
+    for module in ("app.delivery", "app.providers.apimart_orders", "app.server"):
+        monkeypatch.setattr(module + ".authorize", lambda *args, **kw: actor.copy())
+    path = tmp_path / "fixture.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=1280x720:d=5:r=24",
+                    "-c:v", "libx264", "-threads", "2", str(path)], check=True)
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    version = dict(store_id=uuid7(), artifact_id=uuid7(), version_id=uuid7(), sha256=digest, size=len(raw),
+                   mime="video/mp4", organization_id="org", created_by="user")
+    receipt = dict(call_id=str(uuid.uuid4()), model=model, accepted=1, status="queued", collection="pending",
+                   estimate_usd="1", rate_version="test", settlement_usd=None)
+    seen = []
+
+    def channel(req):
+        seen.append((req.method, req.url.path))
+        assert req.headers["X-Project-Id"] == "project"
+        if req.url.path.endswith("/preflight"):
+            return httpx.Response(200, json={"model": model, "reserved": False, "estimate_usd": "1"})
+        if req.url.path == "/v1/calls":
+            value = json.loads(req.content)
+            receipt.update(task_id=value["task_id"])
+            assert executor.tasks.get(value["task_id"]).order_id
+        elif req.url.path.endswith("/result"):
+            return httpx.Response(200, content=raw)
+        elif req.url.path.endswith("/artifact-receipt"):
+            assert json.loads(req.content)["artifact_version"] == version["version_id"]
+        else:
+            recovered = req.url.path.endswith("/recover")
+            receipt.update(status="completed", sha256=digest, size=len(raw),
+                           collection="failed" if fail_first and not recovered else "saved")
+        return httpx.Response(200, json=receipt)
+
+    uploaded = []
+    def artifact(req):
+        assert req.url.host == "artifact.example"
+        if req.url.path.endswith("/generation-originals"):
+            body = json.loads(req.content)
+            version["source"] = body["upload"]["source"]
+            return httpx.Response(200, json={"upload_id": uuid7()})
+        if req.url.path.endswith("/content"):
+            if req.method == "PUT":
+                assert req.content == raw
+                uploaded.append(digest)
+            return httpx.Response(200, content=raw)
+        if "/uploads/" in req.url.path and req.method == "GET":
+            return httpx.Response(200, json={"state": "prepared"})
+        return httpx.Response(200, json=version)
+
+    client = httpx.Client
+    executor = VideoExecutor(ArtifactStore(tmp_path), TaskStore(tmp_path))
+    monkeypatch.setattr(server, "executor", executor)
+    monkeypatch.setattr(server.app.state, "tasks", executor.tasks, raising=False)
+    monkeypatch.setattr(server.app.state, "artifacts", executor.artifacts, raising=False)
+    monkeypatch.setattr(server, "_is_task_nsfw", lambda _: False)
+    monkeypatch.setattr(executor, "require_channel", lambda route, model: None)
+    monkeypatch.setattr(httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(artifact)))
+    with client(transport=httpx.MockTransport(channel)) as connection:
+        executor.apimart.client = connection
+        req = dict(project_id="project", idempotency_key="once", prompt="sky", model=model, route="apimart",
+                   references={}, duration_seconds=5, aspect_ratio="16:9", mode="text_to_video",
+                   channel_account_id="account", price_ceiling=1, budget_limit="2",
+                   workflow_params={"generate_audio": False})
+        preflight = server.video_preflight(**{k: v for k, v in req.items() if k != "idempotency_key"})
+        assert not preflight.is_error, preflight.content
+        assert preflight.structured_content["reserved"] is False
+        result = server.video_create(**req)
+        assert not result.is_error, result.content
+        created = result.structured_content
+        assert created["order"]["estimate_usd"] == "1" and created["order"]["rate_version"] == "test"
+        assert created["order"]["settlement"]["amount"] is None
+        tid = created["task_id"]
+        replay = server.video_generate(**req).structured_content
+        assert replay["order_id"] == created["order_id"] and replay["task_id"] == tid
+        assert server.video_generate(**(req | {"prompt": "changed"})).is_error
+        token = server.CALLER.set(actor)
+        try:
+            orders = server.video_list(project_id="project", view="orders").structured_content
+            assert orders["total"] == 1 and orders["orders"][0]["order_id"] == created["order_id"]
+        finally:
+            server.CALLER.reset(token)
+        assert server.video_cancel(tid).structured_content["cancellation"] == "unsupported"
+        status = server.video_status(tid).structured_content
+        if fail_first:
+            assert status["order"]["collection"] == "failed"
+            before = list(seen)
+            server.video_status(tid)
+            server.video_result(tid)
+            assert seen == before
+            adapter = order_adapter(executor, executor.tasks.get(tid))
+            operation = uuid.uuid4().hex
+            for _ in range(2):
+                status = {"order": action(adapter, tid, "recover", operation)}
+            assert sum(p.endswith("/recover") for _, p in seen) == 1
+        assert status["order"]["delivery"] == "validated", status
+        result = server.video_result(tid)
+        assert not result.is_error, result.content
+        assert result.structured_content["content_ref"]["version_id"] == version["version_id"]
+        assert server.video_result(tid, original=True).structured_content["result_kind"] == "original"
+        proof = server.video_result(tid, execution_proof_only=True)
+        assert proof.structured_content["execution_proof"]["order_id"] == created["order_id"]
+        assert uploaded == [digest] and seen.count(("POST", "/v1/calls")) == 1
+        assert sum(p.endswith("/artifact-receipt") for _, p in seen) == 1
+    executor.client.close()
+    executor.higgsfield.client.close()
+    executor.grok.download_client.close()

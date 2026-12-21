@@ -99,6 +99,8 @@ def snapshot(record):
                 generation=facts.get("generation", "unknown"), collection=facts.get("collection", "unknown"),
                 validation=facts.get("validation", "pending"), integrity=facts.get("integrity", "unverified"),
                 delivery=delivery, content_ref=ref, events=record.order_events,
+                **({"estimate_usd": state.get("estimate_usd"), "rate_version": state.get("rate_version")}
+                   if record.service == "apimart" else {}),
                 quoted_credits=state.get("quoted_credits"), price_ceiling=record.request.get("price_ceiling"),
                 budget_limit=state.get("budget_limit", record.request.get("budget_limit")),
                 settlement={k: v for k, v in settlement.items()
@@ -146,6 +148,12 @@ def matches_native(record, media):
             return (width, height) == expected and delta <= 250
     if delta > max(2000 / fps, 500 if record.service == "fal" else 250):
         return False
+    if record.service == "apimart":
+        expected_audio = req.get("workflow_params", {}).get("generate_audio", req["model"] == "muse-video-2-ext")
+        if bool(media.get("has_audio")) != expected_audio:
+            return False
+        if req.get("aspect_ratio") == "auto":
+            return True
     if record.service == "fal" and req.get("aspect_ratio") == "adaptive":
         return True
     ratio = Fraction(req["aspect_ratio"].replace(":", "/"))
@@ -166,7 +174,7 @@ def specifications_match(record, media):
     width, height, fps = media["width"], media["height"], media["frame_rate"]
     from .native_orders import NATIVE_CHANNELS
     diff = None
-    if req.get("aspect_ratio") not in {None, "adaptive"}:
+    if req.get("aspect_ratio") not in {None, "adaptive"} and not (record.service == "apimart" and req.get("aspect_ratio") == "auto"):
         ratio = Fraction(req["aspect_ratio"].replace(":", "/"))
         diff = abs(width - height * ratio)
     if record.service in NATIVE_CHANNELS:
@@ -278,14 +286,14 @@ def action(adapter, task_id, kind, operation):
 def capabilities(route):
     """Adapter features, independent of readiness or the caller's project rights."""
     name = route["route"]
-    managed = name in {"higgsfield", "google-flow", "google", "grok", "fal"}
+    managed = name in {"higgsfield", "google-flow", "google", "grok", "fal", "apimart"}
     cancel = name == "comfyui" or name == "h3" or name.startswith("h3-")
     return {"track_original_request": managed, "cancel": cancel,
             "read_original": managed, "recover_in_dashboard": managed}
 
 
 def receipt(record):
-    if record.service not in {"higgsfield", "google-flow", "google", "grok", "fal"}:
+    if record.service not in {"higgsfield", "google-flow", "google", "grok", "fal", "apimart"}:
         return {}
     return {"order_id": record.order_id, "order": snapshot(record)}
 

@@ -1,0 +1,162 @@
+"""APIMart-specific adapter. The order owner supplies authorized, versioned inputs."""
+import hashlib
+import os
+import re
+import uuid
+from urllib.parse import urlsplit
+
+import httpx
+
+PIX = "pixverse-v7"
+MUSE = "muse-video-2-ext"
+MODELS = (PIX, MUSE)
+RATIOS = ["16:9", "4:3", "3:2", "21:9", "1:1", "9:16", "3:4", "2:3", "auto"]
+ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}")
+
+
+def limits(model):
+    mib = 1024 * 1024
+    if model == PIX:
+        return dict(images=30, videos=5, audios=5, documents=0, total=40,
+                    max_bytes=dict(images=20*mib, videos=50*mib, audios=15*mib),
+                    duration_seconds={k: {"minimum": 3, "maximum": 30} for k in ("videos", "audios")},
+                    combined_duration_seconds=dict(videos=30, audios=30))
+    return dict(images=10, videos=10, audios=10, documents=10, total=10,
+                max_total_bytes=100*mib, max_bytes=dict(videos=40*mib, audios=40*mib, documents=40*mib),
+                duration_seconds={"videos": {"maximum": 120}})
+
+
+def identifier(value):
+    if not isinstance(value, str) or not ID.fullmatch(value):
+        raise ValueError("invalid_identity")
+    return value
+
+
+class APIMartAdapter:
+    def __init__(self, client, *, env=None, orders=None):
+        env = os.environ if env is None else env
+        self.client = client
+        self.orders = orders
+        self.url = env.get("APIMART_VIDEO_CHANNEL_URL", "").rstrip("/")
+        self.token = env.get("APIMART_VIDEO_EXECUTION_TOKEN", "")
+        self.profile = hashlib.sha256(self.url.encode()).hexdigest()
+        parsed = urlsplit(self.url)
+        if self.url and (parsed.scheme not in ("http", "https") or not parsed.hostname
+                         or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path):
+            raise ValueError("invalid_apimart_channel_url")
+
+    def capabilities(self):
+        for model in MODELS:
+            pix = model == PIX
+            yield dict(route="apimart", model=model, configured=bool(self.url and len(self.token) >= 32),
+                       enabled=self.orders is not None, readiness="not_checked", limit_scope="adapter",
+                       modes=["text_to_video", "frame", "reference"] + ([] if pix else [
+                           "first_last", "image_to_video", "video_to_video", "edit", "extend"]),
+                       aspect_ratios=RATIOS.copy(), resolutions=["480p", "720p", "1080p", "2k"]
+                       if pix else ["720p", "auto"], duration_seconds={"minimum": 3 if pix else 4,
+                                                                       "maximum": 60 if pix else 30})
+
+    def create(self, **request):
+        if self.orders is None:
+            raise ValueError("apimart_order_adapter_unavailable")
+        if any(request.get(k) is not None for k in ("quality_profile", "postprocess", "audio_guidance",
+                                                    "image_guidance", "image_guides", "upscale")):
+            raise ValueError("unsupported_parameter")
+        return self.orders.create(self, **request)
+
+    def prepare(self, request, resolve):
+        model = request["model"]
+        options = request.get("workflow_params")
+        if options is None:
+            options = {}
+        allowed = {"generate_audio"} | ({"source_video_task_id"} if model == MUSE else set())
+        if model not in MODELS or not isinstance(options, dict) or set(options) - allowed:
+            raise ValueError("unsupported_parameter")
+        if "source_video_task_id" in options:
+            identifier(options["source_video_task_id"])
+        params = {k: request[k] for k in ("mode", "prompt", "duration_seconds", "aspect_ratio")}
+        if request.get("resolution") is not None:
+            params["resolution"] = request["resolution"]
+        params.update(options)
+        refs = params["references"] = {}
+        raw = request["references"]
+        if not isinstance(raw, dict) or set(raw) - {"images", "audios", "videos", "documents"}:
+            raise ValueError("invalid_references")
+        for kind, items in raw.items():
+            if not isinstance(items, list) or len(items) > limits(model)[kind]:
+                raise ValueError("invalid_references")
+            refs[kind] = []
+            for item in items:
+                if not isinstance(item, dict) or set(item) - {"artifact_id", "ref_name"} or not resolve:
+                    raise ValueError("authorized_artifact_required")
+                asset = identifier(item.get("artifact_id"))
+                fixed = dict(resolve(request["project_id"], kind, asset))
+                if fixed.get("artifact_id") != asset or not fixed.get("version") or not fixed.get("url"):
+                    raise ValueError("artifact_identity_mismatch")
+                if "ref_name" in item:
+                    fixed["ref_name"] = item["ref_name"]
+                refs[kind].append(fixed)
+        return params
+
+    def headers(self, org, project):
+        if not self.url or len(self.token) < 32:
+            raise ValueError("channel_unavailable")
+        return {"Authorization": "Bearer " + self.token, "X-Caller-Id": "video-mcp",
+                "X-Organization-Id": identifier(org), "X-Project-Id": identifier(project)}
+
+    def exchange(self, org, project, path, body=None):
+        res = self.client.request("GET" if body is None else "POST", self.url + "/v1/calls" + path,
+                                  headers=self.headers(org, project), json=body, follow_redirects=False)
+        if res.status_code == 404:
+            raise LookupError("call_not_found")
+        if res.status_code in (400, 401, 403, 409, 413, 422):
+            raise ValueError("apimart_channel_rejected")
+        if res.status_code != 200:
+            raise ValueError("apimart_response_unknown")
+        result = res.json()
+        if not isinstance(result, dict) or result.get("model") not in MODELS:
+            raise ValueError("gateway_identity_mismatch")
+        if path == "/preflight":
+            if result["model"] != body["model"] or result.get("reserved") is not False:
+                raise ValueError("gateway_identity_mismatch")
+            return result
+        if not isinstance(result.get("call_id"), str) or str(uuid.UUID(result["call_id"])) != result["call_id"]:
+            raise ValueError("gateway_identity_mismatch")
+        return result
+
+    def submit(self, org, task, request, resolve=None):
+        project = request["project_id"]
+        body = dict(task_id=identifier(task), operation_id=task, model=request["model"],
+                    account_id=identifier(request["channel_account_id"]), parameters=self.prepare(request, resolve),
+                    price_ceiling=request["price_ceiling"], budget_limit=request["budget_limit"])
+        try:
+            result = self.exchange(org, project, "", body)
+        except httpx.TransportError:
+            result = self.lookup(org, project, task)
+        if result["task_id"] != task or result["model"] != request["model"]:
+            raise ValueError("gateway_identity_mismatch")
+        return result
+
+    def lookup(self, org, project, task):
+        result = self.exchange(org, project, "/by-idempotency/" + identifier(task))
+        if result["task_id"] != task:
+            raise ValueError("gateway_identity_mismatch")
+        return result
+
+    def poll(self, org, project, call):
+        result = self.exchange(org, project, "/" + str(uuid.UUID(call)))
+        if result["call_id"] != call:
+            raise ValueError("gateway_identity_mismatch")
+        return result
+
+    def original(self, org, project, receipt):
+        call = str(uuid.UUID(receipt["call_id"]))
+        res = self.client.get(self.url + "/v1/calls/" + call + "/result",
+                              headers=self.headers(org, project), follow_redirects=False)
+        if (res.status_code != 200 or len(res.content) != receipt["size"]
+                or hashlib.sha256(res.content).hexdigest() != receipt["sha256"]):
+            raise ValueError("original_unavailable")
+        return res.content
+
+    def acknowledge(self, org, project, call, proof):
+        return self.exchange(org, project, "/" + str(uuid.UUID(call)) + "/artifact-receipt", proof)
