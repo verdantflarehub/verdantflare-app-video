@@ -50,26 +50,20 @@ class CollectionTest(unittest.TestCase):
             self.collector.observe_scan(5000, 0.201)
         self.assertIn('files=5000', logs.output[0])
 
-    def test_retry_is_durable_and_does_not_regenerate(self):
+    def test_order_failure_survives_restart_without_scheduled_retry(self):
         record = self.task()
         with patch.object(self.executor.fal, 'result', side_effect=FalError('secret-signed-url')) as result, patch.object(self.executor, 'generate') as generate:
             self.collector.collect(record.video_task_id)
             failed = self.tasks.get(record.video_task_id)
-            self.assertEqual(failed.status, 'succeeded')
-            self.assertEqual(failed.collection['state'], 'retry_wait')
+            self.assertEqual(failed.status, 'failed')
+            self.assertEqual(failed.runtime_stage, 'collection_failed')
+            self.assertEqual(failed.collection['state'], 'failed')
             self.assertNotIn('secret', str(failed.collection))
             replacement = ResultCollector(self.executor)
             self.addCleanup(replacement.close)
             replacement.collect(record.video_task_id)
             self.assertEqual(result.call_count, 1)
             generate.assert_not_called()
-        self.tasks.update(failed, collection={**failed.collection, 'next_attempt_at': 0})
-        with patch.object(self.executor.fal, 'result', side_effect=self.collected):
-            replacement.collect(record.video_task_id)
-        ready = self.tasks.get(record.video_task_id)
-        self.assertEqual(ready.collection['state'], 'ready')
-        self.assertEqual(ready.collection['attempts'], 2)
-        self.assertTrue(ready.artifact_id)
 
     def test_slow_download_does_not_block_status_other_result_or_submission_lock(self):
         slow, other = self.task(), self.task()
@@ -162,8 +156,12 @@ class CollectionTest(unittest.TestCase):
             rec = self.tasks.update(rec, media={'preview_artifact_id': 'preview'})
             self.assertFalse(self.collector.eligible(rec))
 
-    def test_real_fal_adapter_retries_transport_and_commits_artifact(self):
+    def test_real_fal_adapter_waits_for_explicit_recovery_after_timeout(self):
+        from app.native_orders import recover
         rec = self.task()
+        rec = self.tasks.update(rec, authority={"organization_id": "org", "user_id": "user"},
+            provider_state={"endpoint_profile_id": self.executor.fal.profile},
+            request={"route": "fal", "duration_seconds": 10, "aspect_ratio": "16:9"})
         self.executor.fal.key = "unit-test-key"
         attempts = []
         def transport(request):
@@ -174,13 +172,16 @@ class CollectionTest(unittest.TestCase):
                     raise httpx.ReadTimeout('temporary CDN stall', request=request)
                 return httpx.Response(200, content=b'validated-video', headers={'content-type': 'video/mp4'})
             return httpx.Response(200, json={'video': {'url': 'https://v3.fal.media/files/result.mp4'}})
-        with httpx.Client(transport=httpx.MockTransport(transport)) as client, patch.object(self.executor, 'client', client), patch.object(self.executor.fal, '_probe', return_value={'duration_ms': 10000}):
+        with httpx.Client(transport=httpx.MockTransport(transport)) as client, patch.object(self.executor, 'client', client), patch.object(self.executor.fal, '_probe', return_value={'duration_ms': 10000, 'frame_rate': 24, 'width': 1280, 'height': 720}):
             self.collector.collect(rec.video_task_id)
             rec = self.tasks.get(rec.video_task_id)
-            self.assertEqual(rec.collection['state'], 'retry_wait')
-            self.tasks.update(rec, collection={**rec.collection, 'next_attempt_at': 0})
+            self.assertEqual(rec.collection['state'], 'failed')
             self.collector.collect(rec.video_task_id)
-        rec = self.tasks.get(rec.video_task_id)
+            self.assertEqual(len(attempts), 1)
+            with patch("app.delivery.authorize", return_value=rec.authority):
+                rec = recover(self.executor, rec, "a"*32)
+                self.assertEqual(recover(self.executor, rec, "a"*32), rec)
+        self.assertEqual(rec.status, 'succeeded')
         self.assertEqual(rec.collection['state'], 'ready')
         artifact = self.executor.artifacts.get(rec.artifact_id, 'demo')
         self.assertEqual(self.executor.artifacts.content_path(artifact).read_bytes(), b'validated-video')

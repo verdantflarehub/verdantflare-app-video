@@ -268,6 +268,11 @@ class GrokChannelRouteTest(unittest.TestCase):
                 self.assertEqual(observed.error['code'], 'provider_unavailable')
                 self.assertIs(observed.error['accepted'], True if accepted else False)
                 self.assertEqual(observed.runtime_task_id, call_id)
+                if failure_at == "result":
+                    self.assertEqual(observed.runtime_stage, "collection_failed")
+                    with patch.object(ex.grok, "_channel_collect") as collect:
+                        self.assertEqual(ex.status(task.video_task_id).status, "failed")
+                        collect.assert_not_called()
 
 
 class GoogleChannelRouteTest(unittest.TestCase):

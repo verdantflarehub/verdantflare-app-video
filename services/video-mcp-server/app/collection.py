@@ -160,6 +160,11 @@ class ResultCollector:
                 current = self.reconcile_cached(self.tasks.get(task_id))
                 if (current.collection or {}).get("state") == "ready":
                     return
+                if current.order_id and current.service == "fal":
+                    state.update(state="failed", next_attempt_at=0, last_error="result_collection_failed")
+                    self.tasks.update(current, collection=state, status="failed", runtime_stage="collection_failed",
+                                      error=current.error or {"code": "result_collection_failed"})
+                    return
                 # Never persist exception text: provider URLs may contain credentials.
                 delay = min(300, 5 * 2 ** min(attempts - 1, 6))
                 state.update(state="retry_wait", next_attempt_at=time.time() + delay,

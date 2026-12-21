@@ -54,6 +54,20 @@ def snapshot(record):
                      charged_credits=state.get("actual_credits"))
         if record.runtime_stage in {"collecting", "collection_failed"}:
             facts["generation"] = "completed"
+    if record.service in {"google", "grok", "fal"}:
+        if record.runtime_stage in {"submission_unknown", "submitting"}:
+            facts["acceptance"] = "unknown"
+        elif (record.error or {}).get("accepted") is False:
+            facts["acceptance"] = "rejected"
+        elif record.runtime_task_id:
+            facts["acceptance"] = "accepted"
+        if record.runtime_stage in {"collecting", "collection_failed", "original_only", "completed"} or record.status == "succeeded":
+            facts.update(generation="completed", collection="pending")
+        if state.get("produced_media"):
+            facts.update(collection="staged", validation=media.get("validation", "pending"),
+                         integrity=media.get("integrity", "unverified"))
+        if record.runtime_stage == "remote_pending":
+            facts["generation"] = "pending"
     if stored:
         facts.update(collection="stored", generation="completed",
                      validation=media.get("validation", "passed"), integrity=media.get("integrity", "passed"))
@@ -73,12 +87,18 @@ def snapshot(record):
             measured.setdefault("ratio_error_px", float(abs(media["width"] - width)))
         except (ValueError, ZeroDivisionError, TypeError):
             pass
+    settlement = state.get("settlement")
+    if not isinstance(settlement, dict):
+        settlement = {}
     return dict(order_id=record.order_id, task_id=record.video_task_id, output_id=state.get("output_id", "0"),
                 expected=expected, measured=measured,
                 generation=facts.get("generation", "unknown"), collection=facts.get("collection", "unknown"),
                 validation=facts.get("validation", "pending"), integrity=facts.get("integrity", "unverified"),
                 delivery=delivery, content_ref=ref, events=record.order_events,
                 quoted_credits=state.get("quoted_credits"), price_ceiling=record.request.get("price_ceiling"),
+                budget_limit=state.get("budget_limit", record.request.get("budget_limit")),
+                settlement={k: v for k, v in settlement.items()
+                            if k in {"amount", "source", "unit"}},
                 charged_credits=facts.get("charged_credits"), refunded_credits=facts.get("refunded_credits"),
                 cancellation=facts.get("cancellation", "unknown"), acceptance=facts.get("acceptance", "unknown"))
 
@@ -110,27 +130,57 @@ def observe(tasks, record, data):
                         order_events=[*record.order_events, event("channel", **facts)])
 
 
+def matches_native(record, media):
+    req = record.request
+    width, height, fps = media["width"], media["height"], media["frame_rate"]
+    duration = req.get("source_audio_duration_seconds", req["duration_seconds"])
+    delta = abs(media["duration_ms"] - duration * 1000)
+    if record.service == "google":
+        from .providers.google import DEFAULT_MODEL, LEGACY_OMNI_MODELS
+        if req["model"] in {DEFAULT_MODEL, *LEGACY_OMNI_MODELS}:
+            expected = (720, 1280) if req["aspect_ratio"] == "9:16" else (1280, 720)
+            return (width, height) == expected and delta <= 250
+    if delta > max(2000 / fps, 500 if record.service == "fal" else 250):
+        return False
+    if record.service == "fal" and req.get("aspect_ratio") == "adaptive":
+        return True
+    ratio = Fraction(req["aspect_ratio"].replace(":", "/"))
+    return abs(width - height * ratio) <= 2
+
+
+def replayed(record, operation, expected):
+    for prior in record.order_events:
+        if prior.get("operation_id") == operation:
+            if prior["kind"] != expected:
+                raise TaskConflict("operation_conflict")
+            return True
+    return False
+
+
 def revalidate(adapter, record, operation):
     # content_path authorizes this exact version and rehashes the saved bytes.
     adapter.content_path(record, original=True)
     media, req = record.media, record.request
     width, height, fps = media["width"], media["height"], media["frame_rate"]
-    ratio = Fraction(req["aspect_ratio"].replace(":", "/"))
-    diff = abs(width - height * ratio)
-    aligned = (req["model"] == "grok_video_v15_lite" and width % 16 == height % 16 == 0
-               and diff <= 8 and diff / (height * ratio) <= .01)
-    if record.service == "google-flow":
-        minimum = 1
-    else:
-        minimum = 1080 if req["resolution"] == "2K" else int(req["resolution"][:-1])
-    passed = ((diff <= 2 or aligned) and min(width, height) >= minimum and
-              abs(media["duration_ms"] / 1000 - req["duration_seconds"]) <= max(2 / fps, .5))
-    if record.service == "google-flow":
+    from .native_orders import NATIVE_CHANNELS
+    diff = None
+    if req.get("aspect_ratio") not in {None, "adaptive"}:
+        ratio = Fraction(req["aspect_ratio"].replace(":", "/"))
+        diff = abs(width - height * ratio)
+    if record.service in NATIVE_CHANNELS:
+        passed = matches_native(record, media)
+    elif record.service == "google-flow":
         passed = (diff <= media["ratio_tolerance_px"] and
                   abs(media["duration_ms"] - req["duration_seconds"] * 1000) <= media["duration_tolerance_ms"])
+    else:
+        aligned = (req["model"] == "grok_video_v15_lite" and width % 16 == height % 16 == 0
+                   and diff <= 8 and diff / (height * ratio) <= .01)
+        minimum = 1080 if req["resolution"] == "2K" else int(req["resolution"][:-1])
+        passed = ((diff <= 2 or aligned) and min(width, height) >= minimum and
+                  abs(media["duration_ms"] / 1000 - req["duration_seconds"]) <= max(2 / fps, .5))
     validation = "passed" if passed else "mismatch"
     receipt = event("validation", operation_id=operation, rule="video-v1", validation=validation,
-                    version_id=record.provider_state["content_ref"]["version_id"], ratio_error_px=float(diff))
+                    version_id=record.provider_state["content_ref"]["version_id"], ratio_error_px=float(diff) if diff is not None else None)
     return adapter.executor.tasks.update(record, media={**media, "validation": validation},
         order_events=[*record.order_events, receipt], status="succeeded" if passed else "failed",
         runtime_stage="completed" if passed else "original_only",
@@ -141,6 +191,21 @@ def action(adapter, task_id, kind, operation):
     if kind not in {"recover", "revalidate"} or not isinstance(operation, str) or not re.fullmatch("[0-9a-f]{32}", operation):
         raise ValueError("invalid_order_action")
     tasks = adapter.executor.tasks
+    from .native_orders import NativeOrderAccess, check_actor, recover
+    if isinstance(adapter, NativeOrderAccess):
+        record = tasks.get(task_id)
+        if record.service != adapter.route:
+            raise PermissionError("order_scope_mismatch")
+        if kind == "recover":
+            return snapshot(recover(adapter.executor, record, operation))
+        check_actor(adapter.executor, record, write=True)
+        with tasks.task_lock(task_id):
+            record = tasks.get(task_id)
+            if replayed(record, operation, "validation"):
+                return snapshot(record)
+            if not (record.provider_state or {}).get("content_ref"):
+                raise TaskConflict("original_not_ready")
+            return snapshot(revalidate(adapter, record, operation))
     with tasks.task_lock(task_id):
         record = tasks.get(task_id)
         actor = adapter.authorize_record(record)
@@ -148,11 +213,8 @@ def action(adapter, task_id, kind, operation):
                 or record.request.get("gateway_profile") != adapter.profile
                 or (record.service == "higgsfield" and record.request.get("binding_id") != adapter.binding)):
             raise PermissionError("order_scope_mismatch")
-        for prior in record.order_events:
-            if prior.get("operation_id") == operation:
-                if prior["kind"] != ("recover" if kind == "recover" else "validation"):
-                    raise TaskConflict("operation_conflict")
-                return snapshot(record)
+        if replayed(record, operation, "recover" if kind == "recover" else "validation"):
+            return snapshot(record)
         if kind == "revalidate":
             if not (record.provider_state or {}).get("content_ref"):
                 raise TaskConflict("original_not_ready")
@@ -204,14 +266,14 @@ def action(adapter, task_id, kind, operation):
 def capabilities(route):
     """Adapter features, independent of readiness or the caller's project rights."""
     name = route["route"]
-    hf = name in {"higgsfield", "google-flow"}
+    managed = name in {"higgsfield", "google-flow", "google", "grok", "fal"}
     cancel = name == "comfyui" or name == "h3" or name.startswith("h3-")
-    return {"track_original_request": hf, "cancel": cancel,
-            "read_original": hf, "recover_in_dashboard": hf}
+    return {"track_original_request": managed, "cancel": cancel,
+            "read_original": managed, "recover_in_dashboard": managed}
 
 
 def receipt(record):
-    if record.service not in {"higgsfield", "google-flow"}:
+    if record.service not in {"higgsfield", "google-flow", "google", "grok", "fal"}:
         return {}
     return {"order_id": record.order_id, "order": snapshot(record)}
 

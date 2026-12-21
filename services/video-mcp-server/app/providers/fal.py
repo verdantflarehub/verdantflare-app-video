@@ -20,7 +20,9 @@ from urllib.parse import urlsplit
 import httpx
 from PIL import Image
 
-from ..artifacts import MAX_ARTIFACT_BYTES, ArtifactError
+from ..artifacts import MAX_ARTIFACT_BYTES, ArtifactError, ArtifactNotFound
+from ..generation_orders import matches_native
+from ..native_orders import finish_download, has_download, staged_path, transfer
 from ..channel_errors import ChannelError, channel_error, check_response
 from ..tasks import TaskConflict, TaskRecord
 
@@ -58,6 +60,7 @@ class FalAdapter:
         self.base_url = self._origin(
             os.environ.get("FAL_QUEUE_BASE_URL", "https://queue.fal.run")
         )
+        self.profile = hashlib.sha256((self.gateway_url or self.base_url).encode()).hexdigest()
         self.model_id = FAL_MODEL_ID
         self.runtime_version = FAL_CHANNEL_RUNTIME_VERSION
         self.resolution = FAL_RESOLUTION
@@ -420,6 +423,7 @@ class FalAdapter:
         channel_account_id: str | None = None,
         budget_limit: str | None = None,
         resolution: str | None = None,
+        identity=None,
     ) -> tuple[dict, str]:
         request, digest = self.normalize(
             project_id=project_id,
@@ -457,6 +461,8 @@ class FalAdapter:
         if self.gateway_url and self.gateway_token:
             from ..delivery import authorize
             actor = authorize(self.executor.client, project_id)
+            if identity is not None:
+                identity.update(actor)
             request["organization_id"] = actor["organization_id"]
             canonical = json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             digest = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
@@ -514,11 +520,18 @@ class FalAdapter:
 
     def generate(self, *, project_id, idempotency_key, model, prompt, duration_seconds, aspect_ratio,
                  references, channel_account_id=None, budget_limit=None, resolution=None) -> TaskRecord:
-        request, digest = self._normalize_request(project_id=project_id, model=model, prompt=prompt,
+        identity = {}
+        request, digest = self._normalize_request(identity=identity, project_id=project_id, model=model, prompt=prompt,
             duration_seconds=duration_seconds, aspect_ratio=aspect_ratio, references=references,
             channel_account_id=channel_account_id, budget_limit=budget_limit, resolution=resolution)
+        if not identity and os.getenv("VIDEO_PROJECT_SERVICE_URL"):
+            from ..delivery import authorize
+            identity.update(authorize(self.executor.client, project_id))
         existing = self.executor.tasks.find_idempotency(project_id, idempotency_key)
         if existing:
+            if existing.authority and any(existing.authority.get(k) != identity.get(k)
+                                          for k in ("organization_id", "user_id")):
+                raise TaskConflict("idempotency_conflict")
             if existing.input_digest != digest:
                 raise TaskConflict("idempotency key already exists with different input")
             return existing
@@ -532,6 +545,8 @@ class FalAdapter:
             input_digest=digest,
             request=request,
             runtime_task_id="",
+            authority=identity or None,
+            provider_state={"endpoint_profile_id": self.profile},
             status="queued",
         )
         record = self.executor.tasks.update(
@@ -558,6 +573,7 @@ class FalAdapter:
                     "source_integrity_failed", "a fal reference artifact could not be read safely"
                 ),
             )
+        record = self.executor.tasks.update(record, runtime_stage="submission_unknown")
         try:
             response = self.executor.client.post(
                 self.gateway_url + "/v1/calls",
@@ -631,8 +647,12 @@ class FalAdapter:
             return self.executor.tasks.update(record, runtime_task_id=request_id, status='queued', runtime_stage='submission_unknown',
                 error=self._channel_error(data, fallback='submission_unknown'))
         return self.executor.tasks.update(record, runtime_task_id=request_id,
+            runtime_stage="completed" if gateway_state == "completed" else "remote_pending",
             status='succeeded' if gateway_state == 'completed' else 'running' if gateway_state == 'in_progress' else 'queued',
             dispatched_at=datetime.now(UTC).isoformat())
+
+    def bound(self, record):
+        return (record.provider_state or {}).get("endpoint_profile_id") == self.profile
 
     def status(self, record: TaskRecord) -> TaskRecord:
         if record.status in {"succeeded", "failed", "cancelled"}:
@@ -650,6 +670,8 @@ class FalAdapter:
                         error=self._safe_error('submission_unconfirmed', 'original operation is not yet recoverable; do not resubmit'))
                 check_response(response, 'fal', accepted=True if record.runtime_task_id else None)
                 data = response.json()
+                if record.runtime_task_id and data.get("call_id", record.runtime_task_id) != record.runtime_task_id:
+                    raise ValueError("invalid_call_id")
                 if self._channel_record(record) and not record.runtime_task_id:
                     call_id = data['call_id']
                     if not isinstance(call_id, str) or not FAL_REQUEST_ID_PATTERN.fullmatch(call_id):
@@ -841,6 +863,8 @@ class FalAdapter:
                     timeout=60,
                 )
                 data = json.loads(probe.stdout)
+                subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-i", str(temp), "-f", "null", "-"],
+                               check=True, capture_output=True, timeout=180)
             except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
                 raise FalError("result_integrity_failed") from error
         video = next((stream for stream in data.get("streams", []) if stream.get("codec_type") == "video"), None)
@@ -867,11 +891,19 @@ class FalAdapter:
         }
 
     def result(self, record: TaskRecord) -> TaskRecord:
-        record = self.status(record)
-        if record.status != "succeeded":
-            raise FalError("video_task_not_succeeded")
-        if record.artifact_id:
-            return record
+        tasks = self.executor.tasks
+        with tasks.task_lock(record.video_task_id):
+            record = self.status(tasks.get(record.video_task_id))
+            if record.status != "succeeded":
+                raise FalError("video_task_not_succeeded")
+            if record.artifact_id and (not record.order_id or (record.provider_state or {}).get("produced_media")):
+                return record
+            result = self.collect_original(record)
+            if result.status != "succeeded":
+                raise FalError((result.error or {}).get("code", "result_collection_failed"))
+            return result
+
+    def _download_original(self, record):
         try:
             if self._gateway_record(record):
                 response = self.executor.client.get(
@@ -892,13 +924,45 @@ class FalAdapter:
                 raise ValueError
         except (ValueError, KeyError, TypeError) as error:
             raise FalError("result_integrity_failed") from error
-        payload = self._download(video_url)
-        media = self._probe(payload)
-        artifact = self.executor.artifacts.create_from_chunks(
-            project_id=record.project_id,
-            operation="video.result",
-            filename=f"{record.video_task_id}.mp4",
-            media_type="video/mp4",
-            chunks=(payload,),
-        )
-        return self.executor.tasks.update(record, artifact_id=artifact.artifact_id, media=media)
+        return self._download(video_url)
+
+    def collect_original(self, record):
+        tasks = self.executor.tasks
+        try:
+            if (record.provider_state or {}).get("endpoint_profile_id") and not self.bound(record):
+                raise FalError("provider_configuration_changed")
+            path = staged_path(tasks, record)
+            if not has_download(tasks, record):
+                payload = self._download_original(record)
+                pending = path.with_suffix(".part")
+                if pending.is_symlink():
+                    raise FalError("result_integrity_failed")
+                with pending.open("wb") as out:
+                    out.write(payload)
+                    out.flush()
+                    os.fsync(out.fileno())
+                record = finish_download(tasks, record, pending, hashlib.sha256(payload).hexdigest())
+            else:
+                payload = path.read_bytes()
+            digest = record.provider_state["result_sha256"]
+            if hashlib.sha256(payload).hexdigest() != digest:
+                raise FalError("result_integrity_failed")
+            media = self._probe(payload)
+            if not matches_native(record, media):
+                return transfer(tasks, record, media, mismatch=True)
+            artifact_id = "art_" + hashlib.sha256(record.video_task_id.encode()).hexdigest()[:32]
+            try:
+                artifact = self.executor.artifacts.get(artifact_id, record.project_id)
+                if artifact.sha256 != digest:
+                    raise FalError("result_integrity_failed")
+            except ArtifactNotFound:
+                artifact = self.executor.artifacts.create_from_chunks(
+                    project_id=record.project_id, operation="video.result", artifact_id=artifact_id,
+                    filename=f"{record.video_task_id}.mp4", media_type="video/mp4",
+                    chunks=(payload,), expected_sha256=digest)
+            record = tasks.update(record, artifact_id=artifact.artifact_id)
+            return transfer(tasks, record, media)
+        except (FalError, httpx.HTTPError, OSError, TypeError, ValueError, KeyError, ArtifactError) as exc:
+            code = str(exc) if isinstance(exc, FalError) else "result_collection_failed"
+            return tasks.update(tasks.get(record.video_task_id), status="failed", runtime_stage="collection_failed",
+                                error=self._safe_error(code, "Original collection failed"))

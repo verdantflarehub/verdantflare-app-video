@@ -142,7 +142,8 @@ class HiggsfieldTest(unittest.TestCase):
         hf = capabilities(self.executor.higgsfield.capabilities()[0])
         self.assertTrue(hf["track_original_request"] and hf["read_original"] and hf["recover_in_dashboard"])
         self.assertFalse(hf["cancel"])
-        self.assertFalse(capabilities({"route": "fal"})["recover_in_dashboard"])
+        self.assertTrue(capabilities({"route": "fal"})["recover_in_dashboard"])
+        self.assertFalse(capabilities({"route": "comfyui"})["recover_in_dashboard"])
         self.assertEqual(self.calls, [])
         args = dict(project_id=PROJECT, idempotency_key="attempt", route="higgsfield",
                     model="grok_video_v15_lite", prompt="paper boat", duration_seconds=2,

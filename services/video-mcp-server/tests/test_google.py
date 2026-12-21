@@ -96,6 +96,64 @@ class GoogleVideoTest(unittest.TestCase):
         self.assertEqual(self.generate().video_task_id, task.video_task_id)
         self.assertEqual(sum(r.url.path == '/v1/calls' for r in self.requests), 1)
 
+    def test_recover_only_upload_then_download_mismatch_and_revalidate(self):
+        from app.artifact_output import uuid7
+        from app.generation_orders import action, snapshot
+        from app.native_orders import order_adapter
+        self.executor.google = self.adapter
+        self.executor.grok.probe = lambda path: dict(width=1276, height=720, duration_ms=5000, frame_rate=24)
+        task = self.generate()
+        access = order_adapter(self.executor, task)
+        version = dict(store_id=uuid7(), artifact_id=uuid7(), version_id=uuid7(),
+                       organization_id="org", created_by="user")
+        upload_id = uuid7()
+        prepared = []
+        puts = []
+
+        def station(request):
+            if request.url.path.endswith("/generation-originals"):
+                body = json.loads(request.content)
+                prepared.append(body)
+                version.update(body["upload"])
+                return httpx.Response(200, json={"upload_id": upload_id})
+            if request.url.path.endswith(upload_id):
+                return httpx.Response(200, json={"state": "prepared"})
+            if request.method == "PUT":
+                puts.append(request.read())
+                raise httpx.ReadTimeout("lost receipt", request=request)
+            return httpx.Response(200, json=version)
+
+        client = httpx.Client
+        with patch.dict("os.environ", VIDEO_ARTIFACT_SERVICE_URL="https://station",
+                        VIDEO_ARTIFACT_SERVICE_TOKEN="t"*40), patch(
+                "app.artifact_output.httpx.Client", side_effect=lambda **kw: client(transport=httpx.MockTransport(station))):
+            failed = self.poll(task)
+            self.assertEqual(snapshot(failed)["collection"], "failed")
+            self.assertEqual(self.adapter.status(failed).status, "failed")
+            with patch.object(self.adapter, "profile", "different"), self.assertRaises(TaskConflict):
+                action(access, task.video_task_id, "recover", "a"*32)
+            result = action(access, task.video_task_id, "recover", "a"*32)
+            self.assertEqual(result["delivery"], "original_only")
+            self.assertIsNone(result["charged_credits"])
+            self.assertEqual(result, action(access, task.video_task_id, "recover", "a"*32))
+            with self.assertRaises(TaskConflict):
+                action(access, task.video_task_id, "revalidate", "a"*32)
+            current = self.executor.tasks.get(task.video_task_id)
+            with self.assertRaises(ValueError):
+                access.content_path(current)
+            self.assertEqual(access.content_path(current, original=True).read_bytes(), b"google-video-test")
+            checked = action(access, task.video_task_id, "revalidate", "b"*32)
+            self.assertEqual(checked["validation"], "mismatch")
+            self.assertEqual(checked["content_ref"], result["content_ref"])
+            version["organization_id"] = "another"
+            with self.assertRaises(ValueError):
+                access.content_path(current, original=True)
+        self.assertEqual(len(prepared), 1)
+        self.assertEqual(version["source"]["run_id"], task.order_id)
+        self.assertEqual(puts, [b"google-video-test"])
+        self.assertEqual(sum(r.url.path.endswith("/result") for r in self.requests), 1)
+        self.assertEqual(sum(r.url.path == "/v1/calls" for r in self.requests), 1)
+
     def test_preflight_uses_same_payload_and_does_not_create_task(self):
         request, _ = self.adapter.normalize(**self.inputs())
         result = self.adapter.preflight(request, budget_limit='0')
@@ -138,7 +196,8 @@ class GoogleVideoTest(unittest.TestCase):
         self.executor.require_channel.side_effect = ChannelError('channel_unavailable', source='google')
         count = len(self.requests)
         self.assertEqual(self.generate().video_task_id, task.video_task_id)
-        self.assertEqual(len(self.requests), count)
+        self.assertEqual([r.url.path for r in self.requests[count:]], ["/internal/v1/project/open"])
+        count = len(self.requests)
         with self.assertRaises(ChannelError):
             self.adapter.generate(idempotency_key='two', **self.inputs())
         self.assertEqual(len(self.requests), count)
@@ -167,8 +226,9 @@ class GoogleVideoTest(unittest.TestCase):
         old = self.executor.tasks.update(old, service='google', runtime_route='google', runtime_stage='remote_pending',
             provider_state={'organization_id': 'org', 'budget_limit': '2'})
         self.assertEqual(self.adapter.generate(idempotency_key='old', **old_inputs).video_task_id, old.video_task_id)
+        self.executor.grok.probe = lambda path: dict(duration_ms=4000, width=1280, height=720, frame_rate=24)
         self.assertEqual(self.poll(old).status, 'succeeded')
-        self.assertFalse(any(r.method == 'POST' for r in self.requests))
+        self.assertFalse(any(r.method == "POST" and r.url.host != "project" for r in self.requests))
 
     def test_safe_provider_error_and_unknown_status_survive_projection(self):
         task = self.generate()
@@ -199,7 +259,7 @@ class GoogleVideoTest(unittest.TestCase):
 
     def test_wrong_actual_duration_does_not_become_success(self):
         task = self.generate()
-        self.executor.grok.probe = lambda path: {'duration_ms': 4000, 'width': 1280, 'height': 720}
+        self.executor.grok.probe = lambda path: {'duration_ms': 4000, 'width': 1280, 'height': 720, 'frame_rate': 24}
         failed = self.poll(task)
         self.assertEqual(failed.status, 'failed')
         self.assertEqual(failed.error['code'], 'media_contract_mismatch')

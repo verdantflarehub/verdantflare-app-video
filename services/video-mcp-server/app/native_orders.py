@@ -1,0 +1,147 @@
+"""Custody of native provider bytes and transfer to the fixed Artifact version."""
+import hashlib
+import os
+
+from .artifact_output import publish
+from .generation_orders import event, replayed
+from .tasks import TaskConflict
+from .providers.membership import MembershipAccess
+
+
+NATIVE_CHANNELS = {"google", "grok", "fal"}
+
+
+def staged_path(tasks, record):
+    if record.service not in NATIVE_CHANNELS:
+        raise ValueError("invalid_original_provider")
+    path = tasks.root / (record.video_task_id + "." + record.service + ".mp4")
+    if path.is_symlink():
+        raise ValueError("invalid_original_path")
+    return path
+
+
+def finish_download(tasks, record, pending, digest):
+    """Persist the transfer fingerprint before releasing the temporary name."""
+    path = staged_path(tasks, record)
+    if path.exists() or pending.is_symlink() or not pending.stat().st_size:
+        raise ValueError("original_conflict")
+    state = dict(record.provider_state or {})
+    if state.get("result_sha256", digest) != digest:
+        raise ValueError("original_conflict")
+    state.update(result_sha256=digest, original_size=pending.stat().st_size)
+    current = tasks.update(record, provider_state=state)
+    os.replace(pending, path)
+    return current
+
+
+def has_download(tasks, record):
+    path = staged_path(tasks, record)
+    state = record.provider_state or {}
+    pending = path.with_suffix(".part")
+    if pending.is_symlink():
+        raise ValueError("invalid_original_path")
+    if not path.exists() and state.get("result_sha256") and pending.is_file() and not pending.is_symlink():
+        with pending.open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() == state["result_sha256"]:
+                os.replace(pending, path)
+    if path.exists() and not state.get("result_sha256"):
+        raise ValueError("unverified_local_original")
+    return path.exists()
+
+
+def transfer(tasks, record, measured, *, mismatch=False):
+    """Leave the verified transfer copy in place, including during a Station outage."""
+    path = staged_path(tasks, record)
+    state = dict(record.provider_state or {})
+    media = {**measured, "mime": "video/mp4", "sha256": state["result_sha256"],
+             "size": path.stat().st_size, "integrity": "passed",
+             "validation": "mismatch" if mismatch else "passed"}
+    state.update(produced_media=media, next_poll_at=0)
+    current = tasks.update(record, provider_state=state, media=media, runtime_stage="collecting")
+    if os.environ.get("VIDEO_ARTIFACT_SERVICE_URL") or os.environ.get("VIDEO_ARTIFACT_SERVICE_TOKEN"):
+        if not current.authority:
+            raise ValueError("missing_original_authority")
+        return publish(tasks, current, path, media)
+    # Standalone installations have no central version. Preserve their local artifact
+    # result contract but never advertise a staged file as a committed ContentRef.
+    receipt = event("validation", rule=record.service+"-v1", validation=media["validation"],
+                    integrity=media["integrity"], sha256=media["sha256"])
+    return tasks.update(current, order_events=[*current.order_events, receipt],
+                        status="failed" if mismatch else "succeeded", error=(
+                            {"code": "media_contract_mismatch", "message": "media_contract_mismatch"}
+                            if mismatch else None), runtime_stage="original_only" if mismatch else "completed")
+
+
+def check_actor(executor, record, *, write=False):
+    from .delivery import authorize
+    actor = authorize(executor.client, record.project_id, require_write=write)
+    if not record.authority or any(actor.get(k) != record.authority.get(k) for k in ("organization_id", "user_id")):
+        raise PermissionError("order_scope_mismatch")
+    return actor
+
+
+def recover(executor, record, operation):
+    """This path cannot call submit, status or a generic result-resume entry."""
+    tasks = executor.tasks
+    check_actor(executor, record, write=True)
+    with tasks.task_lock(record.video_task_id):
+        current = tasks.get(record.video_task_id)
+        if not current.order_id or not current.runtime_task_id:
+            raise TaskConflict("recovery_unavailable")
+        if replayed(current, operation, "recover"):
+            return current
+        if (current.provider_state or {}).get("content_ref"):
+            return current
+        if current.runtime_stage != "collection_failed":
+            raise TaskConflict("recovery_unavailable")
+        adapter = getattr(executor, current.service)
+        if current.service == "fal":
+            if not adapter.bound(current):
+                raise TaskConflict("channel_binding_changed")
+        elif current.request.get("endpoint_profile_id") != adapter.profile:
+            raise TaskConflict("channel_binding_changed")
+        current = tasks.update(current, order_events=[*current.order_events, event("recover", operation_id=operation)])
+        if current.service == "fal":
+            result = adapter.collect_original(current)
+            if result.status == "succeeded" and result.collection:
+                result = tasks.update(result, collection={**result.collection, "state": "ready",
+                                      "last_error": None, "completed_at": event("ready")["at"]})
+            return result
+        with adapter.locked():
+            state = dict(current.provider_state or {})
+            if current.service == "google":
+                return adapter.collect(current, state)
+            if adapter.channel_mode:
+                return adapter._channel_collect(current, state)
+            return adapter.collect(current)
+
+
+class NativeOrderAccess(MembershipAccess):
+    """Use the same version, scope and digest checks as the gateway adapters."""
+
+    def __init__(self, executor, route):
+        if route not in NATIVE_CHANNELS:
+            raise ValueError("unsupported_channel")
+        self.executor = executor
+        self.route = route
+
+    def authorize_record(self, record):
+        if record.service != self.route:
+            raise PermissionError("order_scope_mismatch")
+        return check_actor(self.executor, record)
+
+    def public_result(self, record):
+        state = record.provider_state
+        return dict(task_id=record.video_task_id, video_task_id=record.video_task_id,
+                    status=record.status, media=record.media, content_ref=state["content_ref"],
+                    download_path=state["download_path"], input_digest=record.input_digest)
+
+
+def order_adapter(executor, record):
+    if record.service in NATIVE_CHANNELS:
+        return NativeOrderAccess(executor, record.service)
+    if record.service == "google-flow":
+        return executor.google_flow
+    if record.service == "higgsfield":
+        return executor.higgsfield
+    raise ValueError("unsupported_channel")

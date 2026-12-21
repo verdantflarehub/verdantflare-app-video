@@ -1411,6 +1411,9 @@ def video_cancel(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
     existing = t_store.get(tid)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
+    if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal"}:
+        from .native_orders import check_actor
+        check_actor(executor, existing, write=True)
     if existing.service == "comfyui":
         executor.comfyui.authorize_record(existing, require_write=True)
     if existing.service == "google-flow":
@@ -1458,6 +1461,9 @@ def video_status(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
     existing = t_store.get(tid)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
+    if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal"}:
+        from .native_orders import check_actor
+        check_actor(executor, existing, write=False)
     if existing.service == 'comfyui':
         executor.comfyui.authorize_record(existing, require_write=False)
     if existing.service == 'google-flow':
@@ -1505,10 +1511,14 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
     existing = t_store.get(tid)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
+    if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal"}:
+        from .native_orders import check_actor
+        check_actor(executor, existing, write=False)
     if original:
-        if existing.service not in {"higgsfield", "google-flow"} or t_store is not executor.tasks:
+        if t_store is not executor.tasks:
             raise ValueError("original_not_available")
-        adapter = executor.higgsfield if existing.service == "higgsfield" else executor.google_flow
+        from .native_orders import order_adapter
+        adapter = order_adapter(executor, existing)
         adapter.content_path(existing, original=True)
         from .generation_orders import receipt
         return _result({**adapter.public_result(existing), **receipt(existing), "result_kind": "original"})
@@ -1517,9 +1527,11 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
         actor = authorize(executor.client, existing.project_id, require_write=False)
         if existing.authority and existing.authority.get('organization_id') != actor['organization_id']:
             raise PermissionError('execution_proof_access_denied')
-        if getattr(existing, "service", None) == "higgsfield" and existing.order_id:
-            executor.higgsfield.authorize_record(existing)
-            if existing.request.get("model") != "seedance_2_5" or existing.status != "succeeded":
+        if getattr(existing, "order_id", None):
+            from .native_orders import order_adapter
+            order_adapter(executor, existing).authorize_record(existing)
+            if (existing.service not in {"google-flow", "higgsfield"} or existing.status != "succeeded" or
+                    (existing.service == "higgsfield" and existing.request.get("model") != "seedance_2_5")):
                 return _result({"execution_proof": {"order_id": existing.order_id, "task_id": tid,
                     "input_digest": existing.input_digest, "status": existing.status,
                     "sha256": (existing.media or {}).get("sha256")}})
@@ -1554,6 +1566,12 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
         res = executor.depth.public_result(record)
         res["task_id"] = record.video_task_id
         return _result({**res, **titles.project(t_store, record)})
+    if getattr(record, "order_id", None) and (record.provider_state or {}).get("content_ref"):
+        from .native_orders import order_adapter
+        adapter = order_adapter(executor, record)
+        adapter.content_path(record)
+        from .generation_orders import receipt
+        return _result({**adapter.public_result(record), **receipt(record), **titles.project(t_store, record)})
     artifact = a_store.get(record.artifact_id, record.project_id)
     value = {"task_id": record.video_task_id, "video_task_id": record.video_task_id, "artifact_id": artifact.artifact_id,
              "status": "succeeded", "project_id": record.project_id,
@@ -1593,6 +1611,9 @@ def video_list(
             if not actor or not actor.get("user_id") or not actor.get("organization_id"):
                 continue
             if item.authority and item.authority.get("organization_id") != actor["organization_id"]:
+                continue
+            if item.order_id and item.service in {"google", "grok", "fal"} and (
+                    not item.authority or item.authority.get("user_id") != actor["user_id"]):
                 continue
             if item.service in {"higgsfield", "google-flow"}:
                 adapter = executor.higgsfield if item.service == "higgsfield" else executor.google_flow

@@ -30,11 +30,15 @@ def _download_google_flow(adapter, record, headers, path, expected_media):
                         raise ValueError("media_size_mismatch")
                     observed.update(chunk)
                     out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
             with temp.open("rb") as stream:
                 if stream.read(8)[4:] != b"ftyp" or observed.hexdigest() != digest:
                     raise ValueError("media_integrity_failed")
+            media = {"mime": "video/mp4", "sha256": digest, "size": size}
+            tasks.update(record, provider_state={**(record.provider_state or {}), "produced_media": media})
             os.replace(temp, path)
-            return {"mime": "video/mp4", "sha256": digest, "size": size}
+            return media
         finally:
             temp.unlink(missing_ok=True)
 
@@ -49,7 +53,7 @@ def collect(adapter, record, headers):
     if not path.exists():
         media = _download_google_flow(adapter, record, headers, path, media)
         downloaded_now = True
-        record = tasks.update(record, provider_state={**(record.provider_state or {}), "produced_media": media})
+        record = tasks.get(record.video_task_id)
     if not media:
         raise ValueError("unverified_local_original")
     from .grok import GrokVideoAdapter

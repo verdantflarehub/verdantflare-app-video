@@ -175,7 +175,7 @@ class FalRouteTest(unittest.TestCase):
                         {
                             "codec_type": "video",
                             "codec_name": "h264",
-                            "width": 768,
+                            "width": 756,
                             "height": 1344,
                             "r_frame_rate": "24/1",
                         },
@@ -231,7 +231,7 @@ class FalRouteTest(unittest.TestCase):
             self.assertEqual(record.request["organization_id"], "org-one")
             self.assertEqual(executor.status(record.video_task_id).status, "succeeded")
             probe = mock.Mock(stdout=json.dumps({"streams": [{"codec_type": "video", "codec_name": "h264",
-                "width": 768, "height": 1344, "r_frame_rate": "24/1"}], "format": {"duration": "5.0"}}))
+                "width": 756, "height": 1344, "r_frame_rate": "24/1"}], "format": {"duration": "5.0"}}))
             with mock.patch("app.providers.fal.subprocess.run", return_value=probe):
                 self.assertIsNotNone(executor.result(record.video_task_id).artifact_id)
             self.assertEqual([request.method for request in calls], ["POST", "GET", "GET", "GET"])
@@ -477,6 +477,31 @@ class FalRouteTest(unittest.TestCase):
         self.assertIn("Audio 1 is the approved dialogue rhythm reference", submitted["prompt"])
         client.close()
 
+    def test_order_checks_fixed_and_adaptive_dimensions(self):
+        from types import SimpleNamespace
+        from app.generation_orders import matches_native
+        order = SimpleNamespace(service="fal", request={"duration_seconds": 5, "aspect_ratio": "9:16"})
+        measured = dict(width=768, height=1344, duration_ms=5000, frame_rate=24)
+        self.assertFalse(matches_native(order, measured))
+        order.request.update(aspect_ratio="adaptive", source_audio_duration_seconds=5.02)
+        self.assertTrue(matches_native(order, measured))
+        self.assertFalse(matches_native(order, dict(measured, duration_ms=4000)))
+
+    def test_failed_result_stays_failed_until_user_recovers(self):
+        from types import SimpleNamespace
+        from app.collection import ResultCollector
+        adapter = FalAdapter(SimpleNamespace(tasks=self.tasks))
+        task = self.tasks.create(project_id="demo", idempotency_key="collect", input_digest="digest",
+            request={"route": "fal"}, runtime_task_id="remote", status="succeeded")
+        with mock.patch.object(adapter, "_download_original", side_effect=FalError("provider_unavailable")) as read:
+            for _ in range(2):
+                with self.assertRaises(FalError):
+                    adapter.result(task)
+            read.assert_called_once()
+        failed = self.tasks.get(task.video_task_id)
+        self.assertEqual(failed.runtime_stage, "collection_failed")
+        self.assertFalse(ResultCollector.eligible(failed))
+
     def test_result_probe_passes_a_file_path_to_ffprobe(self) -> None:
         from app.providers.fal import FalAdapter
 
@@ -486,7 +511,8 @@ class FalRouteTest(unittest.TestCase):
         }))
         with mock.patch("app.providers.fal.subprocess.run", return_value=probe) as run:
             FalAdapter._probe(b"payload")
-        target = run.call_args.args[0][-1]
+        self.assertEqual(run.call_args.args[0][0], "ffmpeg")
+        target = run.call_args_list[0].args[0][-1]
         self.assertIsInstance(target, str)
         self.assertTrue(target.endswith(".mp4"))
 

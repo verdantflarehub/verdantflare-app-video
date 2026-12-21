@@ -16,6 +16,9 @@ class FalResultProbeTests(unittest.TestCase):
         paths = []
 
         def probe(command, **kwargs):
+            if command[0] == "ffmpeg":
+                self.assertEqual(Path(command[command.index("-i") + 1]), paths[0])
+                return subprocess.CompletedProcess(command, 0)
             path = Path(os.fsdecode(command[-1]))
             paths.append(path)
             self.assertEqual(path.read_bytes(), payload)

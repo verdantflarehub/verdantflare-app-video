@@ -45,7 +45,8 @@ class ChannelSpecificationTests(unittest.TestCase):
         hf = routes["higgsfield", "kling_4_5_preview"]["order_capabilities"]
         self.assertEqual(hf, {"track_original_request": True, "cancel": False,
                              "read_original": True, "recover_in_dashboard": True})
-        self.assertFalse(any(routes["fal", FAL_PUBLIC_MODEL]["order_capabilities"].values()))
+        self.assertEqual(routes["fal", FAL_PUBLIC_MODEL]["order_capabilities"], hf)
+        self.assertFalse(routes["h3", "minimax-h3-ref2va"]["order_capabilities"]["recover_in_dashboard"])
         self.assertTrue(routes["h3", "minimax-h3-ref2va"]["order_capabilities"]["cancel"])
         post.assert_not_called()
         generate.assert_not_called()

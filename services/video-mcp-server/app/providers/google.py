@@ -16,6 +16,8 @@ from urllib.parse import quote, urlsplit
 import httpx
 from PIL import Image, ImageOps
 
+from ..generation_orders import matches_native
+from ..native_orders import finish_download, has_download, transfer
 from ..artifacts import ArtifactNotFound
 from ..channel_errors import ChannelError, check_response, channel_error
 from ..tasks import TaskConflict
@@ -212,6 +214,9 @@ class GoogleVideoAdapter:
             if old:
                 if old.input_digest != digest:
                     raise TaskConflict("idempotency_conflict")
+                actor = self._resolve_actor(request["project_id"])
+                if not old.authority or any(old.authority.get(k) != actor.get(k) for k in ("user_id", "organization_id")):
+                    raise TaskConflict("idempotency_conflict")
                 old_state = old.provider_state or {}
                 if (old_state.get("channel_account_id") != provider_state.get("channel_account_id")
                         or old_state.get("budget_limit") != provider_state["budget_limit"]):
@@ -372,6 +377,8 @@ class GoogleVideoAdapter:
                     return self.error(rec, "submission_unknown", stage="submission_unknown", delay=60)
                 check_response(r, "google")
                 data = r.json()
+                if rec.runtime_task_id and data.get("call_id", rec.runtime_task_id) != rec.runtime_task_id:
+                    return self.error(rec, "provider_protocol_error")
                 rec = self.observe(rec, data)
                 state = dict(rec.provider_state or {})
                 if not rec.runtime_task_id and isinstance(data.get("call_id"), str):
@@ -401,7 +408,7 @@ class GoogleVideoAdapter:
     def collect(self, rec, state):
         output = self.output_path(rec)
         try:
-            if not output.exists() or not state.get("result_sha256"):
+            if not has_download(self.executor.tasks, rec):
                 pending = output.with_suffix(".part")
                 digest, count = hashlib.sha256(), 0
                 with self.executor.client.stream(
@@ -422,20 +429,14 @@ class GoogleVideoAdapter:
                         os.fsync(f.fileno())
                 if not count:
                     raise ValueError("result_integrity_failed")
-                os.replace(pending, output)
-                state["result_sha256"] = digest.hexdigest()
-                rec = self.save(rec, provider_state=state)
+                rec = finish_download(self.executor.tasks, rec, pending, digest.hexdigest())
+                state = dict(rec.provider_state)
             with output.open("rb") as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != state["result_sha256"]:
                     return self.error(rec, "result_integrity_failed", terminal=True)
             media = self.executor.grok.probe(output)
-            if rec.request.get("model") in {DEFAULT_MODEL, *LEGACY_OMNI_MODELS}:
-                expected_size = (720, 1280) if rec.request["aspect_ratio"] == "9:16" else (1280, 720)
-                actual_duration = media.get("duration_ms")
-                if ((media.get("width"), media.get("height")) != expected_size
-                        or type(actual_duration) not in {int, float}
-                        or abs(actual_duration - rec.request["duration_seconds"] * 1000) > 250):
-                    return self.error(self.save(rec, media=media), "media_contract_mismatch", terminal=True)
+            if not matches_native(rec, media):
+                return transfer(self.executor.tasks, rec, media, mismatch=True)
             artifact_id = "art_" + hashlib.sha256(rec.video_task_id.encode()).hexdigest()[:32]
             try:
                 asset = self.executor.artifacts.get(artifact_id, rec.project_id)
@@ -453,19 +454,12 @@ class GoogleVideoAdapter:
                         expected_sha256=state["result_sha256"],
                     )
             state["next_poll_at"] = 0
-            return self.save(
-                rec,
-                status="succeeded",
-                artifact_id=asset.artifact_id,
-                media=media,
-                runtime_stage="completed",
-                provider_state=state,
-                error=None,
-            )
+            rec = self.save(rec, artifact_id=asset.artifact_id, provider_state=state)
+            return transfer(self.executor.tasks, rec, media)
         except ChannelError as exc:
-            return self.error(rec, exc, stage="collect_retry")
+            return self.error(self.executor.tasks.get(rec.video_task_id), exc, terminal=True, stage="collection_failed")
         except (OSError, ValueError, KeyError, TypeError, StopIteration, ZeroDivisionError, httpx.HTTPError, subprocess.SubprocessError):
-            return self.error(rec, "result_collection_failed", stage="collect_retry")
+            return self.error(self.executor.tasks.get(rec.video_task_id), "result_collection_failed", terminal=True, stage="collection_failed")
 
     def collect_media(self, record):
         with self.locked():

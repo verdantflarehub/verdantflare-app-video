@@ -203,7 +203,7 @@ class TaskStore:
         now = datetime.now(UTC).isoformat()
         if request.get("service") in {"depth", "sr", "interpolate", "regenerate_2k", "character_swap", "lipsync", "h3-latent-upscale"}:
             service = str(request["service"])
-        elif request.get("route") in {"fal", "grok", "higgsfield", "google-flow"}:
+        elif request.get("route") in {"fal", "grok", "google", "higgsfield", "google-flow"}:
             service = str(request["route"])
         elif request.get("service") == "h3-sol":
             service = "h3-sol"
@@ -214,7 +214,7 @@ class TaskStore:
                        "h3-singularity" if route == "h3-singularity" else "h3")
         task_id = f"video_task_{uuid.uuid4().hex}"
         record = TaskRecord(video_task_id=task_id, service=service, project_id=project_id,
-                            order_id="video_order_" + uuid.uuid4().hex if service in {"higgsfield", "google-flow"} else None,
+                            order_id="video_order_" + uuid.uuid4().hex if service in {"higgsfield", "google-flow", "google", "grok", "fal"} else None,
                             idempotency_key=idempotency_key, input_digest=input_digest,
                             request=request, runtime_task_id=task_id if runtime_task_id is None else runtime_task_id,
                             status=status, error=error, provider_state=provider_state,

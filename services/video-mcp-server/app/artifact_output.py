@@ -22,8 +22,12 @@ def source(record):
     task_id = record.runtime_task_id
     if isinstance(task_id, str) and re.fullmatch(r"[0-9a-f]{32}", task_id):
         task_id = str(uuid.UUID(task_id))
-    return {"kind": "task_output", "service_id": "video", "project_id": record.project_id,
-            "run_id": record.order_id or record.video_task_id, "task_id": task_id}
+    source = {"kind": "task_output", "service_id": "video", "project_id": record.project_id,
+              "run_id": record.order_id or record.video_task_id}
+    # Provider identifiers are not always UUIDs. Keep them in the domain journal.
+    if task_id and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", task_id):
+        source["task_id"] = task_id
+    return source
 
 
 def validate_media(media):
