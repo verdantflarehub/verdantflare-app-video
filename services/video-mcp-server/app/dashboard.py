@@ -1129,6 +1129,12 @@ class Dashboard:
         if record.order_id or record.service == "higgsfield":
             from .generation_orders import snapshot
             value["order"] = snapshot(record)
+            value["order"]["can_recover"] = bool(
+                record.runtime_task_id and record.status == "failed"
+                and value["order"]["collection"] not in {"stored", "expired"}
+                and ((record.order_id and record.runtime_stage == "collection_failed")
+                     or (record.service == "higgsfield" and record.runtime_stage in {
+                         "media_rejected", "original_only", "inspection_incomplete", "collecting"})))
         value["task_id"] = record.video_task_id
         value.update(tasks_store.record_ui_fields(record, ratings_store, can_write=True))
         value["runtime_version"] = record.runtime_version or self.executor.runtime_version
@@ -1597,6 +1603,7 @@ class Dashboard:
                          tasks_store.is_record_nsfw(record, ratings_store))):
                     raise TaskNotFound("order_not_found")
                 from .native_orders import order_adapter
+                self._authorize_record_for_caller(record, require_write=request.method == "POST")
                 adapter = order_adapter(self.executor, record)
                 if action.endswith("/original"):
                     path = await run_in_threadpool(adapter.content_path, record, original=True)

@@ -23,6 +23,7 @@ type ReferenceAsset = {
 }
 
 type VideoOrder = {
+  can_recover?: boolean
   generation: string; collection: string; integrity: string; validation: string; delivery: string
   measured: {width?: number; height?: number; ratio_error_px?: number; ratio_tolerance_px?: number; sha256?: string}
   expected: {width_at_measured_height?: number; aspect_ratio?: string; resolution?: string}
@@ -518,6 +519,7 @@ async function loadTaskDetailMedia(task: Task, rev: number) {
 }
 
 async function openTaskById(taskId: string, pushNav = true) {
+  if (taskId !== detailTaskId.value) orderMessage.value = ''
   const rev = ++detailRevision
   revokeDetailMedia()
   detailTaskId.value = taskId
@@ -560,6 +562,30 @@ function closeTaskDetail(pushNav = true) {
     void appSDK?.navigation?.request?.({ target: 'app', path: '/tasks' })
   }
   void nextTick(reportHostHeight)
+}
+
+const orderMessage = ref('')
+async function actOnOrder(kind: 'recover' | 'revalidate') {
+  const taskId = detailTaskId.value
+  if (!taskId || actionBusy.value || detailLoading.value) return
+  actionBusy.value = true
+  orderMessage.value = kind === 'recover' ? '正在按原单取件，不重新生成…' : '正在复验已保存的原片…'
+  try {
+    const order = await apiRequest<VideoOrder>({
+      method:'POST', path:`/api/tasks/${encodeURIComponent(taskId)}/order/${kind}`,
+      body:{operation_id:crypto.randomUUID().replaceAll('-', '')}, token:token.value, base,
+    })
+    if (detailTaskId.value !== taskId) return
+    await openTaskById(taskId,false)
+    if (detailTaskId.value !== taskId) return
+    orderMessage.value = order.collection === 'stored' ? (kind === 'recover' ? '原片已保存' : '复验已记录') :
+      order.collection === 'expired' ? '渠道已确认原件过期' : '本次未取回，请核对订单后重试'
+    void load(true)
+  } catch {
+    if (detailTaskId.value === taskId) orderMessage.value = '操作未确认，请刷新查看原单。不会自动重试。'
+  } finally {
+    actionBusy.value = false
+  }
 }
 
 async function collectDetailResult() {
@@ -861,7 +887,7 @@ onBeforeUnmount(() => {
         <section v-else-if="active === 'tasks' && detailTaskId" data-testid="task-detail-view" class="market-wrap business-section detail-panel">
           <div v-if="detailTask" class="detail-top-actions">
             <button type="button" class="button" @click="editTaskTitle(detailTask)">编辑名称</button>
-            <button v-if="detailTask.status === 'running' || detailTask.status === 'queued' || (detailTask.status === 'succeeded' && !detailVideoUrl && !detailVideoLoading)" type="button" class="button" :disabled="actionBusy" @click="collectDetailResult">同步 / 取回结果</button>
+            <button v-if="!detailTask.order && (detailTask.status === 'running' || detailTask.status === 'queued' || (detailTask.status === 'succeeded' && !detailVideoUrl && !detailVideoLoading))" type="button" class="button" :disabled="actionBusy" @click="collectDetailResult">同步 / 取回结果</button>
             <button type="button" class="button danger" @click="deleteTask(detailTask)">删除</button>
           </div>
 
@@ -889,6 +915,11 @@ onBeforeUnmount(() => {
               <p v-if="queueReasonText(detailTask)" class="card-queue-reason">阻塞原因：{{ queueReasonText(detailTask) }}</p>
               <section v-if="detailTask.order" class="order-facts">
                 <h3>订单详情</h3>
+                <div v-if="detailTask.order.can_recover">
+                  <button class="button" :disabled="actionBusy || detailLoading" @click="actOnOrder('recover')">按原单恢复</button>
+                  仅取回已有成果，不重新生成
+                </div>
+                <p v-if="orderMessage" role="status">{{ orderMessage }}</p>
                 <p>生成 {{ orderStage(detailTask.order.generation) }} · 取件 {{ orderStage(detailTask.order.collection) }} · 完整性 {{ orderStage(detailTask.order.integrity) }}</p>
                 <p>验收 {{ orderStage(detailTask.order.validation) }} · 交付 {{ orderStage(detailTask.order.delivery) }}</p>
                 <p>目标 {{ detailTask.order.expected.resolution || '未记录' }} {{ detailTask.order.expected.aspect_ratio }}
@@ -911,7 +942,7 @@ onBeforeUnmount(() => {
                   <video :src="detailVideoUrl" controls playsinline preload="metadata" class="detail-video-player" />
                 </div>
                 <p v-else-if="detailVideoLoading" class="empty">正在加载成片媒体流…</p>
-                <p v-else-if="detailVideoError" class="empty">{{ detailVideoError }} <button type="button" class="button" @click="collectDetailResult">重试取回</button></p>
+                <p v-else-if="detailVideoError" class="empty">{{ detailVideoError }} <button type="button" class="button" v-if="!detailTask.order" @click="collectDetailResult">重试取回</button></p>
                 <p v-else class="empty">{{ thumbStatusText(detailTask) }}</p>
               </div>
 
