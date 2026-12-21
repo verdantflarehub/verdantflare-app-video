@@ -1005,35 +1005,6 @@ html[data-theme="light"] .page-tab:not(.active) .tab-badge {
   outline: none;
 }
 
-.batch-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding-top: 7px;
-  border-top: 1px solid var(--line);
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.stepper {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  color: var(--ink);
-  font-weight: 600;
-}
-
-.step-btn {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  border: 1px solid var(--line);
-  background: var(--panel-2);
-  cursor: pointer;
-  display: grid;
-  place-items: center;
-}
-
 .rail-footer {
   padding: 10px 14px 13px;
   border-top: 1px solid var(--line);
@@ -1959,11 +1930,9 @@ body {
 .tray canvas{width:90%;height:45%;margin-bottom:15px}
 .rail #spec{position:relative;flex:none;gap:8px;font-size:13px}
 .quick{display:grid;grid-template-columns:repeat(3,1fr);background:var(--panel);padding:4px;border:1px solid var(--line);border-radius:10px}
-.quick button,.stepper button,.popup button,#expand,#mention{padding:7px;border-radius:7px;font-size:13px}
+.quick button,.popup button,#expand,#mention{padding:7px;border-radius:7px;font-size:13px}
 .quick button{display:flex;gap:7px;align-items:center;justify-content:center;white-space:nowrap}
 .quick svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6}
-.stepper{display:flex;align-items:center;gap:9px}
-.stepper button{background:var(--panel);border:1px solid var(--line);width:28px;padding:4px}
 #mention{align-self:flex-start;color:var(--accent);background:var(--accent-soft)}
 .popup{position:absolute;bottom:calc(100% - 5px);left:0;right:0;border-radius:12px;padding:14px;background:var(--panel);box-shadow:0 6px 32px #0002;border:1px solid var(--line);z-index:3;max-height:47vh;overflow:auto}
 .popup button{display:flex;align-items:center;gap:9px;text-align:left;width:100%}
@@ -1983,9 +1952,40 @@ body {
 @media(max-height:850px){.composer,#slots.multi,.rail{gap:7px}.rail{padding:10px 15px}.writing{gap:3px;min-height:124px}.rail #spec{gap:5px;padding-top:7px}.tray{padding-top:3px}.tray button{height:46px}}
 @media(max-width:830px){#studio .rail{height:calc(100dvh - 100px);min-height:480px}}
 
-.rail .popup button,.rail .quick button,.rail .tray button,.rail .stepper button{cursor:pointer}
+.rail .popup button,.rail .quick button,.rail .tray button{cursor:pointer}
 .rail .tray button{padding:0}
 .rail .tray .videoRef{aspect-ratio:16/9}
 .rail .tray span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #spec .primary{width:100%}
 #studio:has(.writing.full){position:relative;z-index:20}
+
+/* Studio embeds dashboards with 24px 36px 48px padding. Keep its flow
+   height intact while extending only the Tela composer into that space. */
+.operator-app:has(> #studio:not([hidden])) {
+  min-height: 0;
+  height: calc(100dvh - 5px);
+  margin: 4px 4px 1px;
+}
+.operator-app:has(> #studio:not([hidden])) .app-header {
+  flex: none;
+}
+#studio {
+  height: auto;
+  flex: 1;
+}
+html:has(.studio-embedded),
+body:has(.studio-embedded) {
+  display: flow-root;
+  min-height: 0;
+  height: calc(100dvh - 72px);
+}
+.operator-app.studio-embedded:has(> #studio:not([hidden])) {
+  position: relative;
+  top: -20px;
+  margin: 0 -32px;
+}
+@media (max-width: 830px) {
+  .operator-app:has(> #studio:not([hidden])) {
+    height: auto;
+  }
+}

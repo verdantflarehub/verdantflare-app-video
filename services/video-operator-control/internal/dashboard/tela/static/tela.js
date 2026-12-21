@@ -463,13 +463,6 @@ document.addEventListener('pointerdown',e=>{
  if(!e.target.closest('.quick,#choices'))$('choices').hidden=true
 })
 const ratios=['自动','21:9','16:9','4:3','1:1','3:4','9:16']
-function setBatch(n){
- args.batch=Math.max(1,Math.min(4,n))
- $('less').disabled=args.batch===1;$('plus').disabled=args.batch===4
- $('count').textContent=args.batch+' / 4'
-}
-$('less').onclick=()=>setBatch(args.batch-1)
-$('plus').onclick=()=>setBatch(args.batch+1)
 function syncQuick(spec){
  const customSeconds=args.seconds
  const follow=$('size').selectedIndex===3
@@ -604,7 +597,6 @@ function material() {
   $("slots").classList.toggle('multi',multi)
   $("mentions").hidden=!multi
   $("mentionList").hidden=$("choices").hidden=true
-  setBatch(args.batch||1)
   if(multi){
     $("slots").replaceChildren()
     for(const k of keys)referenceRow(k)
@@ -983,12 +975,9 @@ async function submit() {
   }
   if (task && ["succeeded", "failed", "cancelled"].includes(task.status))
     data.parent_task_id = task.taskId;
-  const count=args.batch||1
-  if(data.seed+count-1>2147483647)return warn("批量种子超出范围")
-  if(data.example&&count>1)return warn("官方案例仅支持单条生成")
-  const body=JSON.stringify([data,count]);
+  const body = JSON.stringify(data);
   if (lastBody !== body) {
-    lastKey=Array.from({length:count},()=>crypto.randomUUID());
+    lastKey = crypto.randomUUID();
     lastBody = body;
   }
   busy = true;
@@ -997,18 +986,17 @@ async function submit() {
   try {
     $("studio").inert=true
     if(m==="REF2VA")for(const key of roleList(data))data[key]=await uploadRef(data[key])
-    for(let i=0;i<count;i++){
-      if(!lastKey[i])continue
-      $("submit").textContent="提交 "+(i+1)+" / "+count
-      task=await api("tasks",{tool:"tela.render",arguments:{...data,seed:data.seed+i},idempotencyKey:lastKey[i]})
-      lastKey[i]=null
-    }
+    $("submit").textContent = "提交中…";
+    task = await api("tasks", {
+      tool: "tela.render",
+      arguments: data,
+      idempotencyKey: lastKey,
+    });
     lastBody = "";
     result();
     await refresh();
   } catch (e) {
-    const done=lastKey.filter(k=>!k).length
-    warn(done?"已提交 "+done+" 条，保持参数重试仅提交剩余项。"+e.message:e)
+    warn(e);
   } finally {
     $("studio").inert=false
     $("submit").textContent="生成视频"
@@ -1152,6 +1140,7 @@ function go(p) {
   if (p === "works" && page === "task" && worksScroll)
     requestAnimationFrame(() => worksScroll.forEach(([node,y]) => node.scrollTop = y));
   page = p;
+  $("studio").parentElement.classList.toggle("studio-embedded", p === "studio" && !!sdk?.app?.request);
   $("taskPage").hidden = p !== "task";
   if (p !== "task") $("taskPage").replaceChildren();
   document.querySelectorAll("video,audio").forEach(node => node.pause());
