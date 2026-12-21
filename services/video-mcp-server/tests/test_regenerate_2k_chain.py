@@ -1241,9 +1241,9 @@ class Regenerate2kChainAndTimeoutTest(unittest.TestCase):
         # Parent queue seconds = (60 - 48) orch wait + (48 - 40) runtime wait = 20s (>= 20s total across stages).
         self.assertGreaterEqual(done.delivery["timing"]["queue_seconds"], 20.0)
 
-        # Load real verdantflare-video client and verify download_mcp_result accepts both standalone P2 and chained P1+P2+P3 results.
+        # Load real verdantflare-atomic-video client and verify download_mcp_result accepts both standalone P2 and chained P1+P2+P3 results.
         skill_client_path = (
-            REPO_ROOT / "verdantflare-skills" / "skills" / "verdantflare-video" / "scripts" / "video_client.py"
+            REPO_ROOT / "verdantflare-skills" / "skills" / "verdantflare-atomic-video" / "scripts" / "video_client.py"
         )
         skill_scripts_dir = str(skill_client_path.parent)
         sys.path.insert(0, skill_scripts_dir)
@@ -1381,7 +1381,7 @@ class CatalogAndPresentation2kTest(unittest.TestCase):
         v012_cm_path = (
             REPO_ROOT
             / "deploys"
-            / "k8s.dev.verdantflarehub.com"
+            / "k8s.dev.verdantflare.ai"
             / "verdantflare-app"
             / "video-models-local-v0-1-2.yaml"
         )
@@ -1394,14 +1394,14 @@ class CatalogAndPresentation2kTest(unittest.TestCase):
         local_cm_path = (
             REPO_ROOT
             / "deploys"
-            / "k8s.dev.verdantflarehub.com"
+            / "k8s.dev.verdantflare.ai"
             / "verdantflare-app"
             / "video-models-local-v0-1-3.yaml"
         )
         channels_cm_path = (
             REPO_ROOT
             / "deploys"
-            / "k8s.dev.verdantflarehub.com"
+            / "k8s.dev.verdantflare.ai"
             / "verdantflare-app"
             / "video-model-channels-v0-1-6.yaml"
         )

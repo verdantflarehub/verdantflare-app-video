@@ -248,6 +248,7 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
         self.server_patch = mock.patch.object(server, "executor", self.executor)
         self.server_patch.start()
         self.addCleanup(self.server_patch.stop)
+        self.enterContext(mock.patch.object(server.dashboard, "executor", self.executor))
         for attr, val in (
             ("tasks", self.executor.tasks),
             ("artifacts", self.executor.artifacts),
