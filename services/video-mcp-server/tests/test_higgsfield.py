@@ -281,13 +281,35 @@ class HiggsfieldTest(unittest.TestCase):
         self.assertEqual(len(self.calls), before)
 
     def test_order_recovery_scoped_replay_and_validation_history(self):
-        from app.generation_orders import action, snapshot
-        record, media, observed, upload = self.artifact_case()
+        self.check_order_recovery(legacy=False)
+
+    def test_legacy_rejected_task_maps_only_after_explicit_recovery(self):
+        self.check_order_recovery(legacy=True)
+
+    def check_order_recovery(self, *, legacy):
+        from types import SimpleNamespace
+        from app.generation_orders import action
+        record, media, observed, upload = self.artifact_case(legacy=legacy)
         media.update(integrity="passed", validation="mismatch", width=1916, height=1080,
                      duration_ms=2000, frame_rate=24)
         adapter = self.executor.higgsfield
         tasks = self.executor.tasks
         record = tasks.update(record, status="failed", runtime_stage="media_rejected")
+        if legacy:
+            # Prior releases persisted neither an order identifier nor its events.
+            path = tasks.root / (record.video_task_id + ".json")
+            raw = record.model_dump_json(exclude={"order_id", "order_events"}).encode()
+            path.write_bytes(raw)
+            reopened = TaskStore(tasks.root.parent)
+            record = reopened.find_idempotency(record.project_id, record.idempotency_key)
+            self.assertIsNone(record.order_id)
+            with self.assertRaises(TaskConflict):
+                reopened.delete_task(record.video_task_id)
+            dashboard = Dashboard(self.executor)
+            def visible(status):
+                request = SimpleNamespace(query_params={"status": status}, headers={},
+                                          app=SimpleNamespace(state=SimpleNamespace()))
+                return dashboard.snapshot(request)["tasks"]
         calls = []
         def reply(req):
             if req.url.host == "project.internal":
@@ -308,11 +330,27 @@ class HiggsfieldTest(unittest.TestCase):
                 action(adapter, record.video_task_id, "recover", "a" * 32)
             self.assertFalse(calls)
             self.deny_project = False
+            if legacy:
+                self.assertEqual(len(visible("failed")), 1)
+                self.assertFalse(visible("orders"))
+                for _ in range(2):
+                    self.assertTrue(dashboard.detail(record.video_task_id)["order"]["can_recover"])
+                self.assertEqual(path.read_bytes(), raw)
+                self.assertFalse(calls)
+            expected_order = record.order_id
             for _ in range(2):
                 result = action(adapter, record.video_task_id, "recover", "a" * 32)
                 self.assertEqual(result["delivery"], "original_only")
                 self.assertEqual(result["collection"], "stored")
-                self.assertEqual(result["order_id"], record.order_id)
+                if legacy and expected_order is None:
+                    expected_order = result["order_id"]
+                self.assertTrue(expected_order)
+                self.assertEqual(result["order_id"], expected_order)
+            if legacy:
+                saved = reopened.find_idempotency(record.project_id, record.idempotency_key)
+                self.assertEqual(saved.order_id, expected_order)
+                self.assertEqual(saved.runtime_task_id, REMOTE)
+                self.assertEqual(len(visible("order_mismatch")), 1)
             self.assertEqual(len(calls), 2)
             self.assertEqual(observed["puts"], 1)
             saved = tasks.get(record.video_task_id)
@@ -360,7 +398,7 @@ class HiggsfieldTest(unittest.TestCase):
             action(self.executor.higgsfield, record.video_task_id, "recover", "a" * 32)
         self.assertFalse(any(req.url.host == "gateway.internal" for req in self.calls))
 
-    def artifact_case(self, loss=None, corrupt=False, foreign=False):
+    def artifact_case(self, loss=None, corrupt=False, foreign=False, *, legacy=False):
         record = self.poll(self.create())
         data = b"verified-media-fixture"
         media = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
@@ -383,7 +421,11 @@ class HiggsfieldTest(unittest.TestCase):
                 body = json.loads(req.content)
                 self.assertEqual(body["output_id"], "0")
                 body = body["upload"]
-                self.assertEqual(body["source"], source(record))
+                if legacy:
+                    saved = self.executor.tasks.get(record.video_task_id)
+                    self.assertTrue(saved.order_id)
+                    version["source"] = source(saved)
+                self.assertEqual(body["source"], version["source"])
                 observed["prepares"].append(body)
                 if loss == "prepare" and not observed["lost"]:
                     observed["lost"] = True
