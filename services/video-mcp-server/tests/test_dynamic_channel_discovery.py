@@ -150,6 +150,69 @@ class DynamicChannelDiscoveryTests(unittest.TestCase):
             self.assertEqual(exec_info["state"], "enabled")
             self.assertTrue(exec_info["can_submit"])
 
+    def test_image_only_dynamic_channel_is_ignored_by_video_registry(self):
+        scope = "scope-test-02"
+        channel = "midjourney"
+        origin = "http://midjourney-channel.verdantflare-app.svc.cluster.local:8000"
+        now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        status_doc = {"schema_version": 1, "state": "enabled", "observed_at": now_iso}
+        instance_doc = {
+            "schema_version": 1,
+            "service_identity": channel,
+            "channel_id": channel,
+            "generation": 1,
+            "version": "1.0.0",
+            "execution_url": origin,
+            "types": ["image"],
+            "capabilities": [
+                {
+                    "capability_id": "mj_img",
+                    "model_id": "mj-v8",
+                    "display_name": "Midjourney v8",
+                    "operation": "image.generate",
+                    "execution_state": "enabled",
+                }
+            ],
+            "state": "enabled",
+        }
+
+        def etcd_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v3/auth/authenticate":
+                return httpx.Response(200, json={"token": "etcd-tok"})
+            if request.url.path == "/v3/kv/range":
+                return httpx.Response(
+                    200,
+                    json={
+                        "kvs": [
+                            {
+                                "key": _b64(f"/verdantflare/channels/v1/{scope}/{channel}/status"),
+                                "value": _b64(json.dumps(status_doc)),
+                                "lease": "102",
+                            },
+                            {
+                                "key": _b64(f"/verdantflare/channels/v1/{scope}/{channel}/instances/inst-1"),
+                                "value": _b64(json.dumps(instance_doc)),
+                                "lease": "102",
+                            },
+                        ]
+                    },
+                )
+            if request.url.path == "/v3/lease/timetolive":
+                return httpx.Response(200, json={"TTL": "250"})
+            return httpx.Response(404)
+
+        reg = ChannelRegistry(
+            {},
+            env={
+                "CHANNEL_DISCOVERY_ETCD_URL": "http://etcd.verdantflare-station.svc.cluster.local:2379",
+                "CHANNEL_DISCOVERY_SCOPE_ID": scope,
+                "ETCD_USERNAME": "reader",
+                "ETCD_PASSWORD": "secret",
+            },
+            transport=httpx.MockTransport(etcd_handler),
+        )
+        self.assertNotIn(channel, reg.snapshot())
+
 
 if __name__ == "__main__":
     unittest.main()

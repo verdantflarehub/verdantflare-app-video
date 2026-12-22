@@ -274,8 +274,12 @@
           JSON.stringify(this.data.execution || {}) === JSON.stringify(data.execution || {}) &&
           JSON.stringify(this.data.channel_capabilities || {}) === JSON.stringify(data.channel_capabilities || {})) return;
       this.data = data;
+      const activeChannels = data.channels.filter(c => Array.isArray(c.models) && c.models.length > 0);
+      if (this.filters.channel !== 'all' && !activeChannels.some(c => c.id === this.filters.channel)) {
+        this.filters.channel = 'all';
+      }
       const option = (value,label) => `<option value="${esc(value)}">${esc(label)}</option>`;
-      this.root.innerHTML = `<div class="catalog-toolbar"><label>查看方式<select data-catalog-filter="view">${option('channels','按渠道查看')}${option('models','按模型查看')}</select></label><label class="catalog-search">搜索模型<input type="search" data-catalog-filter="query" placeholder="模型名称或用途" /></label><label>业务<select data-catalog-filter="business">${option('all','全部业务')}${Object.entries(business).map(([id,label])=>option(id,label)).join('')}</select></label><label>渠道<select data-catalog-filter="channel">${option('all','全部渠道')}${data.channels.map(c=>option(c.id,c.display_name)).join('')}</select></label></div><p class="business-muted" data-catalog-count></p><div data-catalog-results></div>`;
+      this.root.innerHTML = `<div class="catalog-toolbar"><label>查看方式<select data-catalog-filter="view">${option('channels','按渠道查看')}${option('models','按模型查看')}</select></label><label class="catalog-search">搜索模型<input type="search" data-catalog-filter="query" placeholder="模型名称或用途" /></label><label>业务<select data-catalog-filter="business">${option('all','全部业务')}${Object.entries(business).map(([id,label])=>option(id,label)).join('')}</select></label><label>渠道<select data-catalog-filter="channel">${option('all','全部渠道')}${activeChannels.map(c=>option(c.id,c.display_name)).join('')}</select></label></div><p class="business-muted" data-catalog-count></p><div data-catalog-results></div>`;
       for (const input of this.root.querySelectorAll('[data-catalog-filter]')) input.value = this.filters[input.dataset.catalogFilter];
       this.renderResults();
     }
@@ -339,14 +343,15 @@
         const {model,channel} = e, f = this.filters;
         return (f.channel==='all'||f.channel===channel.id) && (f.business==='all'||f.business===model.business_type) && `${model.display_name} ${model.description} ${model.upstream_model_id ?? ""} ${discoveredFor(this.data, e).map(item => `${item.display_name} ${item.endpoint_id}`).join(' ')}`.toLowerCase().includes(f.query.toLowerCase().trim());
       })})).filter(row=>row.entries.length);
+      const activeChannels = this.data.channels.filter(c => Array.isArray(c.models) && c.models.length > 0);
       const visible = displayRows(filtered);
-      this.root.querySelector('[data-catalog-count]').textContent = `${visible.length} 个模型卡片 · ${filtered.reduce((sum,row)=>sum+row.entries.length,0)} 条目录能力 · ${this.data.channels.length} 个渠道${this.data.conflicts.length ? ' · 部分模型身份资料冲突，已分开展示' : ''}`;
+      this.root.querySelector('[data-catalog-count]').textContent = `${visible.length} 个模型卡片 · ${filtered.reduce((sum,row)=>sum+row.entries.length,0)} 条目录能力 · ${activeChannels.length} 个渠道${this.data.conflicts.length ? ' · 部分模型身份资料冲突，已分开展示' : ''}`;
       const results = this.root.querySelector('[data-catalog-results]');
-      if (!filtered.length) { results.innerHTML = `<p class="empty">${this.data.groups.length?'暂无符合条件的模型。':'当前未收录模型。'}</p>` + this.data.channels.filter(channel => channel.directory_state === 'unavailable').map(channel => `<p role="status">${esc(channel.display_name)}：渠道目录暂不可用，暂不可提交。</p>`).join(''); return; }
-      if (this.filters.view === 'channels') results.innerHTML = this.data.channels.map(channel=>{
+      if (!filtered.length) { results.innerHTML = `<p class="empty">${this.data.groups.length?'暂无符合条件的模型。':'当前未收录模型。'}</p>`; return; }
+      if (this.filters.view === 'channels') results.innerHTML = activeChannels.map(channel=>{
         const order=new Map(channel.models.map((model,index)=>[model.id,index]));
         const rows = displayRows(filtered.map(row=>({...row,entries:row.entries.filter(e=>e.channel.id===channel.id)})).filter(row=>row.entries.length).sort((a,b)=>order.get(a.entries[0].model.id)-order.get(b.entries[0].model.id)));
-        if (!rows.length) return channel.directory_state === 'unavailable' && this.filters.channel === 'all' ? `<section class="catalog-channel-section"><h2>${esc(channel.display_name)}</h2><p role="status">渠道目录暂不可用，暂不可提交。</p></section>` : '';
+        if (!rows.length) return '';
         const logo = channelLogos[channel.id] || channelLogos.local;
         const ver = channel.directory_state === 'unavailable' ? '渠道目录不可用' : channel.directory_state === 'available' ? '渠道实时目录' : '已审核规格';
         const bill = channel.billing_summary || '费用与额度以本次渠道预检为准';

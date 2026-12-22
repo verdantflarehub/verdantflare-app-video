@@ -322,7 +322,7 @@ def project(executor):
                                                    'can_submit': can_submit, 'capability_id': cap['capability_id'],
                                                    'reason_code': cap.get('reason_code')}
                 source['models'].append(model)
-        if source['models'] or directory['state'] == 'available' or installed[channel][0]:
+        if source['models']:
             channels.append(source)
     comfy_adapter = getattr(executor, 'comfyui', None)
     comfy_items = comfy_adapter.discover_models() if comfy_adapter is not None and hasattr(comfy_adapter, 'discover_models') else []

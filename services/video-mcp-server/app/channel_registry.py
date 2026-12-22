@@ -119,6 +119,8 @@ class ChannelRegistry:
                            and entry.get('service_identity') == channel
                            and entry.get('generation') == max(generations)
                            and _origin_ok(entry.get('execution_url', ''))
+                           and (origin is not None or not isinstance(entry.get('types'), list)
+                                or 'video' in entry['types'])
                            and isinstance(entry.get('capabilities'), list)]
                 if len(matches) == 1:
                     channels[channel] = {

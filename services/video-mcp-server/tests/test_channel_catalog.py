@@ -102,3 +102,19 @@ class ChannelCatalogTests(unittest.TestCase):
         self.assertEqual(with_env['execution']['local']['local-h3-motion-transfer']['route'], 'video-minimax-h3-motion-transfer')
         local_deduped = next(ch for ch in deduped['channels'] if ch['id'] == 'local')
         self.assertEqual(len(local_deduped['models']), 3)
+
+    def test_empty_channels_are_omitted_from_projected_channels(self):
+        def read(channel, *_):
+            if channel == 'grok':
+                return self.directory(channel)
+            if channel == 'higgsfield':
+                return {'schema_version': 1, 'channel_id': channel, 'channel_name': 'Higgsfield',
+                        'version': '1', 'state': 'available', 'capabilities': []}
+            return {'schema_version': 1, 'channel_id': channel, 'state': 'unavailable', 'capabilities': []}
+        executor = self.executor()
+        executor.higgsfield = SimpleNamespace(url='http://higgsfield:8001', token='t' * 32)
+        executor.google = SimpleNamespace(channel_url='http://google:8001', channel_token='t' * 32)
+        with patch('app.channel_catalog.read_directory', side_effect=read), patch(
+                'app.channel_registry.ChannelRegistry.snapshot', return_value={}):
+            value = project(executor)
+        self.assertEqual([ch['id'] for ch in value['channels']], ['grok'])

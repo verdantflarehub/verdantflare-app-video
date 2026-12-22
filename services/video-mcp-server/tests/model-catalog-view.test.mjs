@@ -401,3 +401,38 @@ test('local operator cards render exact 4 operator targets while cloud and unspl
     { cap: 'navigation.openApp', payload: { appId: 'video-minimax-h3-motion-transfer', path: '/' } },
   ]);
 });
+
+test('empty channels are hidden from results, dropdown, and channel count', () => {
+  const context = vm.createContext({ URL });
+  vm.runInContext(readFileSync(new URL('../frontend/model-catalog.js', import.meta.url), 'utf8'), context);
+  const nodes = {};
+  const root = { innerHTML: '', addEventListener() {}, removeEventListener() {},
+    querySelectorAll: () => [], querySelector: selector => nodes[selector] ??= {} };
+  const view = new context.VideoCatalogView(root, async () => ({}));
+  const jimengModel = { id: 'sd26', display_name: 'SD2.6', business_type: 'video_generation',
+    description: '', identity_review: 'pending', billing_modes: [], upstream_model_id: 'sd26',
+    supplier_profiles: [], team_profiles: [] };
+  view.set({
+    state: 'ready',
+    snapshot_id: 'empty-channels',
+    channels: [
+      { id: 'apimart', display_name: 'apimart', directory_state: 'unavailable', models: [] },
+      { id: 'chatgpt', display_name: 'chatgpt', directory_state: 'unavailable', models: [] },
+      { id: 'jimeng', display_name: '即梦', directory_state: 'available', models: [jimengModel] },
+      { id: 'midjourney', display_name: 'midjourney', directory_state: 'unavailable', models: [] },
+      { id: 'empty-avail', display_name: '空可用渠道', directory_state: 'available', models: [] },
+    ],
+    conflicts: [],
+    groups: [{ id: 'sd26', entries: [{ channel_id: 'jimeng', entry_id: 'sd26' }] }],
+  });
+  const html = nodes['[data-catalog-results]'].innerHTML;
+  assert.match(html, /<h2>即梦<\/h2>/);
+  assert.doesNotMatch(html, /apimart|chatgpt|midjourney|空可用渠道|渠道目录暂不可用/);
+  assert.doesNotMatch(root.innerHTML, /apimart|chatgpt|midjourney|空可用渠道/);
+  assert.match(nodes['[data-catalog-count]'].textContent, /1 个模型卡片 · 1 条目录能力 · 1 个渠道/);
+
+  // Empty search result also does not render unavailable channel banners.
+  view.filters.query = 'nonexistent-model';
+  view.renderResults();
+  assert.doesNotMatch(nodes['[data-catalog-results]'].innerHTML, /apimart|chatgpt|midjourney|渠道目录暂不可用/);
+});
