@@ -1114,7 +1114,7 @@ onBeforeUnmount(() => {
           </template>
         </section>
 
-        <section v-else-if="active === 'tasks'" data-testid="tasks-view" class="market-wrap business-section">
+        <section v-else-if="active === 'tasks'" data-testid="tasks-view" :class="{ 'media-works': isWujie }" class="market-wrap business-section">
           <h1 v-if="!isWujie">任务</h1>
           <p v-if="!isWujie" class="business-muted">视频生成与处理任务 · {{ total }} 条</p>
           <div class="market-toolbar">
@@ -1131,10 +1131,12 @@ onBeforeUnmount(() => {
               <button v-if="isWujie" type="button" class="media-new" @click="selectTab('studio')">＋ 创建视频</button>
             </div>
           </div>
+          <div class="work-pills">
           <div class="market-filter-row" aria-label="订单视图">
             <button v-for="item in [['orders','生成订单'],['order_failed','取件异常'],['order_mismatch','规格偏差']]" :key="item[0]" :class="{active:status===item[0]}" @click="status=item[0]">{{ item[1] }}</button>
           </div>
           <div class="market-filter-row"><button v-for="item in [['all','全部状态'],['queued','⏳ 排队中'],['running','⚡ 渲染中'],['unknown','⚠ 待核对'],['succeeded','✓ 已完成'],['failed','✕ 失败'],['cancelled','已取消']]" :key="item[0]" :class="{ active: status === item[0], 'amber-chip': item[0] === 'unknown' && (counts.unknown || 0) > 0 }" @click="status = item[0]">{{ item[1] }} <span v-if="item[0] !== 'all'">{{ counts[item[0]] || 0 }}</span></button></div>
+          </div>
           <div v-if="cleanupNotice" class="cleanup-notice-banner" role="status"><span>{{ cleanupNotice }}</span><button type="button" class="button" @click="cleanupNotice = ''">关闭</button></div>
           <p v-if="loading" class="empty">正在读取任务…</p>
           <p v-else-if="error" class="empty">{{ error }} <span v-if="lastQueryAt">上次更新 {{ lastQueryAt }}</span> <button class="button" @click="load()">重试</button></p>
@@ -1267,6 +1269,16 @@ onBeforeUnmount(() => {
 @media(max-width:700px){.media-brand small{display:none}.media-head .media-tabs .media-tab{padding:0 9px}}
 @media(max-width:500px){.media-head .media-tabs{width:100%}.media-head .media-tabs .media-tab{flex:1;padding:0 5px;gap:4px}}
 .toolbar-right-actions { display:flex; align-items:center; gap:10px; margin-left:auto }
+.media-works .market-toolbar {align-items:center!important;gap:8px!important;padding:0 0 6px!important;border-top:0!important;margin-bottom:6px!important;justify-content:flex-start!important}
+.media-works .market-toolbar .market-search {flex:0 1 220px!important;min-width:150px!important}
+.media-works .market-toolbar label span {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+.media-works .market-toolbar label select,.media-works .market-toolbar label input {min-width:0!important;height:32px!important;font-size:12px!important}
+.media-works .market-toolbar label select {width:clamp(120px,12vw,170px)}
+.media-works .market-toolbar .toolbar-right-actions {gap:7px;flex-wrap:wrap}
+.media-works .work-pills {display:flex;flex-direction:row-reverse;flex-wrap:wrap-reverse;gap:6px;align-items:center;justify-content:space-between;margin:0 0 10px}
+.media-works .work-pills .market-filter-row {margin:0!important;gap:6px!important}
+.media-works .work-pills .market-filter-row button {min-height:28px!important;padding:0 10px!important}
+@media (max-width:850px){.media-works .market-toolbar .market-search{flex-grow:1!important}}
 .view-mode-switch { display:inline-flex; gap:4px }
 .task-identity { pointer-events:auto }
 .card-badges { position:absolute; right:12px; top:12px }
