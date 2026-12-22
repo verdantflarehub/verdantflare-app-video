@@ -1,9 +1,17 @@
-"""Unit tests for Jimeng video channel provider and Video MCP catalog/spec wiring."""
+"""Unit tests for Jimeng video channel provider and Video MCP catalog/spec/execution wiring."""
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
+from pathlib import Path
 import sys
+import tempfile
 import types
 import unittest
+from unittest import mock
+
+import httpx
 
 if "mcp" not in sys.modules:
     try:
@@ -16,10 +24,25 @@ if "mcp" not in sys.modules:
         sys.modules["mcp"] = _mcp
         sys.modules["mcp.types"] = _mcp_types
 
+from app.artifacts import ArtifactStore
 from app.channel_catalog import supported_operation
 from app.channel_registry import ChannelRegistry
-from app.channel_specs import reference_limits
+from app.channel_specs import external_routes, reference_limits
 from app.providers.jimeng import JimengAdapter, MODELS
+from app.tasks import TaskStore
+
+
+class _DummyExecutor:
+    def __init__(self, root: Path, *, allow_channel: bool = True):
+        self.client = mock.MagicMock()
+        self.artifacts = ArtifactStore(root / "artifacts")
+        self.tasks = TaskStore(root / "tasks")
+        self._allow_channel = allow_channel
+
+    def require_channel(self, route: str, model: str) -> None:
+        if not self._allow_channel:
+            from app.channel_errors import ChannelError
+            raise ChannelError("channel_unavailable", source=route, accepted=False)
 
 
 class JimengAdapterTests(unittest.TestCase):
@@ -73,6 +96,209 @@ class JimengAdapterTests(unittest.TestCase):
         )
         self.assertEqual(promo["operation"], "video.promote_sample")
         self.assertEqual(promo["parameters"]["resolution"], "1080p")
+
+    def test_external_routes_sync_configured_and_enabled_with_catalog(self):
+        adapter = JimengAdapter()
+        templates = adapter.capabilities()
+        declaration = {
+            "capability_id": "seedance_2_6",
+            "model_id": "seedance_2_6",
+            "display_name": "Seedance 2.6",
+            "parameter_schema": {
+                "type": "object",
+                "properties": {
+                    "mode": {"enum": ["text_to_video", "image_to_video", "first_last_frame_to_video", "reference_to_video"]},
+                    "resolution": {"enum": ["720p", "1080p", "4k"]},
+                    "aspect_ratio": {"enum": ["16:9", "9:16"]},
+                    "duration_seconds": {"minimum": 4, "maximum": 30},
+                },
+            },
+        }
+        enabled_catalog = {
+            "channel_capabilities": {"jimeng": {"capabilities": [declaration]}},
+            "execution": {
+                "jimeng": {
+                    "seedance_2_6": {
+                        "state": "enabled",
+                        "route": "jimeng",
+                        "model": "seedance_2_6",
+                        "can_submit": True,
+                        "capability_id": "seedance_2_6",
+                    }
+                }
+            },
+        }
+        routes = external_routes(templates, enabled_catalog)
+        self.assertEqual(len(routes), 1)
+        self.assertTrue(routes[0]["configured"])
+        self.assertTrue(routes[0]["enabled"])
+        self.assertTrue(routes[0]["can_submit"])
+
+        disabled_catalog = {
+            "channel_capabilities": {"jimeng": {"capabilities": [declaration]}},
+            "execution": {
+                "jimeng": {
+                    "seedance_2_6": {
+                        "state": "adapter_disconnected",
+                        "route": "jimeng",
+                        "model": "seedance_2_6",
+                        "can_submit": False,
+                        "capability_id": "seedance_2_6",
+                    }
+                }
+            },
+        }
+        routes_disabled = external_routes(templates, disabled_catalog)
+        self.assertEqual(len(routes_disabled), 1)
+        self.assertFalse(routes_disabled[0]["configured"])
+        self.assertFalse(routes_disabled[0]["enabled"])
+        self.assertFalse(routes_disabled[0]["can_submit"])
+
+    def test_preflight_unconfigured_and_ready_with_mode_inference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            executor = _DummyExecutor(Path(tmp))
+            frame_bytes = b"\x89PNG\r\n\x1a\nfake-first-frame"
+            art = executor.artifacts.create_from_chunks(
+                project_id="proj_s03",
+                operation="video.import",
+                filename="dy03.png",
+                media_type="image/png",
+                chunks=(frame_bytes,),
+            )
+
+            # 1. Unconfigured endpoint returns explicit blocked reason
+            adapter_unconf = JimengAdapter(executor)
+            with mock.patch("app.providers.jimeng.authorize", return_value={"user_id": "u1", "organization_id": "org1"}), \
+                 mock.patch.object(adapter_unconf, "_resolve_endpoint", return_value=("", "")):
+                blocked = adapter_unconf.preflight(
+                    project_id="proj_s03",
+                    prompt="S03 shot",
+                    model="seedance_2_6",
+                    duration_seconds=4,
+                    aspect_ratio="16:9",
+                    resolution="720p",
+                    references={"images": [{"artifact_id": art.artifact_id, "purpose": "first_frame"}]},
+                )
+            self.assertEqual(blocked["status"], "blocked")
+            self.assertFalse(blocked["can_submit"])
+            self.assertEqual(blocked["blocked_reason"], "channel_not_configured")
+
+            # 2. Healthy gateway validates both explicit and inferred image_to_video
+            def handler(request: httpx.Request) -> httpx.Response:
+                self.assertEqual(request.url.path, "/health")
+                return httpx.Response(200, json={"status": "ok", "authorized": True})
+
+            adapter = JimengAdapter(executor, transport=httpx.MockTransport(handler))
+            adapter.url = "http://jimeng.local:8000"
+            adapter.token = "t" * 32
+            with mock.patch("app.providers.jimeng.authorize", return_value={"user_id": "u1", "organization_id": "org1"}):
+                ok = adapter.preflight(
+                    project_id="proj_s03",
+                    prompt="S03 shot",
+                    model="seedance_2_6",
+                    mode=None,
+                    duration_seconds=4,
+                    aspect_ratio="16:9",
+                    resolution="720p",
+                    references={"images": [{"artifact_id": art.artifact_id, "purpose": "first_frame"}]},
+                )
+            self.assertEqual(ok["status"], "validated")
+            self.assertTrue(ok["can_submit"])
+            self.assertEqual(ok["resolved_output"]["mode"], "image_to_video")
+            self.assertEqual(ok["resolved_output"]["resolution"], "720p")
+            self.assertEqual(ok["resolved_output"]["duration_seconds"], 4)
+
+    def test_generate_idempotent_status_and_result_collection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            executor = _DummyExecutor(Path(tmp))
+            frame_bytes = b"\x89PNG\r\n\x1a\nfirst-frame-data"
+            mp4_bytes = b"\x00\x00\x00\x18ftypmp42fake-mp4-video-bytes"
+            art = executor.artifacts.create_from_chunks(
+                project_id="proj_s03",
+                operation="video.import",
+                filename="dy03.png",
+                media_type="image/png",
+                chunks=(frame_bytes,),
+            )
+
+            submitted_bodies: list[dict] = []
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                if request.method == "POST" and request.url.path == "/v1/calls":
+                    body = json.loads(request.content.decode("utf-8"))
+                    submitted_bodies.append(body)
+                    return httpx.Response(
+                        200,
+                        json={
+                            "call_id": "jm_0123456789abcdef",
+                            "state": "accepted",
+                            "accepted": 1,
+                            "submit_id": "sub-1",
+                        },
+                    )
+                if request.method == "GET" and request.url.path == "/v1/calls/jm_0123456789abcdef":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "call_id": "jm_0123456789abcdef",
+                            "state": "succeeded",
+                            "accepted": 1,
+                            "resource_id": "res-1",
+                        },
+                    )
+                if request.method == "GET" and request.url.path == "/v1/calls/jm_0123456789abcdef/result":
+                    return httpx.Response(200, content=mp4_bytes, headers={"content-type": "video/mp4"})
+                return httpx.Response(404)
+
+            adapter = JimengAdapter(executor, transport=httpx.MockTransport(handler))
+            adapter.url = "http://jimeng.local:8000"
+            adapter.token = "t" * 32
+            actor = {"user_id": "u1", "organization_id": "org1"}
+
+            with mock.patch("app.providers.jimeng.authorize", return_value=actor), \
+                 mock.patch("app.providers.jimeng._probe_video", return_value={"width": 1280, "height": 720, "duration_ms": 4000}):
+                first = adapter.generate(
+                    project_id="proj_s03",
+                    idempotency_key="tlbb-s03-dy-03-jimeng-sd26-720-r1",
+                    model="seedance_2_6",
+                    prompt="S03 shot",
+                    mode="image_to_video",
+                    resolution="720p",
+                    duration_seconds=4,
+                    aspect_ratio="16:9",
+                    references={"images": [{"artifact_id": art.artifact_id, "purpose": "first_frame"}]},
+                )
+                second = adapter.generate(
+                    project_id="proj_s03",
+                    idempotency_key="tlbb-s03-dy-03-jimeng-sd26-720-r1",
+                    model="seedance_2_6",
+                    prompt="S03 shot",
+                    mode="image_to_video",
+                    resolution="720p",
+                    duration_seconds=4,
+                    aspect_ratio="16:9",
+                    references={"images": [{"artifact_id": art.artifact_id, "purpose": "first_frame"}]},
+                )
+                self.assertEqual(first.video_task_id, second.video_task_id)
+                self.assertEqual(len(submitted_bodies), 1)
+                sent = submitted_bodies[0]
+                self.assertEqual(sent["model_id"], "seedance_2_6")
+                self.assertEqual(sent["parameters"]["resolution"], "720p")
+                self.assertEqual(sent["parameters"]["duration_seconds"], 4)
+                self.assertEqual(sent["parameters"]["mode"], "image_to_video")
+                self.assertEqual(
+                    base64.b64decode(sent["references"]["images"][0]["data_base64"]),
+                    frame_bytes,
+                )
+
+                done = adapter.result(first)
+                self.assertEqual(done.status, "succeeded")
+                self.assertTrue(done.artifact_id)
+                self.assertEqual(done.media["width"], 1280)
+                self.assertEqual(done.media["height"], 720)
+                self.assertEqual(done.media["sha256"], hashlib.sha256(mp4_bytes).hexdigest())
+                saved = executor.artifacts.get(done.artifact_id, "proj_s03")
+                self.assertEqual(executor.artifacts.content_path(saved).read_bytes(), mp4_bytes)
 
 
 if __name__ == "__main__":

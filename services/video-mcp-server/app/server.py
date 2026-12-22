@@ -1154,14 +1154,28 @@ def video_preflight(project_id: str, prompt: str = "",
             project_id=project_id, model=model, prompt=prompt, mode=mode, duration_seconds=duration_seconds,
             aspect_ratio=aspect_ratio, resolution=resolution, references=references, workflow_params=workflow_params,
             channel_account_id=channel_account_id, budget_limit=budget_limit, price_ceiling=price_ceiling))
-    if selected != "comfyui" and workflow_params is not None:
+    if selected not in {"comfyui", "jimeng"} and workflow_params is not None:
         raise ValueError("unsupported_parameter")
     if selected != "google-flow" and upscale is not None:
         raise ValueError("unsupported_upscale")
-    if selected not in {'fal', 'grok', 'google', 'google-flow'} and (channel_account_id is not None or budget_limit is not None):
+    if selected not in {'fal', 'grok', 'google', 'google-flow', 'jimeng'} and (channel_account_id is not None or budget_limit is not None):
         raise ValueError('channel_budget_not_supported')
     if selected != 'higgsfield' and price_ceiling is not None:
         raise ValueError('channel_budget_not_supported')
+    if selected == "jimeng":
+        return _result(executor.jimeng.preflight(
+            project_id=require_project_id(project_id),
+            prompt=prompt,
+            model=model,
+            duration_seconds=duration_seconds,
+            aspect_ratio=aspect_ratio,
+            references=references,
+            mode=mode,
+            resolution=resolution,
+            quality_profile=quality_profile,
+            workflow_params=workflow_params,
+            budget_limit=budget_limit,
+        ))
     if selected == "comfyui":
         return _result(executor.comfyui.preflight(
             project_id=require_project_id(project_id),
@@ -1483,6 +1497,8 @@ def video_cancel(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
         executor.google_flow.authorize_record(existing)
     if existing.service == "higgsfield":
         executor.higgsfield.authorize_record(existing)
+    if existing.service == "jimeng":
+        executor.jimeng.authorize_record(existing)
     if existing.service == "fal":
         executor.fal.authorize_record(existing)
     if existing.service in {"google", "grok"}:
@@ -1493,7 +1509,7 @@ def video_cancel(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
     else:
         record = executor.cancel_generation(existing) if t_store is executor.tasks else existing
     from .generation_orders import receipt
-    remote = record.service in {"higgsfield", "google-flow", "fal", "grok", "google", "apimart"}
+    remote = record.service in {"higgsfield", "google-flow", "fal", "grok", "google", "apimart", "jimeng"}
     confirmed = record.status == "cancelled" or (
         (record.provider_state or {}).get("channel_lifecycle", {}).get("cancellation") == "confirmed")
     cancellation = ("confirmed" if confirmed else "unsupported" if remote else
@@ -1551,6 +1567,8 @@ def video_status(video_task_id: str = "", task_id: str = "", project_id: str | N
         executor.google_flow.authorize_record(existing)
     if existing.service == 'higgsfield':
         executor.higgsfield.authorize_record(existing)
+    if existing.service == 'jimeng':
+        executor.jimeng.authorize_record(existing)
     if existing.service == 'fal':
         executor.fal.authorize_record(existing)
     if existing.service in {'interpolate', 'regenerate_2k', 'character_swap', 'lipsync'} or existing.request.get('postprocess'):
@@ -1624,6 +1642,8 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
         executor.google_flow.authorize_record(existing)
     if existing.service == 'higgsfield':
         executor.higgsfield.authorize_record(existing)
+    if existing.service == 'jimeng':
+        executor.jimeng.authorize_record(existing)
     if existing.service == 'fal':
         executor.fal.authorize_record(existing)
     if existing.service in {'interpolate', 'regenerate_2k', 'character_swap', 'lipsync'} or existing.request.get('postprocess'):

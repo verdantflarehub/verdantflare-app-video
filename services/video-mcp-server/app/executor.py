@@ -1485,7 +1485,7 @@ class VideoExecutor:
 
     @staticmethod
     def _service_for_route(route: str) -> str:
-        return (route if route in {"comfyui", "google-flow", "apimart"} else
+        return (route if route in {"comfyui", "google-flow", "apimart", "jimeng"} else
                 "google" if route == "google" else "grok" if route == "grok" else "fal" if route == "fal" else
                 "h3-vdn" if route == "h3-vdn" else
                 "h3-sol" if route.startswith("h3-sol") else
@@ -1655,7 +1655,7 @@ class VideoExecutor:
                 if entry.get("model"):
                     dynamic_models.append({"model": entry["model"], "routes": [channel],
                         "execution_state": entry["state"], "can_submit": entry.get("can_submit", False)})
-        external = {"fal", "grok", "google", "higgsfield", "google-flow", "apimart"}
+        external = {"fal", "grok", "google", "higgsfield", "google-flow", "apimart", "jimeng"}
         from .channel_specs import external_routes
         route_templates = [item for item in routes if item["route"] in external]
         routes = [item for item in routes if item["route"] not in external]
@@ -1934,14 +1934,29 @@ class VideoExecutor:
             check_image_guides(image_guides, service, image_guidance)
             if route != "higgsfield" and price_ceiling is not None:
                 raise ValueError("price_ceiling_not_supported")
-            if route not in {'fal', 'grok', 'google', 'google-flow'} and (channel_account_id is not None or budget_limit is not None):
+            if route not in {'fal', 'grok', 'google', 'google-flow', 'jimeng'} and (channel_account_id is not None or budget_limit is not None):
                 raise ValueError('channel_budget_not_supported')
-            if route != "comfyui" and workflow_params is not None:
+            if route not in {"comfyui", "jimeng"} and workflow_params is not None:
                 raise ValueError("unsupported_parameter")
             if route != "google-flow" and upscale is not None:
                 raise ValueError("unsupported_upscale")
             from .delivery import normalize, authorize
             normalize(postprocess, route)
+            if route == "jimeng":
+                return self.jimeng.generate(
+                    project_id=project_id,
+                    idempotency_key=idempotency_key,
+                    model=model,
+                    prompt=prompt,
+                    duration_seconds=duration_seconds,
+                    aspect_ratio=aspect_ratio,
+                    references=references,
+                    quality_profile=quality_profile,
+                    mode=mode,
+                    resolution=resolution,
+                    workflow_params=workflow_params,
+                    budget_limit=budget_limit,
+                )
             if route == "comfyui":
                 with self.tasks.exclusive():
                     return self.comfyui.generate(
@@ -2832,6 +2847,8 @@ class VideoExecutor:
             return record
         if record.service == "higgsfield":
             return self.higgsfield.collect_media(record)
+        if record.service == "jimeng":
+            return self.jimeng.collect_media(record)
         if record.service == "google-flow":
             return self.google_flow.collect_media(record)
         if record.service == "google":
@@ -2847,6 +2864,8 @@ class VideoExecutor:
             return self.comfyui.status(record)
         if record.service == "apimart":
             return self.apimart.orders.status(record)
+        if record.service == "jimeng":
+            return self.jimeng.status(record, defer_collect=defer_collect)
         if record.service == "google-flow":
             return self.google_flow.status(record, defer_collect=defer_collect)
         if record.service == "higgsfield":
@@ -3179,6 +3198,8 @@ class VideoExecutor:
             if record.status != "succeeded":
                 raise ExecutionError("video_task_not_succeeded")
             return record
+        if record.service == "jimeng":
+            return self.jimeng.result(record)
         if record.service == "google-flow":
             return self.google_flow.result(record)
         if record.service == "higgsfield":

@@ -126,6 +126,12 @@ def effective_route(template, declaration, entry):
     value = {**deepcopy(template), 'model': model, 'execution_state': entry['state'],
              'can_submit': entry.get('can_submit', False), 'readiness': 'not_checked',
              'capability_id': entry['capability_id'], 'display_name': declaration['display_name']}
+    if value['can_submit']:
+        value['configured'] = True
+        value['enabled'] = True
+    elif entry.get('state') in {'unavailable', 'adapter_disconnected', 'disabled'}:
+        value['configured'] = False
+        value['enabled'] = False
     value.pop('models', None)
     reason = entry.get('reason_code')
     if not value['can_submit'] and safe_code(reason, route):
