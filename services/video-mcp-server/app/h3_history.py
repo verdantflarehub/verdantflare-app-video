@@ -38,6 +38,8 @@ def _project(t, org, user, project, task_id):
         request=request, authority={"organization_id": org, "user_id": user},
         idempotency_key="", input_digest=t.get("paramsDigest", ""), status=t["status"],
         runtime_stage=t.get("stage"), created_at=t["createdAt"], updated_at=t["updatedAt"],
+        dispatched_at=t.get("startedAt") or t.get("dispatchedAt"),
+        completed_at=t.get("completedAt") or (t["updatedAt"] if t["status"] in {"succeeded", "failed", "cancelled"} else None),
         artifact_id=t.get("outputArtifactId") if t["status"] == "succeeded" else None,
         media=stages.get("media"), error={"code": t["errorCode"]} if t.get("errorCode") else None,
     )

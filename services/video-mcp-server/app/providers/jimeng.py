@@ -477,6 +477,7 @@ class JimengAdapter:
                 "route": "jimeng",
                 "model": selected_model,
                 "operation": normalized["operation"],
+                **{k: v for k, v in params.items() if k in {"prompt", "mode", "resolution", "aspect_ratio", "duration_seconds"}},
                 "parameters": params,
                 "resolved_output": {
                     "model": selected_model,

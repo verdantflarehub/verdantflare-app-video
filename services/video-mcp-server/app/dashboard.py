@@ -311,7 +311,7 @@ def task_channel(record):
 
 def channel_label(channel):
     return {"local": "本地", "google-flow": "Google Flow", "higgsfield": "Higgsfield", "fal": "fal.ai",
-            "grok": "xAI", "google": "Google", "unknown": "未记录渠道"}.get(channel, channel)
+            "grok": "xAI", "google": "Google", "apimart": "APIMart", "jimeng": "即梦", "unknown": "未记录渠道"}.get(channel, channel)
 
 
 def task_presentation(record, catalog=None):
@@ -354,7 +354,7 @@ def task_presentation(record, catalog=None):
             "generation_label": "超分音视频：潜空间超分与音视频同步重生成（Video Super-Resolution to Video-Audio）",
         }
     local = {"h3", "h3-sol", "h3-vdn", "h3-fasth3", "h3-singularity"}
-    generating = record.service in local | {"comfyui", "fal", "grok", "google", "google-flow", "higgsfield"}
+    generating = record.service in local | {"comfyui", "fal", "grok", "google", "google-flow", "higgsfield", "apimart", "jimeng"}
     route = record.request.get("route") or record.runtime_route or record.service
     channel = task_channel(record)
     local_channel = channel == "local"
@@ -380,14 +380,15 @@ def task_presentation(record, catalog=None):
              "first_last_frame_to_video": ("F2V", "首尾帧视频"),
              "reference_to_video": ("R2V", "参考生视频"), "ref2va": ("R2V", "参考生视频"),
              "video_editing": ("VED", "原片视频编辑")}
-    mode = record.request.get("mode")
+    nested_params = record.request.get("parameters") if isinstance(record.request.get("parameters"), dict) else {}
+    mode = record.request.get("mode") or nested_params.get("mode")
     if not mode and (record.service in local or model == "minimax-h3-ref2va"):
         mode = "ref2va"
     code, explanation = modes.get(mode, (None, None)) if generating else (None, None)
     return {"is_generation": generating, "channel_id": channel,
             "model_label": label if generating else None,
             "channel_label": channel_label(channel) if (generating or local_channel) else None,
-            "channel_icon": "local" if local_channel else (route if generating and route in {"higgsfield", "google-flow"} else None),
+            "channel_icon": "local" if local_channel else (route if generating and route in {"higgsfield", "google-flow", "jimeng"} else None),
             "generation_code": code, "generation_label": explanation}
 
 
@@ -464,19 +465,21 @@ def public_task(record, store=None, ratings_store=None, catalog=None, *, naming=
                              ("turbo_variant", "fl2v_turbo_8step"), ("resolution_preset", "768p")):
             swap_fields[key] = record.request.get(key, default)
         swap_fields["resolution"] = record.request.get("resolution") or swap_fields["resolution_preset"]
+    nested_params = record.request.get("parameters") if isinstance(record.request.get("parameters"), dict) else {}
     return {**naming, "video_task_id": record.video_task_id, "project_id": record.project_id,
             "idempotency_key": record.idempotency_key, "service": record.service, "route": record.runtime_route or record.request.get("route"),
             "model": model, "presentation": task_presentation(record, catalog),
-            "mode": record.request.get("mode"), "resolution": record.request.get("resolution"),
+            "mode": record.request.get("mode") or nested_params.get("mode"),
+            "resolution": record.request.get("resolution") or nested_params.get("resolution"),
             "quality_profile": record.request.get("quality_profile"), "grid_mode": grid_mode,
             "needs_attention": record.runtime_stage == "submission_unknown" or bool(record.error),
             "progress": (record.provider_state or {}).get("progress"),
             "gpu_queue": gpu_queue,
             **({"admission_reconciliation": admission_reconciliation} if admission_reconciliation is not None else {}),
-            "prompt": record.request.get("prompt", ""),
-            "duration_seconds": record.request.get("duration_seconds"),
-            "aspect_ratio": record.request.get("aspect_ratio"),
-            "seed": record.request.get("seed", None if record.service in {"fal", "grok", "google", "comfyui"} else 7),
+            "prompt": record.request.get("prompt") or nested_params.get("prompt") or "",
+            "duration_seconds": record.request.get("duration_seconds") if record.request.get("duration_seconds") is not None else nested_params.get("duration_seconds"),
+            "aspect_ratio": record.request.get("aspect_ratio") or nested_params.get("aspect_ratio"),
+            "seed": record.request.get("seed", None if record.service in {"fal", "grok", "google", "comfyui", "jimeng", "apimart"} else 7),
             "status": record.status, "created_at": record.created_at, "updated_at": record.updated_at,
             "completed_at": record.completed_at or (record.updated_at if record.status in {"succeeded", "failed", "cancelled"} else None),
             "artifact_id": (record.delivery or {}).get("final_artifact_id") or record.artifact_id,
@@ -862,7 +865,7 @@ class Dashboard:
             if record.status not in {"queued", "running"}:
                 continue
             channel_pending = record.service == 'fal' and self.executor.fal._channel_record(record)
-            if not (record.runtime_task_id or channel_pending or record.service in {"depth", "sr", "interpolate", "regenerate_2k", "world_reconstruct", "h3-fasth3", "h3-singularity", "grok", "google", "google-flow", "higgsfield", "comfyui"}):
+            if not (record.runtime_task_id or channel_pending or record.service in {"depth", "sr", "interpolate", "regenerate_2k", "world_reconstruct", "h3-fasth3", "h3-singularity", "grok", "google", "google-flow", "higgsfield", "comfyui", "jimeng", "apimart"}):
                 continue
             # M-02: Persisted `collecting` tasks bypass status polling and go straight to media_executor (also recovers after restart).
             if record.runtime_stage == "collecting" and record.service in {"higgsfield", "google-flow", "google", "grok"}:
@@ -909,7 +912,7 @@ class Dashboard:
                 isinstance(pstate.get("_gpu_lease"), dict) or bool(pstate.get("waiting_reason"))
             ):
                 continue
-            if record.status == "queued" and not record.runtime_task_id and record.service not in {"depth", "sr", "interpolate", "regenerate_2k", "world_reconstruct", "grok", "google", "google-flow", "higgsfield", "comfyui"}:
+            if record.status == "queued" and not record.runtime_task_id and record.service not in {"depth", "sr", "interpolate", "regenerate_2k", "world_reconstruct", "grok", "google", "google-flow", "higgsfield", "comfyui", "jimeng", "apimart"}:
                 self.executor.tasks.update(record, status="queued" if record.service in {"h3-fasth3", "h3-singularity"} else "failed", error={
                     "code": "submission_unconfirmed",
                     "message": "Submission interrupted; do not resubmit automatically"})
@@ -1891,11 +1894,11 @@ class Dashboard:
                         else inputs.route
                     )
                     service = ("comfyui" if effective_route == "comfyui" else
-                               effective_route if effective_route in {"higgsfield", "google-flow"} else "google" if effective_route == "google" else "grok" if effective_route == "grok" else "fal" if effective_route == "fal" else
+                               effective_route if effective_route in {"higgsfield", "google-flow", "apimart", "jimeng"} else "google" if effective_route == "google" else "grok" if effective_route == "grok" else "fal" if effective_route == "fal" else
                                "h3-sol" if effective_route.startswith("h3-sol") else
                                "h3-fasth3" if effective_route == "h3-fasth3" else
                                "h3-singularity" if effective_route == "h3-singularity" else "h3")
-                    if service not in {"comfyui", "h3", "h3-sol", "h3-fasth3", "h3-singularity", "fal", "grok", "google", "google-flow", "higgsfield"}:
+                    if service not in {"comfyui", "h3", "h3-sol", "h3-fasth3", "h3-singularity", "fal", "grok", "google", "google-flow", "higgsfield", "apimart", "jimeng"}:
                         return _error_response(request, "service_not_connected", 409, code="SERVICE_NOT_CONNECTED")
                     if service == "comfyui" and not self.executor.comfyui.configured():
                         return _error_response(request, "service_not_connected", 409, code="SERVICE_NOT_CONNECTED")

@@ -301,6 +301,88 @@ class JimengAdapterTests(unittest.TestCase):
                 saved = executor.artifacts.get(done.artifact_id, "proj_s03")
                 self.assertEqual(executor.artifacts.content_path(saved).read_bytes(), mp4_bytes)
 
+    def test_dashboard_presentation_for_jimeng_and_h3_history_timing(self):
+        from app.dashboard import public_task
+        from app.h3_history import _project
+        from app.tasks import TaskRecord, TaskStore
+
+        catalog = {
+            "channels": [
+                {
+                    "id": "jimeng",
+                    "display_name": "即梦",
+                    "models": [
+                        {
+                            "id": "video.generate.seedance_2_6",
+                            "model_id": "seedance_2_6",
+                            "upstream_model_id": "seedance_2_6",
+                            "display_name": "SD2.6",
+                        }
+                    ],
+                }
+            ],
+            "execution": {
+                "jimeng": {
+                    "video.generate.seedance_2_6": {"model": "seedance_2_6", "state": "enabled", "can_submit": True}
+                }
+            },
+        }
+        # Legacy nested-parameters Jimeng record should still render full metadata
+        rec = TaskRecord(
+            video_task_id="video_task_0123456789abcdef0123456789abcdef",
+            service="jimeng",
+            runtime_route="jimeng",
+            project_id="proj_s03",
+            idempotency_key="k1",
+            input_digest="sha256:abc",
+            request={
+                "route": "jimeng",
+                "model": "seedance_2_6",
+                "parameters": {
+                    "prompt": "段誉单图起拍",
+                    "mode": "image_to_video",
+                    "resolution": "720p",
+                    "aspect_ratio": "16:9",
+                    "duration_seconds": 4,
+                },
+            },
+            runtime_task_id="jm_123",
+            status="succeeded",
+            created_at="2026-12-22T17:29:43+00:00",
+            updated_at="2026-12-22T17:33:22+00:00",
+            completed_at="2026-12-22T17:33:22+00:00",
+        )
+        pub = public_task(rec, catalog=catalog)
+        self.assertTrue(pub["presentation"]["is_generation"])
+        self.assertEqual(pub["presentation"]["channel_label"], "即梦")
+        self.assertEqual(pub["presentation"]["channel_icon"], "jimeng")
+        self.assertEqual(pub["presentation"]["model_label"], "SD2.6")
+        self.assertEqual(pub["presentation"]["generation_code"], "I2V")
+        self.assertEqual(pub["prompt"], "段誉单图起拍")
+        self.assertEqual(pub["resolution"], "720p")
+        self.assertEqual(pub["duration_seconds"], 4)
+        self.assertEqual(pub["aspect_ratio"], "16:9")
+
+        # Operator H3 history task should carry completed_at so total_seconds is populated
+        h3_raw = {
+            "taskId": "vec-20261223013231-0001",
+            "organizationId": "org1",
+            "userId": "u1",
+            "projectId": "proj1",
+            "appId": "video-engine-cluster",
+            "tool": "videoh3.generate",
+            "route": "h3-fasth3",
+            "status": "succeeded",
+            "stage": "completed",
+            "createdAt": "2026-12-22T17:32:31+00:00",
+            "updatedAt": "2026-12-22T17:34:11+00:00",
+            "params": {"prompt": "paper boat", "duration_seconds": 4, "aspect_ratio": "16:9"},
+        }
+        h3_rec = _project(h3_raw, "org1", "u1", "", "")
+        self.assertIsNotNone(h3_rec)
+        timed = TaskStore.with_timing(h3_rec)
+        self.assertEqual(timed.timing["total_seconds"], 100.0)
+
 
 if __name__ == "__main__":
     unittest.main()
