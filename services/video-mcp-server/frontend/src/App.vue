@@ -1274,11 +1274,16 @@ onBeforeUnmount(() => {
 .media-works .market-toolbar label span {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
 .media-works .market-toolbar label select,.media-works .market-toolbar label input {min-width:0!important;height:32px!important;font-size:12px!important}
 .media-works .market-toolbar label select {width:clamp(120px,12vw,170px)}
-.media-works .market-toolbar .toolbar-right-actions {gap:7px;flex-wrap:wrap}
+.media-works .market-toolbar .toolbar-right-actions {gap:7px;flex-wrap:wrap;justify-content:flex-end}
 .media-works .work-pills {display:flex;flex-direction:row-reverse;flex-wrap:wrap-reverse;gap:6px;align-items:center;justify-content:space-between;margin:0 0 10px}
 .media-works .work-pills .market-filter-row {margin:0!important;gap:6px!important}
 .media-works .work-pills .market-filter-row button {min-height:28px!important;padding:0 10px!important}
-@media (max-width:850px){.media-works .market-toolbar .market-search{flex-grow:1!important}}
+@media (max-width:850px){
+  .media-works .market-toolbar {flex-flow:row wrap}
+  .media-works .market-toolbar .market-search {flex-grow:1!important}
+  .media-works .market-toolbar label:not(.market-search) {flex:1 1 110px;min-width:0}
+  .media-works .market-toolbar label select {width:100%}
+}
 .view-mode-switch { display:inline-flex; gap:4px }
 .task-identity { pointer-events:auto }
 .card-badges { position:absolute; right:12px; top:12px }
