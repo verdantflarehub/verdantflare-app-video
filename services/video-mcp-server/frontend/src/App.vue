@@ -982,8 +982,6 @@ onBeforeUnmount(() => {
     <div class="workspace">
       <div v-if="isWujie && detailTaskId" class="video-detail-heading">
         <nav aria-label="面包屑" class="video-crumbs">
-          <button type="button" @click="appSDK?.navigation?.request?.({ target: 'appcenter', path: '/' })">应用中心</button>
-          <span aria-hidden="true">/</span>
           <button type="button" @click="closeTaskDetail()">Video MCP</button>
           <span aria-hidden="true">/</span>
           <button type="button" @click="closeTaskDetail()">任务</button>
@@ -1252,7 +1250,7 @@ onBeforeUnmount(() => {
 .video-crumbs { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 8px; font-size:13px; color:var(--muted) }
 .video-crumbs button { padding:0; background:none; border:0; font:inherit; color:inherit; cursor:pointer }
 .video-crumbs button:hover, .video-crumbs button:focus-visible { color:var(--green); text-decoration:underline }
-.video-crumbs [aria-current] { color:var(--ink); overflow-wrap:anywhere; min-width:0 }
+.video-crumbs [aria-current] { color:var(--paper); overflow-wrap:anywhere; min-width:0 }
 .media-head {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 14px;min-height:42px;border-bottom:1px solid var(--line,#29322f);padding:0 0 5px;margin:0 0 9px}
 .media-brand {display:flex;align-items:baseline;gap:12px;white-space:nowrap}
 .media-brand strong {font-size:16px;letter-spacing:-.35px;font-weight:650;color:inherit}
