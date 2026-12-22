@@ -2,20 +2,21 @@ name: Video MCP Server
 
 on:
   push:
-    branches: [release]
+    branches: [release, dev]
     paths:
       - services/video-mcp-server/**
       - .github/workflows/video-mcp-server.yml
 permissions:
   contents: read
 concurrency:
-  group: video-mcp-server-release
+  group: video-mcp-server-${{ github.ref == 'refs/heads/dev' && 'creation-dev' || 'release' }}
   cancel-in-progress: false
 env:
   SERVICE: video-mcp-server
   VERSION: 0.18.5
 jobs:
   build:
+    if: github.ref == 'refs/heads/release' || (github.ref == 'refs/heads/dev' && contains(github.event.head_commit.message, '[dev:creation]'))
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -30,7 +31,9 @@ jobs:
           test -n "${registry_endpoint}"
           echo "registry_endpoint=${registry_endpoint}" >> "$GITHUB_OUTPUT"
           echo "name=${registry_endpoint}/wod/verdantflare-app" >> "$GITHUB_OUTPUT"
-          echo "version=${SERVICE}-v${VERSION}" >> "$GITHUB_OUTPUT"
+          suffix=""
+          if [[ "$GITHUB_REF" == refs/heads/dev ]]; then suffix="-dev.$GITHUB_RUN_ID"; fi
+          echo "version=${SERVICE}-v${VERSION}${suffix}" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@v3
         with:
           registry: ${{ steps.image.outputs.registry_endpoint }}

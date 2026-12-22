@@ -812,6 +812,31 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 			return StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "CONTENT_DOWNLOAD_FAILED"}, nil
 		}
 		opPrefix := "videoh3."
+		if w.Endpoint == "videos" {
+			// The generation runtime reports the muxed file under result,
+			// not at the outer task level. Never substitute the requested length.
+			result, _ := raw["result"].(map[string]any)
+			media, _ := result["media"].(map[string]any)
+			sum := sha256.Sum256(mp4)
+			actual := hex.EncodeToString(sum[:])
+			if id := asStr(raw["id"]); id != "" && id != remoteID {
+				return StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "ARTIFACT_IDENTITY_MISMATCH"}, nil
+			}
+			for _, claimed := range []any{result["content_sha256"], media["sha256"]} {
+				if claimed != nil && asStr(claimed) != actual {
+					return StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "ARTIFACT_DIGEST_MISMATCH"}, nil
+				}
+			}
+			if asStr(result["content_sha256"]) == actual {
+				verified := map[string]any{"sha256": actual}
+				for _, key := range []string{"duration_seconds", "video_duration_seconds", "frames", "width", "height"} {
+					if v, ok := media[key].(float64); ok && v > 0 {
+						verified[key] = v
+					}
+				}
+				res.Output = map[string]any{"media": verified, "output_sha256": actual}
+			}
+		}
 		if w.Endpoint == "lipsync" {
 			opPrefix = "videolipsync."
 		}

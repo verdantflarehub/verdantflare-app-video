@@ -682,7 +682,13 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 				t.StageOutputs["execution"] = res.Output["execution"]
 				t.StageOutputs["output_sha256"] = res.Output["output_sha256"]
 			}
-			if w.Endpoint == "lipsync" && res.Output != nil {
+			// A later post-processing stage produces a different file. Do not
+			// attribute the first H3 stage's digest or duration to that file.
+			if t.Tool == "videoh3.generate" {
+				delete(t.StageOutputs, "output_sha256")
+				delete(t.StageOutputs, "media")
+			}
+			if (w.Endpoint == "lipsync" || w.Endpoint == "videos") && res.Output != nil {
 				for _, k := range []string{"output_sha256", "runtime_metrics", "media"} {
 					if v, ok := res.Output[k]; ok && v != nil {
 						t.StageOutputs[k] = v

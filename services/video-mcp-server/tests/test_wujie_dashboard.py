@@ -140,6 +140,58 @@ class TestVideoWujieDashboard(unittest.TestCase):
                                 f"Overlapping rules: {rules[i]} vs {rules[j]}",
                             )
 
+    @mock.patch.dict(os.environ, {
+        "STUDIO_APP_VIDEO_MCP_TOKEN": "studio-video-secret",
+        "VIDEO_PROJECT_SERVICE_URL": "https://project.invalid",
+        "VIDEO_PROJECT_SERVICE_TOKEN": "test-only",
+    })
+    def test_personal_history_rechecks_access_before_paging(self) -> None:
+        def create(project):
+            return self.tasks.create(
+                project_id=project, idempotency_key=project, input_digest="sha256:" + project,
+                runtime_task_id=project, status="failed", request={"prompt": project},
+                authority={"organization_id": "org-a", "user_id": "alice"},
+            )
+
+        offline = False
+
+        def project_open(request):
+            self.assertEqual(request.url.path, "/internal/v1/project/open")
+            project = json.loads(request.content)["project_id"]
+            if offline and project == "private":
+                return httpx.Response(503)
+            allowed = project == "shared" or request.headers["X-User-Id"] == "alice"
+            return httpx.Response(200 if allowed else 403)
+
+        private = create("private")
+        headers = {"Authorization": "Bearer studio-video-secret", "X-Station-Id": "station-1"}
+        alice = {**headers, "X-Organization-Id": "org-a", "X-User-Id": "alice"}
+        bob = {**alice, "X-User-Id": "bob"}
+        with httpx.Client(transport=httpx.MockTransport(project_open)) as client, \
+                mock.patch.object(self.executor, "client", client):
+            offline = True
+            with self.subTest("single authorization outage"):
+                self.assertEqual(self.client.get("/api/tasks", headers=alice).status_code, 502)
+            shared = create("shared")
+            with self.subTest("parallel authorization outage"):
+                self.assertEqual(self.client.post("/video/api/tasks/query", json={}, headers=alice).status_code, 502)
+                self.assertEqual(self.client.get("/api/tasks/stats", headers=alice).status_code, 502)
+            offline = False
+            self.assertEqual(self.client.get("/api/tasks/stats", headers=alice).json()["total"], 2)
+            self.assertEqual(self.client.get("/api/tasks/stats", headers=bob).json()["total"], 1)
+            page = self.client.get("/api/tasks?limit=1", headers=bob).json()
+            self.assertEqual(page["total"], 1)
+            self.assertEqual(page["tasks"][0]["task_id"], shared.video_task_id)
+            detail = "/api/tasks/" + private.video_task_id
+            self.assertEqual(self.client.get(detail, headers=bob).status_code, 403)
+            other = {**alice, "X-Organization-Id": "org-b"}
+            self.assertEqual(self.client.get("/api/tasks", headers=other).json()["total"], 0)
+            for path in ("/api/tasks", "/api/tasks/stats", detail):
+                with self.subTest(path=path):
+                    self.assertEqual(self.client.get(path, headers=headers).status_code, 403)
+            with mock.patch.dict(os.environ, {"VIDEO_PROJECT_SERVICE_TOKEN": ""}):
+                self.assertEqual(self.client.get("/api/tasks", headers=alice).status_code, 502)
+
     def test_wujie_json_media_and_multi_tenant_isolation(self) -> None:
         mp4_bytes = b"MP4-FIXTURE-PAYLOAD-" * 512
         png_bytes = b"\x89PNG\r\n\x1a\nREFERENCE-IMAGE-PAYLOAD"

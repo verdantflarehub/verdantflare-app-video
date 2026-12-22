@@ -125,6 +125,19 @@ def build_wujie_dashboard_bundle(
     }
 
 
+def _require_history_identity() -> None:
+    """Only an entirely standalone dashboard may omit the Studio principal."""
+    url = os.environ.get("VIDEO_PROJECT_SERVICE_URL", "").strip()
+    token = os.environ.get("VIDEO_PROJECT_SERVICE_TOKEN", "").strip()
+    if not url and not token:
+        return
+    if not url or not token:
+        raise ExecutionError("project authorization is not configured")
+    caller = CALLER.get() or {}
+    if not all(str(caller.get(key) or "").strip() for key in ("user_id", "organization_id")):
+        raise PermissionError("verified Studio identity required")
+
+
 def _record_organization_id(record: TaskRecord) -> str:
     if isinstance(record.authority, dict):
         org = str(record.authority.get("organization_id") or "").strip()
@@ -705,7 +718,11 @@ class Dashboard:
             try:
                 self._authorize_record_for_caller(rep, require_write=False)
                 return True
-            except (PermissionError, ValueError, httpx.HTTPError, ExecutionError):
+            except (PermissionError, ValueError):
+                return False
+            except (httpx.HTTPError, ExecutionError):
+                if project_auth_configured:
+                    raise
                 return False
 
         results: dict[tuple, bool] = {}
@@ -720,10 +737,8 @@ class Dashboard:
                     for key, rep in auth_groups.items()
                 }
                 for key, fut in futures.items():
-                    try:
-                        results[key] = fut.result()
-                    except Exception:
-                        results[key] = False
+                    # A failed authorization service must not produce a partial library.
+                    results[key] = fut.result()
 
         return [record for record, key in record_keys if key is None or results.get(key, False)]
 
@@ -1572,6 +1587,8 @@ class Dashboard:
                 or "/video-chunk/" in action
                 or ("/api/artifacts/" in action and "/chunk/" in action)
             )
+            if action.startswith(("/api/dashboard", "/api/tasks", "/api/artifacts/", "/api/orders/")):
+                _require_history_identity()
             if action == "/api/model-catalog":
                 value = self.executor.catalog_view()
             elif action == "/api/capabilities":

@@ -423,4 +423,17 @@ func TestLivePostgres(t *testing.T) {
 	if err != nil || !replayed || a.TaskID != b.TaskID {
 		t.Fatalf("live replay: %v %v", replayed, err)
 	}
+	for _, q := range []struct{ org, project, key string }{
+		{"other", "p", key}, {"o", "other", key}, {"o", "p", key + "-other"},
+	} {
+		if _, err := l.FindSubmission(q.org, q.project, q.key); !errors.Is(err, operator.ErrNotFound) {
+			t.Fatalf("wrong submission scope: %v", err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		found, err := l.FindSubmission("o", "p", key)
+		if err != nil || found.TaskID != a.TaskID || found.Status != a.Status || found.UserID != a.UserID {
+			t.Fatalf("read-only lookup: %+v %v", found, err)
+		}
+	}
 }

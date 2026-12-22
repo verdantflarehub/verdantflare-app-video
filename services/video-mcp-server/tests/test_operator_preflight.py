@@ -136,6 +136,48 @@ director:
             self.assertEqual(sent["image_guides"], new["request"]["image_guides"])
             self.assertEqual(sent["seed"], 42)
 
+    def test_creation_reference_preflight_submit_and_read_only_recovery(self):
+        self.profile["submissionLookup"] = True
+        args = dict(self.args, mode="reference_to_video", duration_seconds=5,
+                    prompt="  Rain at dusk.  ", quality_profile="fasth3-nvfp4")
+        del args["image_guidance"]
+        check = server.video_preflight(**args).structured_content
+        self.assertTrue(check["submission_lookup"])
+        self.assertEqual(check["prompt"], args["prompt"].strip())
+        self.assertEqual(check["resolved_output"]["video_duration_seconds"], 124 / 24)
+        self.assertEqual(check["reference_mapping"][0]["artifact_id"], args["references"]["images"][0]["artifact_id"])
+        self.assert_no_production()
+
+        key = "01980000-0000-7000-8000-000000000013:" + "a" * 64
+        task = "vec-20261222000000-0001"
+        calls = []
+
+        def handle(request):
+            params = json.loads(request.content)["params"]
+            values = params["arguments"]
+            calls.append(params["name"])
+            self.assertEqual(values["project_id"], "project-1")
+            self.assertEqual(request.headers["X-User-Id"], "user-1")
+            if params["name"] == "videoh3.generate":
+                self.assertEqual(values["request_id"], key)
+                self.assertEqual(request.headers["X-Idempotency-Key"], key)
+                for field in ("references", "prompt", "aspect_ratio", "duration_seconds", "quality_profile", "route"):
+                    self.assertEqual(values[field], args[field])
+            else:
+                self.assertEqual(values, {"project_id": "project-1", "idempotency_key": key})
+            receipt = {"task_id": task, "project_id": "project-1", "idempotency_key": key, "status": "queued"}
+            return httpx.Response(200, json={"result": {"structuredContent": receipt}})
+
+        operator_forward.set_client(self.enterContext(httpx.Client(transport=httpx.MockTransport(handle))))
+        with patch.object(server, "_active_tasks", return_value=self.tasks):
+            created = server.video_create(**args, idempotency_key=key).structured_content
+            self.assertEqual(created["video_task_id"], task)
+            for _ in range(2):
+                found = server.video_status(project_id="project-1", idempotency_key=key).structured_content
+                self.assertEqual((found["task_id"], found["video_task_id"]), (task, task))
+        self.assertEqual(calls, ["videoh3.generate", "videoh3.status", "videoh3.status"])
+        self.assert_no_production()
+
     def test_scaled_zero_is_validated_using_real_media_and_expected_frame_bucket(self):
         result = self.preflight()
         self.assertFalse(result.is_error)

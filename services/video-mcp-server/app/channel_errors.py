@@ -140,6 +140,7 @@ MESSAGES.update({
     "higgsfield_not_configured": "The Higgsfield membership connection is not configured.",
     "higgsfield_result_not_ready": "The original Higgsfield result is not ready for collection.",
     "task_not_found": "The requested video task is unavailable to the current identity.",
+    "submission_lookup_unavailable": "Cannot verify the original video submission. Check its status again; do not submit a new task.",
 })
 
 

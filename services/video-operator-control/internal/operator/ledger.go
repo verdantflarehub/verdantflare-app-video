@@ -117,6 +117,7 @@ func (cur Task) MatchesSubmission(t Task) bool {
 // same contract in the operator's Core-issued PostgreSQL schema (app_<app_id>).
 type TaskLedger interface {
 	CreateOrReplay(t Task) (Task, bool, error)
+	FindSubmission(orgID, projectID, key string) (Task, error)
 	Update(id string, fn func(*Task)) (Task, error)
 	Get(orgID, id string) (Task, error)
 	List(orgID, projectID string) []Task
@@ -183,6 +184,19 @@ func (l *Ledger) Update(id string, fn func(*Task)) (Task, error) {
 	fn(t)
 	t.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	return clone(t), nil
+}
+
+// FindSubmission uses the same unique identity as CreateOrReplay without
+// starting a job or truncating the search to a page of visible history.
+func (l *Ledger) FindSubmission(orgID, projectID, key string) (Task, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, t := range l.tasks {
+		if t.OrganizationID == orgID && t.ProjectID == projectID && t.IdempotencyKey == key {
+			return clone(t), nil
+		}
+	}
+	return Task{}, ErrNotFound
 }
 
 // Get returns a task visible to the organization.

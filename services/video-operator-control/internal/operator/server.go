@@ -422,6 +422,9 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	if s.Profile.AppID == "tela" {
 		payload["projectRequired"] = p.ProjectID == ""
 	}
+	if s.Profile.StatusTool == "videoh3.status" {
+		payload["submissionLookup"] = s.ProjectACL != nil
+	}
 	if s.Profile.Capabilities != nil {
 		payload["capabilities"] = s.Profile.Capabilities()
 	}
@@ -544,7 +547,7 @@ func (s *Server) forwardEngineRead(w http.ResponseWriter, r *http.Request, sub, 
 // ---- task API (UI trial runs) ----
 
 func (s *Server) taskProjectAccess(ctx context.Context, p principal, project, requested string) (int, error) {
-	if !s.Profile.ProjectScopedReads {
+	if !s.Profile.ProjectScopedReads && !(s.Profile.StatusTool == "videoh3.status" && s.ProjectACL != nil) {
 		return http.StatusOK, nil
 	}
 	if project == "" || (p.ProjectID != "" && p.ProjectID != project) || (requested != "" && requested != project) {
@@ -554,6 +557,9 @@ func (s *Server) taskProjectAccess(ctx context.Context, p principal, project, re
 		return http.StatusServiceUnavailable, errors.New("PROJECT_UNAVAILABLE: project verifier unavailable")
 	}
 	if err := s.ProjectACL.VerifyProject(ctx, p.UserID, p.OrgID, project); err != nil {
+		if s.Profile.StatusTool == "videoh3.status" && errCode(err) != "PERMISSION_DENIED" && errCode(err) != "NOT_FOUND" {
+			return http.StatusServiceUnavailable, errors.New("PROJECT_UNAVAILABLE: project verifier unavailable")
+		}
 		return http.StatusForbidden, errors.New("PERMISSION_DENIED: project access unavailable")
 	}
 	return http.StatusOK, nil
@@ -574,6 +580,30 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		// empty scope to List, where it means all projects in the organization.
 		if s.Profile.AppID == "tela" && p.ProjectID == "" {
 			writeJSON(w, http.StatusOK, map[string]any{"items": []Task{}, "projectRequired": true})
+			return
+		}
+		if s.Profile.StatusTool == "videoh3.status" && s.ProjectACL != nil && p.ProjectID == "" {
+			// The engine dashboard can be opened without a current project.
+			// Authorize each distinct project once and never send a partial page on outage.
+			visible := []Task{}
+			checked := map[string]bool{}
+			for _, t := range s.Ledger.List(p.OrgID, "") {
+				if t.Hidden || t.ProjectID == "" || t.OrganizationID != p.OrgID {
+					continue
+				}
+				if _, ok := checked[t.ProjectID]; !ok {
+					code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, "")
+					if code == http.StatusServiceUnavailable {
+						writeErr(w, code, errCode(err), err.Error())
+						return
+					}
+					checked[t.ProjectID] = err == nil
+				}
+				if checked[t.ProjectID] {
+					visible = append(visible, t)
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"items": visible})
 			return
 		}
 		if code, err := s.taskProjectAccess(r.Context(), p, p.ProjectID, ""); err != nil {
@@ -680,6 +710,17 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusOK, t)
 			return
+		}
+		if s.Profile.StatusTool == "videoh3.status" && s.ProjectACL != nil {
+			current, err := s.Ledger.Get(p.OrgID, id)
+			if err != nil || current.Hidden {
+				writeErr(w, http.StatusNotFound, "NOT_FOUND", "task not found")
+				return
+			}
+			if code, err := s.taskProjectAccess(r.Context(), p, current.ProjectID, ""); err != nil {
+				writeErr(w, code, errCode(err), err.Error())
+				return
+			}
 		}
 		t, err := s.cancel(p.OrgID, id)
 		if err != nil {
@@ -964,6 +1005,38 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			call.Arguments = map[string]any{}
 		}
 		spec, _ := s.Profile.tool(call.Name)
+		if raw, present := call.Arguments["idempotency_key"]; present && call.Name == "videoh3.status" && call.Name == s.Profile.StatusTool {
+			// Private forwarding variant of status. No scheduler, wake-up or replay.
+			key, _ := raw.(string)
+			project, _ := call.Arguments["project_id"].(string)
+			if r.Header.Get("X-Forwarded-Tool-Alias") != "true" || len(call.Arguments) != 2 ||
+				key == "" || strings.TrimSpace(key) != key || len([]rune(key)) > 128 || project == "" || p.ProjectID != project {
+				writeMCPToolError(w, http.StatusBadRequest, rpc.ID, "INVALID_ARGUMENT", "invalid submission lookup")
+				return
+			}
+			if s.ProjectACL == nil {
+				writeMCPToolError(w, http.StatusServiceUnavailable, rpc.ID, "PROJECT_UNAVAILABLE", "project verifier unavailable")
+				return
+			}
+			if code, err := s.taskProjectAccess(r.Context(), p, project, project); err != nil {
+				writeMCPToolError(w, code, rpc.ID, errCode(err), err.Error())
+				return
+			}
+			t, err := s.Ledger.FindSubmission(p.OrgID, project, key)
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				writeMCPToolError(w, http.StatusServiceUnavailable, rpc.ID, "LEDGER_UNAVAILABLE", "task lookup unavailable")
+				return
+			}
+			if err != nil || t.Hidden || t.UserID != p.UserID || t.OrganizationID != p.OrgID || t.ProjectID != project ||
+				t.IdempotencyKey != key || t.AppID != s.Profile.AppID || t.Tool != "videoh3.generate" {
+				writeMCPToolError(w, http.StatusNotFound, rpc.ID, "SUBMISSION_NOT_FOUND", "submission not found")
+				return
+			}
+			writeMCPToolResult(w, http.StatusOK, rpc.ID, map[string]any{
+				"task_id": t.TaskID, "project_id": project, "idempotency_key": key, "status": t.Status,
+			}, false)
+			return
+		}
 		if call.Name == s.Profile.StatusTool || spec.TaskRead || spec.TaskCancel {
 			_ = s.stopped(r.Context())
 			id, _ := call.Arguments["task_id"].(string)

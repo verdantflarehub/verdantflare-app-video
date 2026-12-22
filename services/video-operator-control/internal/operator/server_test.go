@@ -43,6 +43,97 @@ func do(s http.Handler, method, path, body string, hdr map[string]string) *httpt
 }
 
 var user = map[string]string{"X-User-Id": "u1", "X-Organization-Id": "org-1"}
+
+type h3DashboardAccess struct {
+	calls   map[string]int
+	offline bool
+}
+
+func (a *h3DashboardAccess) VerifyProject(_ context.Context, userID, orgID, project string) error {
+	a.calls[project]++
+	if a.offline {
+		return errors.New("PROJECT_UNAVAILABLE: offline")
+	}
+	if userID != "u1" || orgID != "org-1" || project != "mine" {
+		return errors.New("PERMISSION_DENIED: no access")
+	}
+	return nil
+}
+
+func TestH3DashboardWithoutProjectChecksEachProject(t *testing.T) {
+	p := profiles.EngineClusterProfile()
+	stopped := false
+	s, _ := newServer(p, profiles.EngineClusterPlanner(p.Workloads), &stopped)
+	acl := &h3DashboardAccess{calls: map[string]int{}}
+	s.ProjectACL = acl
+	var ids []string
+	for _, project := range []string{"mine", "mine", "other"} {
+		task, _, err := s.Ledger.CreateOrReplay(operator.Task{AppID: p.AppID, Tool: "videoh3.generate", OrganizationID: "org-1", UserID: "u1",
+			ProjectID: project, IdempotencyKey: strings.Repeat("a", len(ids)+1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, task.TaskID)
+	}
+	list := do(s, "GET", "/api/v1/tasks", "", user)
+	body := list.Body.String()
+	if list.Code != 200 || !strings.Contains(body, ids[0]) || !strings.Contains(body, ids[1]) || strings.Contains(body, ids[2]) ||
+		acl.calls["mine"] != 1 || acl.calls["other"] != 1 {
+		t.Fatalf("list: status=%d calls=%v body=%s", list.Code, acl.calls, body)
+	}
+	if cancel := do(s, "POST", "/api/v1/tasks/"+ids[2]+"/cancel", "{}", user); cancel.Code != 403 {
+		t.Fatalf("cancel: %d", cancel.Code)
+	}
+	acl.offline = true
+	if failed := do(s, "GET", "/api/v1/tasks", "", user); failed.Code != 503 || strings.Contains(failed.Body.String(), ids[0]) {
+		t.Fatalf("project unavailable: %d %s", failed.Code, failed.Body)
+	}
+}
+
+func TestH3SubmissionRecovery(t *testing.T) {
+	p := profiles.EngineClusterProfile()
+	stopped := true
+	s, _ := newServer(p, profiles.EngineClusterPlanner(p.Workloads), &stopped)
+	h := map[string]string{"X-User-Id": "u1", "X-Organization-Id": "org-1", "X-Project-Id": "p1", "X-Forwarded-Tool-Alias": "true"}
+	row, _, err := s.Ledger.CreateOrReplay(operator.Task{AppID: p.AppID, Tool: "videoh3.generate", OrganizationID: "org-1",
+		UserID: "u1", ProjectID: "p1", IdempotencyKey: "original", Params: map[string]any{"prompt": "private"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]any{"project_id": "p1", "idempotency_key": "original"}
+	lookup := func(want int) string {
+		t.Helper()
+		w := do(s, "POST", "/mcp", mcpCall("videoh3.status", args), h)
+		body := w.Body.String()
+		if w.Code != want || strings.Contains(body, "private") || (want == 200) != strings.Contains(body, row.TaskID) {
+			t.Fatalf("status=%d, want=%d, %s", w.Code, want, body)
+		}
+		return body
+	}
+	lookup(503)
+	s.ProjectACL = allowProject{}
+	lookup(200)
+	h["X-User-Id"] = "u2"
+	lookup(404)
+	h["X-User-Id"] = "u1"
+	h["X-Organization-Id"] = "org-2"
+	lookup(404)
+	h["X-Organization-Id"] = "org-1"
+	args["project_id"] = "p2"
+	lookup(400)
+	args["project_id"] = "p1"
+	args["task_id"] = row.TaskID
+	lookup(400)
+	delete(args, "task_id")
+	if _, err = s.Ledger.Update(row.TaskID, func(task *operator.Task) { task.Hidden = true }); err != nil {
+		t.Fatal(err)
+	}
+	lookup(404)
+	if s.Ledger.InFlight() != 1 {
+		t.Fatal("read changed the queue")
+	}
+}
+
 var admin = map[string]string{"X-User-Id": "u1", "X-Organization-Id": "org-1", "X-App-Manage": "true"}
 
 func mcpCall(name string, args map[string]any) string {

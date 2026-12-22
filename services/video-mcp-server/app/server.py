@@ -27,7 +27,8 @@ from .content_rating import ContentRatingError, ContentRatingStore, include_nsfw
 from .executor import ExecutionError, VideoExecutor
 from .channel_errors import MESSAGES, tool_errors
 from . import operator_forward
-from .dashboard import Dashboard, _etag_matches, public_admission_reconciliation, public_gpu_queue, public_task
+from .dashboard import (Dashboard, _etag_matches, _record_organization_id, _require_history_identity,
+                        public_admission_reconciliation, public_gpu_queue, public_task)
 from .registry import EtcdRegistry
 from .collection import public_collection
 from .tasks import TaskConflict, TaskNotFound, TaskRecord, TaskStore
@@ -61,6 +62,22 @@ def _active_ratings() -> ContentRatingStore:
 
 def _is_task_nsfw(record) -> bool:
     return _active_tasks().is_record_nsfw(record, _active_ratings())
+
+
+def _project_auth_enabled() -> bool:
+    return bool(os.getenv("VIDEO_PROJECT_SERVICE_URL", "").strip()
+                or os.getenv("VIDEO_PROJECT_SERVICE_TOKEN", "").strip())
+
+
+def _check_task_access(record: TaskRecord, *, write: bool = False) -> None:
+    # A known task number is not a capability. This also covers native H3,
+    # which has no channel adapter to perform the normal permission check.
+    if _project_auth_enabled():
+        _require_history_identity()
+        actor = authorize(executor.client, record.project_id, require_write=write)
+        org = _record_organization_id(record)
+        if org and org != actor["organization_id"]:
+            raise PermissionError("organization_mismatch")
 
 
 def _resolve_rating_target(version_id: str, project_id: str | None = None) -> tuple[str, str, str | None]:
@@ -120,13 +137,21 @@ VIDEO_TOOLS_SCHEMA = [
     },
     {
         "name": "video.status",
-        "description": "Query status, timing, and stage of a video task.",
+        "description": "Read by task ID or recover your own submission by project and original idempotency key.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task_id": {"type": "string", "description": "Video task ID"},
                 "video_task_id": {"type": "string", "description": "Alias for task_id"},
+                "project_id": {"type": "string"},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
             },
+            "oneOf": [
+                {"anyOf": [{"required": ["task_id"]}, {"required": ["video_task_id"]}],
+                 "not": {"anyOf": [{"required": ["project_id"]}, {"required": ["idempotency_key"]}]}},
+                {"required": ["project_id", "idempotency_key"],
+                 "not": {"anyOf": [{"required": ["task_id"]}, {"required": ["video_task_id"]}]}},
+            ],
         },
     },
     {
@@ -1417,6 +1442,7 @@ def video_cancel(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
         return forwarded
     t_store = _active_tasks()
     existing = t_store.get(tid)
+    _check_task_access(existing, write=True)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
     if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal", "apimart"}:
@@ -1459,7 +1485,24 @@ def video_cancel(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
 
 @mcp.tool(name="video.status")
 @tool_errors
-def video_status(video_task_id: str = "", task_id: str = "") -> types.CallToolResult:
+def video_status(video_task_id: str = "", task_id: str = "", project_id: str | None = None,
+                 idempotency_key: str | None = None) -> types.CallToolResult:
+    if project_id is not None or idempotency_key is not None:
+        key = idempotency_key
+        if (task_id or video_task_id or not project_id or project_id != require_project_id(project_id)
+                or not key or key != key.strip() or len(key) > 128):
+            raise ValueError("invalid_submission_lookup")
+        actor = authorize(executor.client, project_id, require_write=False)
+        local = _active_tasks().find_idempotency(project_id, key, unique=True)
+        remote = operator_forward.lookup_h3(project_id, key)
+        if remote and local is None:
+            return _result(remote)
+        if (not local or remote or not local.authority or local.project_id != project_id
+                or local.idempotency_key != key or _is_task_nsfw(local)
+                or any(not actor.get(k) or local.authority.get(k) != actor[k] for k in ("user_id", "organization_id"))):
+            raise TaskNotFound("submission_not_found")
+        return _result({"task_id": local.video_task_id, "video_task_id": local.video_task_id,
+                        "project_id": project_id, "idempotency_key": key, "status": local.status})
     tid = video_task_id or task_id
     if not tid:
         return _result({"error": "task_id is required"})
@@ -1467,6 +1510,7 @@ def video_status(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
         return forwarded
     t_store = _active_tasks()
     existing = t_store.get(tid)
+    _check_task_access(existing)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
     if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal", "apimart"}:
@@ -1517,6 +1561,7 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
     t_store = _active_tasks()
     a_store = _active_artifacts()
     existing = t_store.get(tid)
+    _check_task_access(existing)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
     if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal", "apimart"}:
@@ -1609,6 +1654,9 @@ def video_list(
         raise ValueError("invalid_list_parameters")
     t_store = _active_tasks()
     r_store = _active_ratings()
+    _require_history_identity()
+    if project_id and _project_auth_enabled():
+        authorize(executor.client, project_id, require_write=False)
     candidates, _ = t_store.list_tasks(project_id=project_id, service=service, route=route,
         status=status, limit=None, offset=0, include_nsfw=False, ratings_store=r_store)
     actor = CALLER.get()
@@ -1618,7 +1666,9 @@ def video_list(
         if actor is not None or item.authority or item.service in {"higgsfield", "google-flow"}:
             if not actor or not actor.get("user_id") or not actor.get("organization_id"):
                 continue
-            if item.authority and item.authority.get("organization_id") != actor["organization_id"]:
+            org = _record_organization_id(item)
+            if (item.authority and item.authority.get("organization_id") != actor["organization_id"]
+                    or org and org != actor["organization_id"]):
                 continue
             if item.order_id and item.service in {"google", "grok", "fal", "apimart"} and (
                     not item.authority or item.authority.get("user_id") != actor["user_id"]):
@@ -1810,6 +1860,15 @@ async def artifact_content(request: Request) -> Response:
         t_store = _active_tasks()
         r_store = _active_ratings()
         record = a_store.get(artifact_id)
+        scoped = _project_auth_enabled() and not request.url.path.startswith("/runtime-artifacts/")
+        if scoped:
+            try:
+                _require_history_identity()
+                await asyncio.to_thread(authorize, executor.client, record.project_id, require_write=False)
+            except (PermissionError, ValueError):
+                return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
+            except (ExecutionError, httpx.HTTPError):
+                return JSONResponse({"code": "AUTHORITY_UNAVAILABLE"}, status_code=503)
         if not include_nsfw_from_headers(request.headers):
             if r_store.is_nsfw(artifact_id):
                 return JSONResponse({"error": "artifact_not_found"}, status_code=404)
@@ -1818,7 +1877,7 @@ async def artifact_content(request: Request) -> Response:
                 return JSONResponse({"error": "artifact_not_found"}, status_code=404)
         etag = f'"{record.sha256}"'
         cache_headers = {
-            "Cache-Control": "private, max-age=2592000, immutable",
+            "Cache-Control": "private, no-store" if scoped else "private, max-age=2592000, immutable",
             "ETag": etag,
         }
         if _etag_matches(request.headers.get("if-none-match"), etag):
@@ -1912,7 +1971,8 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         raw_path = request.url.path
         norm_path = raw_path[len("/video"):] if raw_path.startswith("/video/") else raw_path
-        if norm_path == "/health" or norm_path.startswith(("/runtime-artifacts/", "/artifacts/")):
+        if (norm_path == "/health" or raw_path.startswith("/runtime-artifacts/") or
+                (norm_path.startswith("/artifacts/") and not _project_auth_enabled())):
             return await call_next(request)
         if norm_path in {"/dashboard", "/dashboard/"} or norm_path.startswith(("/dashboard/frontend/", "/dashboard/static/", "/dashboard/tasks/")):
             response = await call_next(request)
@@ -1921,7 +1981,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             response.headers["Referrer-Policy"] = "no-referrer"
             return response
         tokens = expected_video_bearer_tokens()
-        if norm_path.startswith(("/api/", "/internal/")) and not tokens:
+        if norm_path.startswith(("/api/", "/internal/", "/artifacts/")) and not tokens:
             return JSONResponse({"code": "AUTHENTICATION_NOT_CONFIGURED", "error": "authentication_not_configured"}, status_code=503)
         bridge = os.getenv("TELA_SUBMIT_TOKEN")
         credentials = request.headers.getlist("authorization")

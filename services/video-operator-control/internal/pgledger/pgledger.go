@@ -304,6 +304,16 @@ func (l *Ledger) Update(id string, fn func(*operator.Task)) (operator.Task, erro
 }
 
 // Get returns a task visible to the organization ("" = internal caller).
+func (l *Ledger) FindSubmission(orgID, projectID, key string) (operator.Task, error) {
+	ctx, cancel := l.ctx(context.Background())
+	defer cancel()
+	t, found, err := l.findByKey(ctx, operator.Task{OrganizationID: orgID, ProjectID: projectID, IdempotencyKey: key})
+	if err == nil && !found {
+		err = operator.ErrNotFound
+	}
+	return t, err
+}
+
 func (l *Ledger) Get(orgID, id string) (operator.Task, error) {
 	ctx, cancel := l.ctx(context.Background())
 	defer cancel()

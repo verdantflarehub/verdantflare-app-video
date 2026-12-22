@@ -212,8 +212,9 @@ class TaskStore:
                 pass
             raise
 
-    def find_idempotency(self, project_id: str, key: str) -> TaskRecord | None:
+    def find_idempotency(self, project_id: str, key: str, *, unique: bool = False) -> TaskRecord | None:
         self.ensure_ready()
+        match = None
         for path in self.root.glob("video_task_*.json"):
             raw = path.read_text(encoding="utf-8")
             # Unrelated legacy records may lack runtime fields. Fail closed
@@ -226,8 +227,12 @@ class TaskStore:
                     continue
             record = TaskRecord.model_validate_json(raw)
             if record.project_id == project_id and record.idempotency_key == key:
-                return record
-        return None
+                if not unique:
+                    return record
+                if match is not None:
+                    raise ValueError("ambiguous_submission")
+                match = record
+        return match
 
     def create(self, *, project_id: str, idempotency_key: str, input_digest: str,
                request: dict[str, object], runtime_task_id: str | None, status: str,

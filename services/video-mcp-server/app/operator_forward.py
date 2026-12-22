@@ -260,6 +260,7 @@ def h3_preflight_admission(*, project_id: str, route: str | None = None) -> dict
         "wake_on_task": True,
         "runtime_verified": False,
         "cancellable_while_queued": True,
+        "submission_lookup": profile.get("submissionLookup") is True,
     }
     out.update(_summarize_engine_cluster_queue(profile, route))
     return out
@@ -307,6 +308,25 @@ def h3_operator_route_health(route: str) -> dict | None:
         if queue_state.get("active_task_id"):
             out["active_task_id"] = queue_state["active_task_id"]
     return out
+
+
+def lookup_h3(project_id: str, key: str) -> dict | None:
+    """Only an explicit negative from a recovery-aware operator means absence."""
+    if not operator_url(ENGINE_CLUSTER):
+        return None
+    tool = OPERATORS[ENGINE_CLUSTER]["status_tool"]
+    code, body = call_tool(ENGINE_CLUSTER, tool, {"idempotency_key": key}, project_id=project_id)
+    data = _shape(code, body, canonical_tool=tool, app_id=ENGINE_CLUSTER, alias=False)
+    if code == 404 and data.get("error_code") == "SUBMISSION_NOT_FOUND":
+        return None
+    tid, state = data.get("task_id"), data.get("status")
+    if (code != 200 or data.get("error") or data.get("project_id") != project_id
+            or data.get("idempotency_key") != key or not isinstance(tid, str)
+            or operator_for_task(tid) != ENGINE_CLUSTER or data.get("video_task_id") != tid
+            or not isinstance(state, str) or not state):
+        raise RuntimeError("submission_lookup_unavailable")
+    return {"task_id": tid, "video_task_id": tid, "project_id": project_id,
+            "idempotency_key": key, "status": state}
 
 
 def status(task_id: str, *, project_id: str = "", action: str = "status") -> dict:
