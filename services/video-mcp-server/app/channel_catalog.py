@@ -12,6 +12,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
 from .channel_registry import ChannelRegistry, RegistryUnavailable
+from .channel_tokens import get_channel_token
 
 
 def connections(executor):
@@ -139,7 +140,9 @@ def supported_models(executor):
             'jimeng': {model: model for model in JIMENG_MODELS}}
 
 
-def supported_operation(channel, operation, identity=None):
+def supported_operation(channel, operation, identity=None, *, dynamic=False):
+    if dynamic:
+        return operation in {'video.generate', 'video.generate.reference', 'video.promote_sample', 'video.transform.lip_sync'}
     from .providers.fal import FAL_LIP_MODEL_ID
     if channel == 'fal' and identity == FAL_LIP_MODEL_ID:
         return operation == 'video.transform.lip_sync'
@@ -239,6 +242,14 @@ def project(executor):
         registry_error = None
     except (RegistryUnavailable, httpx.HTTPError, ValueError, TypeError, KeyError, OverflowError):
         registrations, registry_error = {}, 'channel_registry_unavailable'
+    for channel, reg in registrations.items():
+        exec_url = reg.get('execution_url', '')
+        if not exec_url:
+            continue
+        existing_url, existing_tok = installed.get(channel, ('', ''))
+        if channel not in installed or not existing_tok:
+            tok = existing_tok or get_channel_token(channel)
+            installed[channel] = (existing_url or exec_url, tok)
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = {channel: pool.submit(read_directory, channel, *connection) for channel, connection in installed.items()}
         directories = {channel: future.result() for channel, future in futures.items()}
@@ -277,26 +288,32 @@ def project(executor):
                     model['declaration_source'] = 'video_adapter'
                 for field in ('team_profiles', 'supplier_profiles', 'billing_modes'):
                     model.setdefault(field, [])
+                is_dynamic = bool((registered or {}).get('dynamic')) or channel not in supported
                 adapter = facts.get(channel, {})
-                if channel in {'higgsfield', 'google-flow', 'apimart'}:
+                if channel in {'higgsfield', 'google-flow', 'apimart', 'jimeng'}:
                     adapter = adapter.get(identity, {})
                 declared = declaration_profiles(cap)
                 if declared:
                     model['supplier_profiles'] = flow_supplier_profiles(cap) if channel == 'google-flow' else declared
-                    model['team_profiles'] = declaration_profiles(cap, adapter) if adapter else []
-                public_model = supported[channel].get(identity)
+                    model['team_profiles'] = (declaration_profiles(cap, adapter) if adapter else (declared if is_dynamic else []))
+                public_model = identity if is_dynamic else supported[channel].get(identity)
                 state = cap['execution_state']
-                adapter_ready = (executor.fal.connected() if channel == 'fal' else
-                                 adapter.get('configured') is True and adapter.get('enabled') is True)
+                if is_dynamic:
+                    dyn_url, dyn_tok = installed.get(channel, ('', ''))
+                    adapter_ready = bool(dyn_url and len(dyn_tok) >= 32)
+                else:
+                    adapter_ready = (executor.fal.connected() if channel == 'fal' else
+                                     adapter.get('configured') is True and adapter.get('enabled') is True)
+                op_ok = supported_operation(channel, cap['operation'], identity, dynamic=is_dynamic)
                 if state in {'disabled', 'catalog_only'}:
                     pass
-                elif public_model is None or not supported_operation(channel, cap['operation'], identity):
+                elif public_model is None or not op_ok:
                     state = 'catalog_only'
                 elif not registered:
                     state = 'unavailable'
                 elif not adapter_ready:
                     state = 'adapter_disconnected'
-                can_submit = (public_model is not None and supported_operation(channel, cap['operation'], identity)
+                can_submit = (public_model is not None and op_ok
                               and state in {'enabled', 'adapter_connected_unverified'}
                               and adapter_ready
                               and registry.permits(channel, 'video' if channel == 'google-flow' else cap['capability_id'], registrations)

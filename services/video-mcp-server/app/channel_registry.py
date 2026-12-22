@@ -19,6 +19,18 @@ def encoded(value):
     return base64.b64encode(value.encode()).decode()
 
 
+def _valid_dynamic_origin(url):
+    if not isinstance(url, str):
+        return None
+    cleaned = url.rstrip('/')
+    parsed = urlsplit(cleaned)
+    if (parsed.scheme not in {'http', 'https'} or not parsed.hostname
+            or not parsed.hostname.endswith('.svc.cluster.local')
+            or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path):
+        return None
+    return cleaned
+
+
 class ChannelRegistry:
     def __init__(self, origins, *, env=None, transport=None):
         env = os.environ if env is None else env
@@ -74,7 +86,14 @@ class ChannelRegistry:
                 values[key] = (value, int(raw.get('lease', 0)))
             live_leases = {}
             channels = {}
-            for channel, origin in self.origins.items():
+            discovered_names = set(self.origins.keys())
+            for key in values:
+                rel = key[len(prefix):]
+                parts = rel.split('/')
+                if len(parts) >= 2 and re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,63}', parts[0]):
+                    discovered_names.add(parts[0])
+            for channel in sorted(discovered_names):
+                origin = self.origins.get(channel)
                 base = prefix + channel + '/'
                 status, lease = values.get(base + 'status', ({}, 0))
                 entries = [(value, instance_lease) for key, (value, instance_lease) in values.items()
@@ -91,15 +110,25 @@ class ChannelRegistry:
                     live_leases[lease] = int(post('lease/timetolive', {'ID': str(lease)}, token).get('TTL', 0)) > 0
                 if not live_leases[lease]:
                     continue
+                def _origin_ok(entry_url):
+                    if origin is not None:
+                        return isinstance(entry_url, str) and entry_url.rstrip('/') == origin
+                    return _valid_dynamic_origin(entry_url) is not None
                 matches = [entry for entry, entry_lease in entries
                            if entry_lease == lease and entry.get('schema_version') == 1
                            and entry.get('service_identity') == channel
                            and entry.get('generation') == max(generations)
-                           and entry.get('execution_url', '').rstrip('/') == origin
+                           and _origin_ok(entry.get('execution_url', ''))
                            and isinstance(entry.get('capabilities'), list)]
                 if len(matches) == 1:
-                    channels[channel] = {'state': 'enabled', 'capabilities': matches[0]['capabilities'],
-                                         'version': matches[0].get('version'), 'lease_valid': True}
+                    channels[channel] = {
+                        'state': 'enabled',
+                        'capabilities': matches[0]['capabilities'],
+                        'version': matches[0].get('version'),
+                        'execution_url': matches[0]['execution_url'].rstrip('/'),
+                        'dynamic': origin is None,
+                        'lease_valid': True,
+                    }
             return channels
 
     def permits(self, channel, capability, registrations):
