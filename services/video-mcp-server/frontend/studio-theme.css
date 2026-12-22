@@ -616,6 +616,12 @@ html[data-embedded="true"]:not([data-theme="light"]) .badge-status.failed {
   color: var(--rose) !important;
 }
 
+html[data-embedded="true"] .badge-status.failed.original-only {
+  background: rgba(216, 154, 69, 0.18) !important;
+  border: 1px solid rgba(216, 154, 69, 0.45) !important;
+  color: var(--amber) !important;
+}
+
 html[data-embedded="true"] .badge-status.running {
   background: rgba(83, 121, 172, 0.18) !important;
   border: 1px solid rgba(83, 121, 172, 0.4) !important;

@@ -625,6 +625,7 @@ class DashboardTest(unittest.TestCase):
                 provider_state={"content_ref": {"version_id": "ver_1"}},
             ),
             runtime_stage="original_only",
+            media={"validation": "mismatch", "integrity": "passed"},
         )
         completed_generation = self.tasks.create(
             project_id="demo",
@@ -640,6 +641,9 @@ class DashboardTest(unittest.TestCase):
             snap = self.client.get("/api/dashboard", headers=self.headers).json()
             self.assertEqual(snap["counts"]["failed"], 5)
             self.assertEqual(snap["counts"]["cleanable_failed"], 2)
+            by_id = {item["video_task_id"]: item for item in snap["tasks"]}
+            self.assertEqual(by_id[mismatch_retained.video_task_id]["order"]["delivery"], "original_only")
+            self.assertEqual(by_id[mismatch_retained.video_task_id]["order"]["collection"], "stored")
 
             res = self.client.post(
                 "/api/tasks/cleanup",

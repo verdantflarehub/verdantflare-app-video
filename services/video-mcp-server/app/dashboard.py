@@ -1037,6 +1037,10 @@ class Dashboard:
                 order = order_rows[record.order_id]
                 item["order_summary"] = {k: order[k] for k in ("readable_count", "output_count", "mismatch_count", "recovery_count")}
                 item["order"] = next(o for o in order["outputs"] if o["task_id"] == record.video_task_id)
+            else:
+                order_payload = self._order_payload(record)
+                if order_payload is not None:
+                    item["order"] = order_payload
         return {"tasks": page_rows, "total": len(filtered), "page": page,
                 "page_size": size, "projects": projects, "project_options": options, "channels": channels, "counts": counts,
                 "completion_times": completion_times,
@@ -1136,6 +1140,21 @@ class Dashboard:
             ratings_store=ratings_store,
         )
 
+    @staticmethod
+    def _order_payload(record: TaskRecord) -> dict[str, Any] | None:
+        if not (record.order_id or record.service == "higgsfield"):
+            return None
+        from .generation_orders import snapshot as order_snapshot
+        payload = order_snapshot(record)
+        payload["can_recover"] = bool(
+            record.runtime_task_id and record.status == "failed"
+            and payload["collection"] not in {"stored", "expired"}
+            and ((record.order_id and record.runtime_stage == "collection_failed")
+                 or (record.service == "higgsfield" and record.runtime_stage in {
+                     "media_rejected", "original_only", "inspection_incomplete", "collecting"}))
+        )
+        return payload
+
     def detail(self, task_id, request=None):
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers) if request is not None else False
@@ -1144,15 +1163,9 @@ class Dashboard:
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)
         value = self._public_task(record, tasks_store)
-        if record.order_id or record.service == "higgsfield":
-            from .generation_orders import snapshot
-            value["order"] = snapshot(record)
-            value["order"]["can_recover"] = bool(
-                record.runtime_task_id and record.status == "failed"
-                and value["order"]["collection"] not in {"stored", "expired"}
-                and ((record.order_id and record.runtime_stage == "collection_failed")
-                     or (record.service == "higgsfield" and record.runtime_stage in {
-                         "media_rejected", "original_only", "inspection_incomplete", "collecting"})))
+        order_payload = self._order_payload(record)
+        if order_payload is not None:
+            value["order"] = order_payload
         value["task_id"] = record.video_task_id
         value.update(tasks_store.record_ui_fields(record, ratings_store, can_write=True))
         value["runtime_version"] = record.runtime_version or self.executor.runtime_version

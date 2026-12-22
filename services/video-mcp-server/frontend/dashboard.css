@@ -669,6 +669,12 @@ body {
   color: var(--rose);
 }
 
+.badge-status.failed.original-only {
+  background: rgba(216, 154, 69, 0.16);
+  border: 1px solid rgba(216, 154, 69, 0.45);
+  color: var(--amber);
+}
+
 .badge-status.cancelled {
   background: rgba(244, 241, 232, 0.08);
   border: 1px solid rgba(244, 241, 232, 0.2);
