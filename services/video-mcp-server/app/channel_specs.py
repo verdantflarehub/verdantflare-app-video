@@ -58,6 +58,22 @@ def reference_limits(route, model):
                      max_bytes={'images': 10 * mib if max_refs > 0 else 0, 'videos': 128 * mib if max_vrefs > 0 else 0, 'audios': 0},
                      formats={'images': ['PNG', 'JPEG', 'WebP'] if max_refs > 0 else [], 'videos': ['MP4'] if max_vrefs > 0 else [], 'audios': []},
                      by_mode=by_mode)
+    elif route == 'jimeng':
+        from .providers.jimeng import limits as jimeng_limits
+        lim = jimeng_limits(model)
+        value.update(
+            images=lim['images'],
+            videos=lim['videos'],
+            audios=lim['audios'],
+            total=lim['total'],
+            minimum_total=0,
+            max_bytes={'images': 50 * mib if lim['images'] else 0,
+                       'videos': 128 * mib if lim['videos'] else 0,
+                       'audios': 20 * mib if lim['audios'] else 0},
+            formats={'images': ['PNG', 'JPEG', 'WebP'] if lim['images'] else [],
+                     'videos': ['MP4'] if lim['videos'] else [],
+                     'audios': ['WAV/PCM', 'MP3'] if lim['audios'] else []},
+        )
     elif route == 'higgsfield':
         if model in {'happy_wan', 'magi_2'}:
             from .providers.higgsfield import MODELS
@@ -159,6 +175,17 @@ def effective_route(template, declaration, entry):
         effective['duration_seconds']['enum'] = list(MODEL_SPECS.get(model, {}).get('durations', (4, 6, 8)))
     elif route in {'google', 'grok'}:
         value['defaults']['by_mode'] = {'text_to_video': {'aspect_ratio': '16:9'}}
+    elif route == 'jimeng':
+        from .providers.jimeng import DEFAULT_RESOLUTIONS
+        value['defaults']['resolution'] = DEFAULT_RESOLUTIONS.get(model, '1080p')
+        value['defaults']['aspect_ratio'] = '16:9'
+        if model == 'kling_4_5_preview_promote':
+            effective['workflow_params'] = {
+                'type': 'object',
+                'required': ['source_video_task_id'],
+                'properties': {'source_video_task_id': {'type': 'string', 'minLength': 1}},
+                'additionalProperties': False,
+            }
     elif route == 'higgsfield':
         from .providers.higgsfield import DEFAULT_RESOLUTIONS
         value['defaults']['resolution'] = DEFAULT_RESOLUTIONS.get(model, '720p')

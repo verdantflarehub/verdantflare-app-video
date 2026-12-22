@@ -18,6 +18,8 @@ def connections(executor):
     return {
         **({'apimart': (executor.apimart.url, executor.apimart.token)}
            if getattr(executor, 'apimart', None) and executor.apimart.url else {}),
+        **({'jimeng': (executor.jimeng.url, executor.jimeng.token)}
+           if getattr(executor, 'jimeng', None) and executor.jimeng.url else {}),
         **({'google-flow': (executor.google_flow.url, executor.google_flow.token)}
            if getattr(executor, 'google_flow', None) and executor.google_flow.url else {}),
         'fal': (executor.fal.gateway_url, executor.fal.gateway_token),
@@ -126,19 +128,23 @@ def supported_models(executor):
     from .providers.google_flow import MODELS as FLOW_MODELS
     from .providers.higgsfield import MODELS as HF_MODELS
     from .providers.apimart import MODELS as APIMART_MODELS
+    from .providers.jimeng import MODELS as JIMENG_MODELS
     return {'apimart': {model: model for model in APIMART_MODELS},
             'fal': {FAL_MODEL_ID: FAL_PUBLIC_MODEL, FAL_SD2_MODEL_ID: FAL_SD2_PUBLIC_MODEL,
                     FAL_LIP_MODEL_ID: FAL_LIP_PUBLIC_MODEL},
             'grok': {model: model for model in GROK_MODELS},
             'google': {model: model for model in GOOGLE_MODELS},
             'google-flow': {model: model for model in FLOW_MODELS},
-            'higgsfield': {model: model for model in HF_MODELS}}
+            'higgsfield': {model: model for model in HF_MODELS},
+            'jimeng': {model: model for model in JIMENG_MODELS}}
 
 
 def supported_operation(channel, operation, identity=None):
     from .providers.fal import FAL_LIP_MODEL_ID
     if channel == 'fal' and identity == FAL_LIP_MODEL_ID:
         return operation == 'video.transform.lip_sync'
+    if channel == 'jimeng' and identity == 'kling_4_5_preview_promote':
+        return operation == 'video.promote_sample'
     return operation == ('video.generate.reference' if channel == 'fal' else 'video.generate')
 
 
@@ -154,6 +160,8 @@ def adapter_facts(executor):
         facts["google-flow"] = {item["model"]: item for item in executor.google_flow.capabilities()}
     if getattr(executor, 'apimart', None):
         facts['apimart'] = {item['model']: item for item in executor.apimart.capabilities()}
+    if getattr(executor, 'jimeng', None):
+        facts['jimeng'] = {item['model']: item for item in executor.jimeng.capabilities()}
     return facts
 
 

@@ -219,6 +219,8 @@ class VideoExecutor:
         from .providers.apimart import APIMartAdapter
         from .providers.apimart_orders import APIMartOrders
         self.apimart = APIMartAdapter(self.client, orders=APIMartOrders(self))
+        from .providers.jimeng import JimengAdapter
+        self.jimeng = JimengAdapter(self)
         from .providers.comfyui import ComfyUIVideoAdapter
         self.comfyui = ComfyUIVideoAdapter(self)
         from .delivery import Delivery
@@ -1638,6 +1640,7 @@ class VideoExecutor:
         routes.extend(self.higgsfield.capabilities())
         routes.extend(self.google_flow.capabilities())
         routes.extend(self.apimart.capabilities())
+        routes.extend(self.jimeng.capabilities())
         routes.append({"route": "fal", "model": FAL_LIP_PUBLIC_MODEL,
                        "configured": self.fal.connected() and self.fal.lip_sync_declared(),
                        "readiness": "not_checked", "limit_scope": "adapter",
