@@ -72,15 +72,18 @@ _RETAINED_FAILED_ORDER_STAGES = frozenset({
 })
 
 
-def is_generation_order_retained(record: TaskRecord) -> bool:
+def is_generation_order_retained(record: TaskRecord, *, allow_cleanup_unknown: bool = False) -> bool:
     """Return True when a task's generation order must be retained against deletion.
 
     Pure generation failures (status == 'failed' with no stored/staged original and
     not in a recoverable/collection-failed/mismatch stage) may be deleted cleanly.
+    When allow_cleanup_unknown is True (cleanup flow after status reconciliation),
+    stuck/timed-out queued/running orders without stored/staged originals or
+    completed remote generation may also be deleted cleanly.
     """
     if not (record.order_id or (record.service == "higgsfield" and record.runtime_task_id)):
         return False
-    if record.status != "failed":
+    if record.status == "succeeded":
         return True
     state = record.provider_state or {}
     if (
@@ -98,7 +101,11 @@ def is_generation_order_retained(record: TaskRecord) -> bool:
             return True
         if lifecycle.get("collection") in {"staged", "stored", "failed"}:
             return True
-    return False
+    if record.status in {"failed", "cancelled"}:
+        return False
+    if allow_cleanup_unknown:
+        return False
+    return True
 
 
 _FALLBACK_LOCKS_GUARD = threading.Lock()
@@ -408,14 +415,14 @@ class TaskStore:
             "content_rating_detail": rating_obj,
         }
 
-    def delete_task(self, task_id: str) -> dict[str, Any]:
+    def delete_task(self, task_id: str, *, allow_cleanup_unknown: bool = False) -> dict[str, Any]:
         record = self.get(task_id)
         with self.exclusive(), self.task_lock(record.video_task_id, purpose="write"):
             path = self.root / f"{record.video_task_id}.json"
             if not path.is_file():
                 raise TaskNotFound(f"Unknown task_id: {task_id}")
             latest = self.get(task_id)
-            if is_generation_order_retained(latest):
+            if is_generation_order_retained(latest, allow_cleanup_unknown=allow_cleanup_unknown):
                 raise TaskConflict("generation_order_retained")
             path.unlink(missing_ok=True)
             db = getattr(self._local, "connection", None)
