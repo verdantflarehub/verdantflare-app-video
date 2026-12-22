@@ -13,10 +13,11 @@ from . import film_archive, operator_forward
 from .artifact_output import uuid7
 from .delivery import CALLER, authorize
 from .imports import UUID7
+from .singularity import output_spec
 
 LOG = logging.getLogger(__name__)
 FIXED = dict(route="h3-singularity", model="minimax-h3-ref2va", mode="reference_to_video",
-             quality_profile="du-0", image_guidance="first_frame", duration_seconds=6, aspect_ratio="16:9")
+             quality_profile="du-0", image_guidance="first_frame", aspect_ratio="16:9")
 
 
 def project_call(client, operation, project, actor, **payload):
@@ -43,7 +44,23 @@ def checked_input(state, project, attempt, digest, import_status):
             state["input_digest"] != digest or not state.get("approval") or
             state["shot"]["schema_version"] != "vf.shot.nature/1"):
         raise ValueError("shot_preview_changed")
-    expected = {**FIXED, "project_id": project, "idempotency_key": "film-" + state["draft_id"],
+    # Pre-duration approved shots were all six seconds. Never reinterpret them
+    # using the duration of a new draft or an untrusted provider override.
+    shot = state["shot"]
+    duration = shot.get("duration_seconds", 6)
+    if type(duration) is not int or not 4 <= duration <= 15:
+        raise ValueError("shot_preview_changed")
+    cursor = 0
+    if not 1 <= len(shot["beats"]) <= 6:
+        raise ValueError("shot_preview_changed")
+    for index, beat in enumerate(shot["beats"], 1):
+        if (beat.get("id") != f"B{index}" or type(beat.get("start")) is not int
+                or type(beat.get("end")) is not int or beat["start"] != cursor or beat["end"] <= cursor):
+            raise ValueError("shot_preview_changed")
+        cursor = beat["end"]
+    if cursor != 24 * duration or type(spec.get("duration_seconds")) is not int:
+        raise ValueError("shot_preview_changed")
+    expected = {**FIXED, "duration_seconds": duration, "project_id": project, "idempotency_key": "film-" + state["draft_id"],
                 "references": refs, "prompt": "<Picture 1> " + " ".join(
                     [state["shot"]["composition"], state["shot"]["movement"]] +
                     [b["action"] for b in state["shot"]["beats"]])}
@@ -62,6 +79,12 @@ def checked_input(state, project, attempt, digest, import_status):
 def check_preflight(spec, result):
     actual = result.structured_content or {}
     mapping = actual.get("reference_mapping") or []
+    output = actual.get("resolved_output") or {}
+    expected = output_spec(spec["aspect_ratio"], spec["duration_seconds"])
+    if (not isinstance(output, dict) or output.get("frames") != expected["frames"]
+            or output.get("requested_seconds", spec["duration_seconds"]) != spec["duration_seconds"]
+            or output.get("fps", 24) != 24):
+        raise ValueError("shot_preview_changed")
     if (result.is_error or actual.get("status") != "validated" or actual.get("prompt") != spec["prompt"]
             or not actual.get("input_digest") or actual.get("image_guidance") != "first_frame"
             or actual.get("operator_app_id") != operator_forward.ENGINE_CLUSTER

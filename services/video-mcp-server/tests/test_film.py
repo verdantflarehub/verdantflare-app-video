@@ -19,8 +19,8 @@ class FilmTests(unittest.TestCase):
         frame = dict(import_id="imp_"+"d"*32, artifact_id=self.asset, sha256="b"*64,
                      content_ref={k: uuid7() for k in ("store_id", "version_id", "artifact_id")}, image_task_id="imgtask-1")
         shot = dict(schema_version="vf.shot.nature/1", frame=frame, composition="A leaf.", movement="Still.",
-                    beats=[dict(action="Rain falls.")])
-        spec = dict(**film.FIXED, prompt="<Picture 1> A leaf. Still. Rain falls.", project_id=self.project,
+                    beats=[dict(id="B1", start=0, end=144, action="Rain falls.")])
+        spec = dict(**film.FIXED, duration_seconds=6, prompt="<Picture 1> A leaf. Still. Rain falls.", project_id=self.project,
                     idempotency_key="film-"+self.draft, references={"images":[dict(artifact_id=self.asset,purpose="first frame")]})
         self.state = dict(phase="approved", request=spec, shot=shot, input_digest="a"*64, attempt=self.attempt,
                           approval="approved preview", draft_id=self.draft)
@@ -43,6 +43,30 @@ class FilmTests(unittest.TestCase):
         self.forward = self.patch(film.operator_forward, "forward", return_value=self.result)
         self.patch(film.operator_forward, "status", return_value=self.result)
         self.upload = self.patch(film.film_archive, "archive", return_value={"media":{"version_id":uuid7()}, "sha256":"b"*64})
+
+    def test_duration_and_beats_follow_approved_shot(self):
+        def resolve():
+            return film.checked_input(self.state, self.project, self.attempt, "a"*64, self.imported)
+        self.assertEqual(resolve()["duration_seconds"], 6)
+        shot = self.state["shot"]
+        request = self.state["request"]
+        shot["duration_seconds"] = 15
+        shot["beats"][0]["end"] = 360
+        with self.assertRaises(ValueError):
+            resolve()
+        request["duration_seconds"] = 15
+        self.assertEqual(resolve()["duration_seconds"], 15)
+        # H3 pads planned frames to the supported temporal grid.
+        receipt = self.preflight.return_value
+        with self.assertRaises(ValueError):
+            film.check_preflight(request, receipt)
+        receipt.structured_content["resolved_output"] = dict(frames=362, requested_seconds=15, fps=24)
+        self.assertEqual(film.check_preflight(request, receipt)["resolved_output"]["frames"], 362)
+        for duration, end in [(15, 144), (16, 384), (3, 72), (15.0, 360)]:
+            shot["duration_seconds"] = request["duration_seconds"] = duration
+            shot["beats"][0]["end"] = end
+            with self.assertRaises(ValueError):
+                resolve()
 
     def patch(self, target, attr, **kwargs):
         item = patch.object(target, attr, **kwargs)
