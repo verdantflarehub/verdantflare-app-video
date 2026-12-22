@@ -102,7 +102,7 @@ class TestVideoWujieDashboard(unittest.TestCase):
             self.assertEqual(decl["dashboard"]["entryRef"], "dashboard/index.html")
             self.assertEqual(decl["dashboard"]["appApiPolicyRef"], "video-mcp-dashboard-v1")
             self.assertEqual(decl["dashboard"]["requiredCapabilities"], ["app.request", "navigation.request"])
-            self.assertEqual(decl["dashboard"]["optionalCapabilities"], ["navigation.openApp"])
+            self.assertEqual(decl["dashboard"]["optionalCapabilities"], ["navigation.openApp", "video.creation"])
 
             computed_artifact_digest = "sha256:" + hashlib.sha256(r_idx.content).hexdigest()
             self.assertEqual(decl["dashboard"]["artifactDigest"], computed_artifact_digest)
@@ -121,9 +121,13 @@ class TestVideoWujieDashboard(unittest.TestCase):
             if CHART_STUDIO_DIR.is_dir():
                 chart_decl_bytes = (CHART_STUDIO_DIR / "dashboard-declaration.json").read_bytes()
                 chart_idx_bytes = (CHART_STUDIO_DIR / "asset-index.json").read_bytes()
-                self.assertEqual(r_decl.content, chart_decl_bytes)
-                self.assertEqual(r_idx.content, chart_idx_bytes)
-
+                # Market pins the last released bundle; compare bytes only at that version.
+                if json.loads(chart_decl_bytes)["appVersion"] == __version__:
+                    self.assertEqual(r_decl.content, chart_decl_bytes)
+                    self.assertEqual(r_idx.content, chart_idx_bytes)
+                else:
+                    self.assertEqual(hashlib.sha256(chart_idx_bytes).hexdigest(),
+                                     json.loads(chart_decl_bytes)["dashboard"]["artifactDigest"].removeprefix("sha256:"))
                 reg = json.loads((CHART_STUDIO_DIR / "registration.json").read_text(encoding="utf-8"))
                 self.assertEqual(reg["appApiPolicyRef"], decl["dashboard"]["appApiPolicyRef"])
                 self.assertEqual(reg["backend"]["tokenEnv"], "STUDIO_APP_VIDEO_MCP_TOKEN")

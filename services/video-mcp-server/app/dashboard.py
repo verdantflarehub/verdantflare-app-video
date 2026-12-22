@@ -107,6 +107,7 @@ def build_wujie_dashboard_bundle(
             ],
             "optionalCapabilities": [
                 "navigation.openApp",
+                "video.creation",
             ],
             "appApiPolicyRef": "video-mcp-dashboard-v1",
             "keepAlive": True,

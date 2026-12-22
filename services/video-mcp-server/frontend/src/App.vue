@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import higgsfieldLogo from '../assets/higgsfield.svg?raw'
+import { mountCreation } from './creation.js'
+import './creation.css'
 import ModelCatalog from './ModelCatalog.vue'
 import {
   apiRequest,
@@ -89,7 +91,15 @@ const loading = ref(false)
 const loadingMore = ref(false)
 const loadMoreError = ref('')
 const error = ref('')
-const active = ref<'tasks' | 'models' | 'mcp'>('tasks')
+type AppTab = 'tasks' | 'studio' | 'models' | 'mcp'
+const active = ref<AppTab>('tasks')
+const creationRoot = ref<HTMLElement>()
+let creator: ReturnType<typeof mountCreation> | undefined
+watch(active, tab => {
+  if (tab === 'studio') creator?.show()
+  else creator?.hide()
+  if (tab === 'tasks' && !detailTaskId.value) void load(true)
+})
 const viewMode = ref<'gallery' | 'table'>('gallery')
 const tasks = ref<Task[]>([])
 const query = ref('')
@@ -676,7 +686,7 @@ function openTask(task: Task) {
   void openTaskById(task.video_task_id, true)
 }
 
-function selectTab(tab: 'tasks' | 'models' | 'mcp', pushNav = true) {
+function selectTab(tab: AppTab, pushNav = true) {
   active.value = tab
   if (tab !== 'tasks' && detailTaskId.value) {
     closeTaskDetail(false)
@@ -704,6 +714,10 @@ function applyHostNavigation(raw: unknown) {
     if (detailTaskId.value !== decoded) {
       void openTaskById(decoded, false)
     }
+    return
+  }
+  if (subPath === '/studio' && isWujie) {
+    selectTab('studio', false)
     return
   }
   if (subPath === '/models' || subPath.startsWith('/models/')) {
@@ -865,6 +879,14 @@ watch([channel, project, query, status], () => { tasks.value = []; void load() }
 watch(active, (tab) => { if (tab === 'mcp') void loadMcpStatus(); void nextTick(reportHostHeight) })
 
 onMounted(() => {
+  if (isWujie && creationRoot.value) {
+    creator = mountCreation(creationRoot.value, {
+      call: body => appSDK?.capabilities?.call?.('video.creation',body) ?? Promise.reject(new Error('CAPABILITY_DENIED')),
+      blob: id => fetchChunkedMediaBlob('artifact',id,token.value,base,'video/mp4'),
+      works: () => selectTab('tasks'),
+      detail: id => { selectTab('tasks',false); void openTaskById(id) },
+    })
+  }
   document.addEventListener('click', closeMenu)
   if (isWujie && appSDK && dashboardHost) {
     document.documentElement.dataset.embedded = 'true'
@@ -889,6 +911,8 @@ onMounted(() => {
 
     const unsubLife = appSDK.lifecycle?.subscribe?.((ev) => {
       const state = typeof ev === 'string' ? ev : ev?.state
+      if (state === 'hidden' || state === 'dispose') creator?.hide()
+      if (state === 'active' && active.value === 'studio') creator?.show()
       if (state === 'hidden') {
         hostPaused = true
       } else if (state === 'active') {
@@ -921,6 +945,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  creator?.hide()
   document.removeEventListener('click', closeMenu)
   if (pollTimer) clearInterval(pollTimer)
   for (const unsub of unsubscribers) {
@@ -951,10 +976,11 @@ onBeforeUnmount(() => {
         <p>视频任务、模型与 MCP 服务工作台</p>
       </div>
       <nav v-else-if="isWujie" class="wujie-tab-bar" role="tablist" aria-label="业务页签">
-        <button v-for="item in ([['tasks','任务'],['models','模型'],['mcp','MCP']] as const)" :key="item[0]" type="button" role="tab" class="wujie-tab-btn" :class="{ active: active === item[0] }" :aria-selected="active === item[0] ? 'true' : 'false'" @click="selectTab(item[0])">{{ item[1] }}</button>
+        <button v-for="item in ([['tasks','我的作品'],['studio','创建与编辑'],['models','模型'],['mcp','MCP']] as const)" :key="item[0]" type="button" role="tab" class="wujie-tab-btn" :class="{ active: active === item[0] }" :aria-selected="active === item[0] ? 'true' : 'false'" @click="selectTab(item[0])">{{ item[1] }}</button>
       </nav>
       <aside v-else class="workspace-nav" aria-label="业务导航"><p>WORKSPACE</p><button v-for="item in ([['tasks','01 / TASKS'],['models','02 / MODELS'],['mcp','03 / MCP']] as const)" :key="item[0]" class="nav-link" :class="{ selected: active === item[0] }" @click="selectTab(item[0])">{{ item[1] }}</button></aside>
       <main class="market-page">
+        <div v-if="isWujie" v-show="active === 'studio'" ref="creationRoot"></div>
         <section v-if="!hasAuth" class="market-wrap business-section"><h1>连接 Video MCP</h1><p class="business-muted">使用工作区 Token 读取真实任务、模型和服务状态。</p><form class="token-form" @submit.prevent="saveToken"><input data-testid="token-input" v-model="token" type="password" autocomplete="off" placeholder="Video MCP Token" required /><button data-testid="connect-token" class="button primary">连接</button></form></section>
 
         <section v-else-if="active === 'tasks' && detailTaskId" data-testid="task-detail-view" class="market-wrap business-section detail-panel">
@@ -1131,7 +1157,7 @@ onBeforeUnmount(() => {
 
         <section v-else-if="active === 'models'" data-testid="models-view" class="market-wrap business-section"><h1>模型服务</h1><p class="business-muted">按模型或渠道查看用途、规格与资料状态。</p><ModelCatalog :token="token" :base="base" /></section>
 
-        <section v-else data-testid="mcp-view" class="market-wrap business-section">
+        <section v-else-if="active === 'mcp'" data-testid="mcp-view" class="market-wrap business-section">
           <h1>MCP 服务</h1>
           <p class="business-muted">连接状态：{{ connected ? '已连接' : '未知' }}<span v-if="mcpStatus?.version"> · 版本 {{ mcpStatus.version }}</span></p>
           <div class="mcp-status-grid">
