@@ -7,6 +7,17 @@ from fractions import Fraction
 import yaml
 
 
+class ShotDumper(yaml.SafeDumper):
+    """Display frame-aligned intervals and dimensions as compact numeric pairs."""
+
+    def increase_indent(self, flow=False, indentless=False):
+        return super().increase_indent(flow, False)
+
+    def represent_sequence(self, tag, sequence, flow_style=None):
+        pair = len(sequence) == 2 and all(type(n) in (int, float) for n in sequence)
+        return super().represent_sequence(tag, sequence, flow_style=pair)
+
+
 class ShotLoader(yaml.SafeLoader):
     depth = 0
 
@@ -51,19 +62,46 @@ def frame(t, path):
         raise ValueError(path)
     value = Fraction(str(t)) * 24
     if value.denominator != 1:
+        # 1/24 s has no finite decimal representation. Accept its exact
+        # round-trip float, never round arbitrary sub-frame timings.
+        tick = round(value)
+        if t == tick / 24:
+            return tick
         raise ValueError(f"{path}: off frame grid")
     return int(value)
 
 
-def compile_shot(source: str, bindings: dict[str, str] | None = None):
-    if bindings is not None and not isinstance(bindings, dict):
-        raise ValueError("bindings")
+def load_document(source):
     if not isinstance(source, str) or len(source.encode()) > 65536:
         raise ValueError("shot: maximum 64 KiB")
     try:
-        shot = yaml.load(source, Loader=ShotLoader)
+        return yaml.load(source, Loader=ShotLoader)
     except yaml.YAMLError as exc:
         raise ValueError("shot: invalid YAML") from exc
+
+
+def _digest(source, payload):
+    return hashlib.sha256(json.dumps([source, payload], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def compile_shot(source: str, bindings: dict[str, str] | None = None, crew_yaml: str | None = None):
+    if bindings is not None and not isinstance(bindings, dict):
+        raise ValueError("bindings")
+    shot = load_document(source)
+    extra = {}
+    if crew_yaml is not None:
+        from .crew_shot import assemble
+        from .crew_returns import resolve
+        draft, returns = resolve(crew_yaml)
+        shot, handoff = assemble(draft, shot)
+        for key, values in returns.items():
+            if values:
+                handoff.setdefault(key, []).extend(values)
+        rendered = yaml.dump(shot, Dumper=ShotDumper, allow_unicode=True, sort_keys=False, width=65536)
+        if len(rendered.encode()) > 65536:
+            raise ValueError("shot: maximum 64 KiB")
+        extra = {"assembled_shot_yaml": rendered, "handoff": handoff}
+        source = ["vf.shot.draft/1", crew_yaml, rendered]
     fields(shot, "shot", "shot_id generation references director")
     sid = string(shot["shot_id"], "shot_id")
     g, refs, d = shot["generation"], shot["references"], shot["director"]
@@ -203,12 +241,15 @@ def compile_shot(source: str, bindings: dict[str, str] | None = None):
         payload["image_guides"] = guides
     if postprocess:
         payload["postprocess"] = postprocess
-    digest = hashlib.sha256(json.dumps([source, payload], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    if crew_yaml is not None:
+        if len(payload["prompt"].encode()) > 4096 or g["seed"] > 0x7fffffff:
+            raise ValueError("shot_operator_limits")
+    digest = _digest(source, payload)
     uploads = {}
     timeline = []
     for guide in guides:
         i = guide["image_index"]
         timeline.append({"frame_index": guide["frame_index"], "upload_index": uploads.setdefault(i, len(uploads))})
-    return {"shot_id": sid, "guide_uploads": timeline, "digest": digest, "unbound_assets": missing, "beat_frames": starts,
+    return {**extra, "shot_id": sid, "guide_uploads": timeline, "digest": digest, "unbound_assets": missing, "beat_frames": starts,
             "request": payload, "deferred_second_pass": second,
             **({"second_pass_size": target} if postprocess else {})}

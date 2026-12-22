@@ -519,6 +519,11 @@ func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload ma
 				out[k] = v
 			}
 		}
+		if expected, ok := payload["shot_delivery_sha256"]; ok {
+			if err := checkEngineShot(expected, out, w.Name, refBase); err != nil {
+				return nil, "", err
+			}
+		}
 		return out, proj, nil
 
 	case "regenerate-2k":

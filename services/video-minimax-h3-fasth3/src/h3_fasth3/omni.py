@@ -81,6 +81,50 @@ def canvas(request, files):
     return resolve_geometry(ratio, size)
 
 
+def _verify_form(request, files, data, uploads):
+    """Audit the opened files and the serialized manifest, before service startup."""
+    expected = resolve_timing(request["seconds"])
+    ratio = request.get("target", {}).get("aspect_ratio")
+    if ratio and ratio != "adaptive":
+        size = resolve_geometry(ratio)
+        if data.get("size") != f"{size['width']}x{size['height']}":
+            raise RuntimeErrorCode("shot_canvas_changed")
+    if (data.get("prompt") != request["prompt"] or data.get("fps") != str(expected["fps"])
+            or data.get("num_inference_steps") != "8"
+            or data.get("num_frames") != str(expected["frames"])
+            or data.get("seed") != str(request.get("seed", 7))):
+        raise RuntimeErrorCode("shot_request_changed")
+    audio = request.get("audio_guidance") == "timeline"
+    ordinary = files["images"] + files["videos"] + ([] if audio else files["audios"])
+    by_kind = [(name, Path(part[1].name)) for name, part in uploads]
+    if by_kind[:len(ordinary)] != [("input_references", Path(p)) for p in ordinary]:
+        raise RuntimeErrorCode("shot_references_changed")
+
+    # Read back the actual upload indices. A repeated anchor must refer to the
+    # same file slot even when ordinary and guide upload orders differ.
+    anchors = request.get("image_guides") or []
+    if request.get("image_guidance") == "first_frame":
+        anchors = [{"image_index": 0, "frame_index": 0}]
+    indices = list(dict.fromkeys(row["image_index"] for row in anchors))
+    expected_files = [("guide_files", Path(files["images"][i])) for i in indices]
+    if audio:
+        expected_files.append(("guide_files", Path(files["audios"][0])))
+    if by_kind[len(ordinary):] != expected_files:
+        raise RuntimeErrorCode("shot_guide_files_changed")
+    points = {row["frame_index"]: {"image": {"upload_index": indices.index(row["image_index"])}}
+              for row in anchors}
+    if audio:
+        points.setdefault(0, {})["audio"] = {"upload_index": len(indices)}
+    timeline = [dict(frame_index=f, **points[f]) for f in sorted(points)]
+    try:
+        actual = json.loads(data.get("timeline_guides", "[]"))
+    except (TypeError, ValueError):
+        raise RuntimeErrorCode("shot_timeline_changed") from None
+    if (json.dumps(actual, sort_keys=True) != json.dumps(timeline, sort_keys=True)
+            or (timeline and data.get("quality") != "lossless")):
+        raise RuntimeErrorCode("shot_timeline_changed")
+
+
 @contextmanager
 def multipart(request, files, geometry):
     timing = resolve_timing(request["seconds"])
@@ -125,6 +169,7 @@ def multipart(request, files, geometry):
             raise RuntimeErrorCode("too_many_timeline_guides")
         if manifest:
             data.update(timeline_guides=json.dumps(manifest), quality="lossless")
+        _verify_form(request, files, data, uploads)
         yield data, uploads
 
 

@@ -914,7 +914,8 @@ def _forward_h3_generation(alias: str, *, model: str | None = None, route: str |
                            duration_seconds: int, aspect_ratio: str | None, references: dict | None,
                            quality_profile: str | None, postprocess: dict | None,
                            image_guidance: str | None = None, image_guides=None, seed: int | None = None,
-                           audio_guidance: str | None = None) -> types.CallToolResult | None:
+                           audio_guidance: str | None = None,
+                           shot_delivery_sha256: str | None = None) -> types.CallToolResult | None:
     """FastH3 / Singularity routes (and their P2 2K / P3 RIFE chain) run in video-engine-cluster."""
     if model and model not in {"minimax-h3-ref2va", "MiniMaxAI/MiniMax-H3"} and route not in {"h3-fasth3", "h3-singularity"}:
         return None
@@ -942,6 +943,7 @@ def _forward_h3_generation(alias: str, *, model: str | None = None, route: str |
                             service, quality_profile or route_quality_profile(service),
                             audio_guidance, image_guidance, image_guides=image_guides)
     forwarded = operator_forward.forward(alias, {
+        **({"shot_delivery_sha256": shot_delivery_sha256} if shot_delivery_sha256 else {}),
         **({"image_guides": image_guides} if image_guides is not None else {}),
         **({"seed": seed} if seed is not None else {}),
         "prompt": prompt, "route": service, "duration_seconds": duration_seconds, "aspect_ratio": aspect_ratio,
@@ -1321,27 +1323,54 @@ def video_production_shoot(project_id: str, attempt: str, input_digest: str, act
     return _result(start(executor, video_preflight, project_id, attempt, input_digest, action, preflight_digest))
 
 
+def _shot_plan(shot_yaml, bindings, crew_yaml, preview_digest=None):
+    from .channel_errors import ChannelError
+    from .crew_shot import ShotMismatch
+    from .h3_shot import compile_shot
+    from .shot_preflight import verify_delivery
+    try:
+        plan = compile_shot(shot_yaml, bindings, crew_yaml)
+        verify_delivery(shot_yaml, bindings, crew_yaml, plan)
+    except ShotMismatch as exc:
+        raise ChannelError("shot_crew_mismatch", source="video", accepted=False,
+                           message=f"Check the shot against the original handoff at {exc}.") from exc
+    if preview_digest is not None:
+        if plan["digest"] != preview_digest:
+            raise ValueError("shot_preview_changed")
+        if plan["unbound_assets"]:
+            raise ValueError("shot_unbound_assets")
+        if plan.get("handoff", {}).get("blockers"):
+            raise ValueError("shot_crew_blocked")
+    return plan
+
+
 @mcp.tool(name="video.shot_preview")
 @tool_errors
-def video_shot_preview(shot_yaml: str, bindings: dict[str, str] | None = None) -> types.CallToolResult:
-    """Offline FastH3 shot preview. No provider call or GPU allocation."""
-    from .h3_shot import compile_shot
-    return _result(compile_shot(shot_yaml, bindings))
+def video_shot_preview(shot_yaml: str, bindings: dict[str, str] | None = None,
+                       crew_yaml: str | None = None) -> types.CallToolResult:
+    """Offline FastH3 preview. With vf.shot.draft/1 or {draft, returns} in crew_yaml, supply only
+    generation in shot_yaml or an exact complete projection. Review assembled_shot_yaml,
+    handoff.blockers, request and digest. No provider call or GPU allocation."""
+    return _result(_shot_plan(shot_yaml, bindings, crew_yaml))
 
 
 @mcp.tool(name="video.shot_generate")
 @tool_errors
 def video_shot_generate(project_id: str, idempotency_key: str, shot_yaml: str,
-                        preview_digest: str, bindings: dict[str, str] | None = None) -> types.CallToolResult:
-    """Submit the previewed FastH3 request including optional Regenerate-2K."""
-    from .h3_shot import compile_shot
-    plan = compile_shot(shot_yaml, bindings)
-    if plan["digest"] != preview_digest:
+                        preview_digest: str, bindings: dict[str, str] | None = None,
+                        crew_yaml: str | None = None) -> types.CallToolResult:
+    """Submit the exact FastH3 preview. Reuse the original crew_yaml when supplied,
+    identical generation settings, bindings and preview digest. Resolve all blockers first."""
+    if not preview_digest:
         raise ValueError("shot_preview_changed")
-    if plan["unbound_assets"]:
-        raise ValueError("shot_unbound_assets")
+    plan = _shot_plan(shot_yaml, bindings, crew_yaml, preview_digest)
+    # Don't change the idempotency inputs of existing untimed single shots.
+    from .shot_preflight import delivery_digest
+    request = {"postprocess": None, **plan["request"]}
+    if crew_yaml is not None or "image_guides" in request:
+        request["shot_delivery_sha256"] = delivery_digest(request)
     answer = _forward_h3_generation("video.generate", project_id=require_project_id(project_id),
-                                    idempotency_key=idempotency_key, **{"postprocess": None, **plan["request"]})
+                                    idempotency_key=idempotency_key, **request)
     if answer is None:
         raise ValueError("shot_operator_unavailable")
     if answer.is_error:

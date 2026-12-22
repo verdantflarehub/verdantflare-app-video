@@ -28,6 +28,26 @@ class WorkerGuides(unittest.TestCase):
         self.req = dict(seconds=5, target=dict(aspect_ratio="1:1"), prompt="rain", seed=42)
         self.geo = omni.canvas(self.req, self.files)
 
+    @patch.object(omni, "probe", return_value={"streams": [dict(width=768, height=768)]})
+    def test_final_form_detects_post_assembly_drift(self, probe):
+        self.req["image_guides"] = [dict(image_index=i, frame_index=t)
+                                   for i, t in [(2, 0), (1, 96), (2, 123)]]
+        with omni.multipart(self.req, self.files, self.geo) as (data, files):
+            for key, value in [("prompt", "different"), ("fps", "12"), ("num_frames", "123"),
+                               ("size", "768x512"), ("num_inference_steps", "4"), ("seed", "43"),
+                               ("timeline_guides", "[]"), ("timeline_guides", "{")]:
+                with self.subTest(key=key), self.assertRaises(RuntimeErrorCode):
+                    omni._verify_form(self.req, self.files, {**data, key: value}, files)
+            for a, b in ((0, 1), (-1, -2)):
+                swapped = files.copy()
+                swapped[a], swapped[b] = files[b], files[a]
+                with self.assertRaises(RuntimeErrorCode):
+                    omni._verify_form(self.req, self.files, data, swapped)
+            manifest = json.loads(data["timeline_guides"])
+            manifest[-1]["image"]["upload_index"] = 1
+            with self.assertRaisesRegex(RuntimeErrorCode, "timeline"):
+                omni._verify_form(self.req, self.files, dict(data, timeline_guides=json.dumps(manifest)), files)
+
     def test_default(self):
         with omni.multipart(self.req, self.files, self.geo) as (data, uploads):
             self.assertNotIn("timeline_guides", data)

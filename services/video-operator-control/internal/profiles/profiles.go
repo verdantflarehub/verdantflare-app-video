@@ -216,16 +216,18 @@ func EngineClusterProfile() operator.Profile {
 				Name:        "videoh3.generate",
 				Description: "Generate an H3 video on FastH3 (default) or the explicitly selected Singularity route, optionally chaining Regenerate 2K and RIFE 2x.",
 				InputSchema: schema(map[string]any{
-					"continuation_prompt": map[string]any{"type": "string", "description": "Experimental FastH3 second prompt for a 10 second job with image references only."},
-					"prompt":              map[string]any{"type": "string"},
-					"route":               map[string]any{"type": "string", "enum": []string{RouteFastH3, RouteSingularity}},
-					"duration_seconds":    map[string]any{"type": "integer"},
-					"aspect_ratio":        map[string]any{"type": "string"},
-					"quality_profile":     map[string]any{"type": "string"},
-					"image_guidance":      map[string]any{"type": "string", "enum": []string{"reference", "first_frame"}},
-					"references":          map[string]any{"type": "object"},
-					"seed":                map[string]any{"type": "integer"},
-					"postprocess":         map[string]any{"type": "object"},
+					"image_guides":         imageGuideSchema(),
+					"shot_delivery_sha256": map[string]any{"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Optional FastH3 delivery check from Video shot preview."},
+					"continuation_prompt":  map[string]any{"type": "string", "description": "Experimental FastH3 second prompt for a 10 second job with image references only."},
+					"prompt":               map[string]any{"type": "string"},
+					"route":                map[string]any{"type": "string", "enum": []string{RouteFastH3, RouteSingularity}},
+					"duration_seconds":     map[string]any{"type": "integer"},
+					"aspect_ratio":         map[string]any{"type": "string"},
+					"quality_profile":      map[string]any{"type": "string"},
+					"image_guidance":       map[string]any{"type": "string", "enum": []string{"reference", "first_frame"}},
+					"references":           map[string]any{"type": "object"},
+					"seed":                 map[string]any{"type": "integer"},
+					"postprocess":          map[string]any{"type": "object"},
 				}, "prompt"),
 				Normalize: func(a map[string]any) (map[string]any, string, error) {
 					prompt, err := str(a, "prompt", true)
@@ -282,6 +284,19 @@ func EngineClusterProfile() operator.Profile {
 					}
 					if refs, ok := a["references"].(map[string]any); ok {
 						p["references"] = refs
+					}
+					if raw := a["image_guides"]; raw != nil {
+						normalized, err := normalizeImageGuides(p, raw, dur)
+						if err != nil {
+							return nil, "", err
+						}
+						p["image_guides"] = normalized
+					}
+					if digest, exists := a["shot_delivery_sha256"]; exists {
+						if err := checkShotDelivery(p, digest); err != nil {
+							return nil, "", err
+						}
+						p["shot_delivery_sha256"] = digest
 					}
 					return p, "", nil
 				},
