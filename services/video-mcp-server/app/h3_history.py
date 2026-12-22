@@ -96,3 +96,52 @@ def merge(local, project="", *, best_effort=False):
         # Keep unrelated local Dashboard tasks accessible during an operator outage.
         return local
     return sorted([*local, *remote], key=lambda row: (row.created_at, row.video_task_id), reverse=True)
+
+
+def remove(items: list[tuple[str, str]], project: str = "") -> set[str]:
+    valid = [(tid, status) for tid, status in items if isinstance(tid, str) and _ID.fullmatch(tid) and status]
+    if not valid:
+        return set()
+    caller = CALLER.get() or {}
+    user, org = caller.get("user_id"), caller.get("organization_id")
+    url = op.operator_url(op.ENGINE_CLUSTER)
+    if not url or not user or not org:
+        return set()
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/").removesuffix("/mcp") + "/api/v1/tasks/remove"
+    api = urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    client = op._client or httpx.Client(timeout=15, trust_env=False)
+    removed: set[str] = set()
+    try:
+        headers = {
+            "X-User-Id": user,
+            "X-Organization-Id": org,
+            "X-Project-Id": project or "",
+        }
+        for start in range(0, len(valid), 500):
+            batch = valid[start : start + 500]
+            payload = {"items": [{"id": tid, "status": status} for tid, status in batch]}
+            r = client.post(api, headers=headers, json=payload, follow_redirects=False)
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            if not isinstance(data, dict):
+                continue
+            raw_ids = data.get("removed_ids")
+            if isinstance(raw_ids, list):
+                removed.update(str(v) for v in raw_ids if isinstance(v, str))
+            else:
+                failed_ids = set()
+                for reason in data.get("reasons") or []:
+                    if isinstance(reason, str):
+                        prefix = reason.split(" ", 1)[0]
+                        if _ID.fullmatch(prefix):
+                            failed_ids.add(prefix)
+                if int(data.get("removed") or 0) > 0:
+                    removed.update(tid for tid, _ in batch if tid not in failed_ids)
+        return removed
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        return removed
+    finally:
+        if op._client is None:
+            client.close()

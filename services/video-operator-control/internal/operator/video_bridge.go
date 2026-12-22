@@ -107,9 +107,12 @@ func (s *Server) videoCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) removeTasks(w http.ResponseWriter, r *http.Request, p principal) {
-	if status, err := s.taskProjectAccess(r.Context(), p, p.ProjectID, ""); err != nil {
-		writeErr(w, status, errCode(err), err.Error())
-		return
+	crossProject := s.Profile.StatusTool == "videoh3.status" && p.ProjectID == ""
+	if !crossProject {
+		if status, err := s.taskProjectAccess(r.Context(), p, p.ProjectID, ""); err != nil {
+			writeErr(w, status, errCode(err), err.Error())
+			return
+		}
 	}
 	var body struct {
 		Items []struct {
@@ -122,27 +125,60 @@ func (s *Server) removeTasks(w http.ResponseWriter, r *http.Request, p principal
 		return
 	}
 	removed := 0
+	removedIDs := []string{}
 	reasons := []string{}
+	checkedProjects := map[string]bool{}
+	now := time.Now().UTC()
 	for _, item := range body.Items {
 		reasons = append(reasons, item.ID+" 权限、状态已变化或记录不可用")
-		if item.Status != "failed" && item.Status != "cancelled" && !(len(body.Items) == 1 && item.Status == "succeeded") {
+		allowStuckActive := s.Profile.StatusTool == "videoh3.status" && (item.Status == "queued" || item.Status == "running")
+		if item.Status != "failed" && item.Status != "cancelled" && !(len(body.Items) == 1 && item.Status == "succeeded") && !allowStuckActive {
 			continue
 		}
 		t, err := s.Ledger.Get(p.OrgID, item.ID)
-		if err != nil || t.ProjectID != p.ProjectID || t.Status != item.Status || t.Hidden {
+		if err != nil || t.Status != item.Status || t.Hidden {
 			continue
+		}
+		if crossProject {
+			if t.ProjectID == "" || t.UserID != p.UserID {
+				continue
+			}
+			if _, ok := checkedProjects[t.ProjectID]; !ok {
+				code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, "")
+				if code == http.StatusServiceUnavailable {
+					writeErr(w, code, errCode(err), err.Error())
+					return
+				}
+				checkedProjects[t.ProjectID] = err == nil
+			}
+			if !checkedProjects[t.ProjectID] {
+				continue
+			}
+		} else if t.ProjectID != p.ProjectID {
+			continue
+		}
+		if allowStuckActive {
+			refTime, parseErr := time.Parse(time.RFC3339Nano, t.UpdatedAt)
+			if parseErr != nil {
+				refTime, parseErr = time.Parse(time.RFC3339Nano, t.CreatedAt)
+			}
+			timedOut := parseErr == nil && now.Sub(refTime) >= time.Hour
+			if !t.CancelRequested && t.Stage != "canceling" && !timedOut {
+				continue
+			}
 		}
 		changed := false
 		_, err = s.Ledger.Update(item.ID, func(t *Task) {
-			if !t.Hidden && t.OrganizationID == p.OrgID && t.ProjectID == p.ProjectID && t.Status == item.Status {
+			if !t.Hidden && t.OrganizationID == p.OrgID && (crossProject || t.ProjectID == p.ProjectID) && t.Status == item.Status {
 				t.Hidden = true
 				changed = true
 			}
 		})
 		if err == nil && changed {
 			removed++
+			removedIDs = append(removedIDs, item.ID)
 			reasons = reasons[:len(reasons)-1]
 		}
 	}
-	writeJSON(w, 200, map[string]any{"reasons": reasons, "removed": removed, "skipped": len(body.Items) - removed})
+	writeJSON(w, 200, map[string]any{"reasons": reasons, "removed": removed, "removed_ids": removedIDs, "skipped": len(body.Items) - removed})
 }

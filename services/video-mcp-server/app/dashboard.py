@@ -1457,8 +1457,12 @@ class Dashboard:
         clean_failed: bool = False,
         clean_cancelled: bool = False,
     ) -> dict[str, Any]:
+        from . import operator_forward
+
         tasks_store, _, _ = self._stores(request)
-        authorized_records = self._filter_authorized_records(self.records(tasks_store))
+        authorized_records = self._filter_authorized_records(
+            h3_history.merge(self.records(tasks_store), best_effort=True)
+        )
         now = datetime.now(UTC)
         recovered_ids: list[str] = []
         cleaned_unknown_ids: list[str] = []
@@ -1469,8 +1473,35 @@ class Dashboard:
 
         if clean_unknown:
             unknown_records = [r for r in authorized_records if _is_cleanup_unknown_record(r, now=now)]
-            still_unknown: list[TaskRecord] = []
+            still_unknown_local: list[TaskRecord] = []
+            remote_unknown_items: list[tuple[str, str]] = []
             for rec in unknown_records:
+                if rec.video_task_id.startswith("vec-"):
+                    effective_status = rec.status
+                    try:
+                        checked = operator_forward.status(rec.video_task_id, project_id=rec.project_id)
+                        if isinstance(checked, dict) and checked.get("status"):
+                            effective_status = str(checked["status"])
+                    except Exception:
+                        pass
+                    if effective_status == "succeeded":
+                        recovered_ids.append(rec.video_task_id)
+                        continue
+                    if effective_status in {"queued", "running"}:
+                        try:
+                            canceled = operator_forward.status(
+                                rec.video_task_id, project_id=rec.project_id, action="cancel"
+                            )
+                            if isinstance(canceled, dict) and canceled.get("status"):
+                                effective_status = str(canceled["status"])
+                        except Exception:
+                            pass
+                    if effective_status == "succeeded":
+                        recovered_ids.append(rec.video_task_id)
+                    else:
+                        remote_unknown_items.append((rec.video_task_id, effective_status))
+                    continue
+
                 current = rec
                 if tasks_store is self.executor.tasks and rec.runtime_stage != "canceling":
                     try:
@@ -1484,16 +1515,16 @@ class Dashboard:
                 if current.status == "succeeded":
                     recovered_ids.append(current.video_task_id)
                 else:
-                    still_unknown.append(current)
+                    still_unknown_local.append(current)
 
-            for rec in still_unknown:
+            for rec in still_unknown_local:
                 if rec.service == "comfyui" and rec.status not in {"succeeded", "failed", "cancelled"}:
                     settled = self.executor.comfyui.cancel(rec) if tasks_store is self.executor.tasks else rec
                     if settled.status not in {"succeeded", "failed", "cancelled"}:
                         skipped_ids.append(rec.video_task_id)
                         continue
                 try:
-                    tasks_store.delete_task(rec.video_task_id)
+                    tasks_store.delete_task(rec.video_task_id, allow_cleanup_unknown=True)
                     cleaned_unknown_ids.append(rec.video_task_id)
                 except TaskNotFound:
                     pass
@@ -1504,9 +1535,21 @@ class Dashboard:
                 except Exception:
                     skipped_ids.append(rec.video_task_id)
 
+            if remote_unknown_items:
+                removed_remote = h3_history.remove(remote_unknown_items)
+                for tid, _ in remote_unknown_items:
+                    if tid in removed_remote:
+                        cleaned_unknown_ids.append(tid)
+                    else:
+                        skipped_ids.append(tid)
+
         if clean_failed:
+            remote_failed_items: list[tuple[str, str]] = []
             for rec in authorized_records:
                 if rec.status != "failed":
+                    continue
+                if rec.video_task_id.startswith("vec-"):
+                    remote_failed_items.append((rec.video_task_id, rec.status))
                     continue
                 try:
                     tasks_store.delete_task(rec.video_task_id)
@@ -1519,10 +1562,21 @@ class Dashboard:
                     skipped_ids.append(rec.video_task_id)
                 except Exception:
                     skipped_ids.append(rec.video_task_id)
+            if remote_failed_items:
+                removed_remote = h3_history.remove(remote_failed_items)
+                for tid, _ in remote_failed_items:
+                    if tid in removed_remote:
+                        cleaned_failed_ids.append(tid)
+                    else:
+                        skipped_ids.append(tid)
 
         if clean_cancelled:
+            remote_cancelled_items: list[tuple[str, str]] = []
             for rec in authorized_records:
                 if rec.status != "cancelled":
+                    continue
+                if rec.video_task_id.startswith("vec-"):
+                    remote_cancelled_items.append((rec.video_task_id, rec.status))
                     continue
                 try:
                     tasks_store.delete_task(rec.video_task_id)
@@ -1535,6 +1589,13 @@ class Dashboard:
                     skipped_ids.append(rec.video_task_id)
                 except Exception:
                     skipped_ids.append(rec.video_task_id)
+            if remote_cancelled_items:
+                removed_remote = h3_history.remove(remote_cancelled_items)
+                for tid, _ in remote_cancelled_items:
+                    if tid in removed_remote:
+                        cleaned_cancelled_ids.append(tid)
+                    else:
+                        skipped_ids.append(tid)
 
         return {
             "ok": True,
@@ -1691,6 +1752,13 @@ class Dashboard:
                     return await self._handle_cleanup(request)
                 def _delete():
                     tasks_store, _, _ = self._stores(request)
+                    if task_id.startswith("vec-"):
+                        rec = h3_history.get(tasks_store, task_id)
+                        self._authorize_record_for_caller(rec, require_write=True)
+                        removed = h3_history.remove([(rec.video_task_id, rec.status)], rec.project_id)
+                        if rec.video_task_id not in removed:
+                            raise TaskConflict("task_remove_rejected")
+                        return {"status": "deleted", "video_task_id": rec.video_task_id}
                     rec = tasks_store.get(task_id)
                     self._authorize_record_for_caller(rec, require_write=True)
                     if rec.service == "comfyui" and rec.status not in {"succeeded", "failed", "cancelled"}:

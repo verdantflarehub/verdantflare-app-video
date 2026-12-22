@@ -573,7 +573,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/tasks"), "/")
 	switch {
-	case s.Profile.AppID == "tela" && rest == "remove" && r.Method == "POST":
+	case (s.Profile.AppID == "tela" || s.Profile.StatusTool == "videoh3.status") && rest == "remove" && r.Method == "POST":
 		s.removeTasks(w, r, p)
 	case rest == "" && r.Method == http.MethodGet:
 		// Studio's app-center launch can have no project. Never pass that

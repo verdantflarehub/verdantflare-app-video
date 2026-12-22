@@ -675,6 +675,188 @@ class DashboardTest(unittest.TestCase):
         ):
             self.assertEqual(self.tasks.get(retained_id).status, "failed")
 
+    def test_cleanup_unknown_deletes_stuck_order_without_media_and_retains_completed_order(self):
+        from datetime import UTC, datetime, timedelta
+        from app.tasks import TaskConflict, TaskNotFound
+        import json as _json
+
+        stuck_order = self.tasks.update(
+            self.tasks.create(
+                project_id="demo",
+                idempotency_key="hf-stuck-submission-unknown",
+                request={"prompt": "stuck order", "route": "higgsfield"},
+                input_digest="hfu1",
+                runtime_task_id="66666666-6666-6666-6666-666666666666",
+                status="running",
+            ),
+            runtime_stage="submission_unknown",
+        )
+        timed_out_order = self.tasks.update(
+            self.tasks.create(
+                project_id="demo",
+                idempotency_key="hf-timed-out-order",
+                request={"prompt": "timed out order", "route": "higgsfield"},
+                input_digest="hfu2",
+                runtime_task_id="77777777-7777-7777-7777-777777777777",
+                status="running",
+            ),
+            runtime_stage="running",
+        )
+        old_ts = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
+        path = self.tasks.root / f"{timed_out_order.video_task_id}.json"
+        raw = _json.loads(path.read_text(encoding="utf-8"))
+        raw["created_at"] = old_ts
+        raw["updated_at"] = old_ts
+        path.write_text(_json.dumps(raw), encoding="utf-8")
+
+        recoverable_unknown_order = self.tasks.update(
+            self.tasks.create(
+                project_id="demo",
+                idempotency_key="hf-recoverable-unknown",
+                request={"prompt": "recoverable unknown", "route": "higgsfield"},
+                input_digest="hfu3",
+                runtime_task_id="88888888-8888-8888-8888-888888888888",
+                status="running",
+                provider_state={"channel_lifecycle": {"generation": "completed"}},
+            ),
+            runtime_stage="collect_retry",
+        )
+        active_healthy_order = self.tasks.update(
+            self.tasks.create(
+                project_id="demo",
+                idempotency_key="hf-active-healthy",
+                request={"prompt": "healthy active order", "route": "higgsfield"},
+                input_digest="hfu4",
+                runtime_task_id="99999999-9999-9999-9999-999999999999",
+                status="running",
+            ),
+            runtime_stage="running",
+        )
+        cancelled_order = self.tasks.create(
+            project_id="demo",
+            idempotency_key="hf-cancelled-order",
+            request={"prompt": "cancelled order", "route": "higgsfield"},
+            input_digest="hfu5",
+            runtime_task_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            status="cancelled",
+        )
+
+        # Direct delete still protects active running orders.
+        with self.assertRaises(TaskConflict):
+            self.tasks.delete_task(active_healthy_order.video_task_id)
+
+        with mock.patch.object(self.executor.higgsfield, "authorize_record"), \
+             mock.patch.object(self.executor, "status", side_effect=lambda tid: self.tasks.get(tid)):
+            res = self.client.post(
+                "/api/tasks/cleanup",
+                headers=self.headers,
+                json={"clean_unknown": True, "clean_failed": False, "clean_cancelled": True},
+            )
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertEqual(
+            set(body["cleaned_unknown_task_ids"]),
+            {stuck_order.video_task_id, timed_out_order.video_task_id},
+        )
+        self.assertEqual(body["cleaned_cancelled_task_ids"], [cancelled_order.video_task_id])
+        self.assertEqual(body["retained_order_task_ids"], [recoverable_unknown_order.video_task_id])
+        for deleted_id in (stuck_order.video_task_id, timed_out_order.video_task_id, cancelled_order.video_task_id):
+            with self.assertRaises(TaskNotFound):
+                self.tasks.get(deleted_id)
+        self.assertEqual(self.tasks.get(recoverable_unknown_order.video_task_id).status, "running")
+        self.assertEqual(self.tasks.get(active_healthy_order.video_task_id).status, "running")
+
+    def test_cleanup_and_delete_include_h3_history_records(self):
+        from datetime import UTC, datetime, timedelta
+        from app import h3_history, operator_forward
+        from app.tasks import TaskRecord
+
+        old_ts = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
+        vec_failed = TaskRecord(
+            video_task_id="vec-20261221210310-0001",
+            runtime_task_id="vec-20261221210310-0001",
+            project_id="demo",
+            service="h3-fasth3",
+            runtime_route="h3-fasth3",
+            request={"prompt": "h3 fail", "route": "h3-fasth3"},
+            authority={"organization_id": "org", "user_id": "user"},
+            idempotency_key="",
+            input_digest="h3d1",
+            status="failed",
+            runtime_stage="failed",
+            created_at=old_ts,
+            updated_at=old_ts,
+        )
+        vec_stuck = TaskRecord(
+            video_task_id="vec-20261221210310-0002",
+            runtime_task_id="vec-20261221210310-0002",
+            project_id="demo",
+            service="h3-fasth3",
+            runtime_route="h3-fasth3",
+            request={"prompt": "h3 stuck", "route": "h3-fasth3"},
+            authority={"organization_id": "org", "user_id": "user"},
+            idempotency_key="",
+            input_digest="h3d2",
+            status="running",
+            runtime_stage="running",
+            created_at=old_ts,
+            updated_at=old_ts,
+        )
+        vec_recover = TaskRecord(
+            video_task_id="vec-20261221210310-0003",
+            runtime_task_id="vec-20261221210310-0003",
+            project_id="demo",
+            service="h3-fasth3",
+            runtime_route="h3-fasth3",
+            request={"prompt": "h3 recover", "route": "h3-fasth3"},
+            authority={"organization_id": "org", "user_id": "user"},
+            idempotency_key="",
+            input_digest="h3d3",
+            status="running",
+            runtime_stage="running",
+            created_at=old_ts,
+            updated_at=old_ts,
+        )
+
+        removed_calls: list[list[tuple[str, str]]] = []
+
+        def fake_remove(items, project=""):
+            removed_calls.append(list(items))
+            return {tid for tid, _ in items}
+
+        def fake_op_status(task_id, *, project_id="", action="status"):
+            if task_id == vec_recover.video_task_id:
+                return {"status": "succeeded"}
+            if action == "cancel":
+                return {"status": "cancelled"}
+            return {"status": "running"}
+
+        with mock.patch.object(h3_history, "records", return_value=[vec_failed, vec_stuck, vec_recover]), \
+             mock.patch.object(h3_history, "remove", side_effect=fake_remove), \
+             mock.patch.object(operator_forward, "status", side_effect=fake_op_status):
+            res = self.client.post(
+                "/api/tasks/cleanup",
+                headers=self.headers,
+                json={"clean_unknown": True, "clean_failed": True},
+            )
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertEqual(body["recovered_task_ids"], [vec_recover.video_task_id])
+        self.assertEqual(body["cleaned_unknown_task_ids"], [vec_stuck.video_task_id])
+        self.assertEqual(body["cleaned_failed_task_ids"], [vec_failed.video_task_id])
+        self.assertIn([(vec_stuck.video_task_id, "cancelled")], removed_calls)
+        self.assertIn([(vec_failed.video_task_id, "failed")], removed_calls)
+
+        with mock.patch.object(h3_history, "records", return_value=[vec_failed]), \
+             mock.patch.object(h3_history, "remove", side_effect=fake_remove):
+            del_res = self.client.post(
+                f"/api/tasks/{vec_failed.video_task_id}/delete",
+                headers=self.headers,
+                json={},
+            )
+        self.assertEqual(del_res.status_code, 200, del_res.text)
+        self.assertEqual(del_res.json()["video_task_id"], vec_failed.video_task_id)
+
 
 
 
