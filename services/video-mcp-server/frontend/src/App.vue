@@ -977,7 +977,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="rootRef" class="video-app-shell">
+  <div ref="rootRef" class="video-app-shell" :class="{ 'is-creating': isWujie && active === 'studio' }">
     <header v-if="!isWujie" class="site-header"><div class="nav"><a class="brand" href="#"><span class="brand-mark" /><span>VerdantFlare</span><span class="brand-tag">VIDEO MCP</span></a><div class="nav-actions"><span class="pill-badge">{{ connected ? '已连接' : '等待连接' }}</span><button class="button" @click="token ? clearToken() : undefined">{{ token ? '清除 Token' : '未配置 Token' }}</button></div></div></header>
     <div class="workspace">
       <div v-if="isWujie && detailTaskId" class="video-detail-heading">

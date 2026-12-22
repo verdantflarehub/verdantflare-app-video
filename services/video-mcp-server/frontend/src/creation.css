@@ -9,7 +9,15 @@ html[data-embedded=true][data-theme=light] .cr-studio { --panel:#fafbfa }
   --cr-surface:color-mix(in srgb,var(--panel) 96%,var(--ink));
   display:grid; grid-template-columns:minmax(300px, min(34%,392px)) minmax(0,1fr); gap:12px;
   color:var(--ink); line-height:1.45; font-size:13px; text-align:left; min-width:0;
-  height:clamp(610px,calc(100dvh - 136px),1150px); width:100%;
+  width:100%;height:100%;
+}
+@media(min-width:921px) {
+  html[data-embedded=true] body:has(.video-app-shell.is-creating) {padding-bottom:0!important}
+  #app:has(.video-app-shell.is-creating) {min-height:0}
+  html[data-embedded=true] .video-app-shell.is-creating > .workspace {
+    display:grid!important;grid-template: auto minmax(0,1fr) / minmax(0,1fr);
+    height:max(480px,var(--vf-creator-height,calc(100dvh - 72px)))!important;
+  }
 }
 .cr-studio * { box-sizing:border-box }
 .cr-studio [hidden] { display:none!important }
