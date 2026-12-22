@@ -993,9 +993,12 @@ onBeforeUnmount(() => {
         <h1>Video MCP</h1>
         <p>视频任务、模型与 MCP 服务工作台</p>
       </div>
-      <nav v-else-if="isWujie" class="wujie-tab-bar" role="tablist" aria-label="业务页签">
-        <button v-for="item in ([['tasks','我的作品'],['studio','创建与编辑'],['models','模型'],['mcp','MCP']] as const)" :key="item[0]" type="button" role="tab" class="wujie-tab-btn" :class="{ active: active === item[0] }" :aria-selected="active === item[0] ? 'true' : 'false'" @click="selectTab(item[0])">{{ item[1] }}</button>
-      </nav>
+      <header v-else-if="isWujie" class="media-head">
+        <div class="media-brand"><strong>Video MCP</strong><small>视频生成与编辑</small></div>
+        <nav class="wujie-tab-bar media-tabs" role="tablist" aria-label="业务页签">
+          <button v-for="item in ([['tasks','我的作品'],['studio','创建与编辑'],['models','模型'],['mcp','MCP']] as const)" :key="item[0]" type="button" role="tab" class="wujie-tab-btn media-tab" :class="{ active: active === item[0] }" :aria-selected="active === item[0] ? 'true' : 'false'" @click="selectTab(item[0])">{{ item[1] }}<span v-if="item[0] === 'tasks'" class="work-count">{{ total }}</span></button>
+        </nav>
+      </header>
       <aside v-else class="workspace-nav" aria-label="业务导航"><p>WORKSPACE</p><button v-for="item in ([['tasks','01 / TASKS'],['models','02 / MODELS'],['mcp','03 / MCP']] as const)" :key="item[0]" class="nav-link" :class="{ selected: active === item[0] }" @click="selectTab(item[0])">{{ item[1] }}</button></aside>
       <main class="market-page">
         <div v-if="isWujie" v-show="active === 'studio'" ref="creationRoot"></div>
@@ -1112,8 +1115,8 @@ onBeforeUnmount(() => {
         </section>
 
         <section v-else-if="active === 'tasks'" data-testid="tasks-view" class="market-wrap business-section">
-          <h1>任务</h1>
-          <p class="business-muted">视频生成与处理任务 · {{ total }} 条</p>
+          <h1 v-if="!isWujie">任务</h1>
+          <p v-if="!isWujie" class="business-muted">视频生成与处理任务 · {{ total }} 条</p>
           <div class="market-toolbar">
             <label class="market-search"><span>任务 / 项目 / Prompt</span><input data-testid="task-search" v-model="query" type="search" placeholder="搜索任务编号、提示词或项目…" /></label>
             <label><span>渠道</span><select data-testid="channel-filter" v-model="channel"><option value="all">全部渠道</option><option v-for="item in channels" :key="item.id" :value="item.id">{{ item.label }}</option></select></label>
@@ -1124,6 +1127,8 @@ onBeforeUnmount(() => {
                 <button type="button" class="button" :class="{ primary: viewMode === 'table' }" @click="viewMode = 'table'">表格</button>
               </div>
               <button type="button" class="button" :class="{ 'amber-cleanup': (counts.unknown || 0) > 0 }" :disabled="!canCleanup" @click="openCleanupModal">清理</button>
+              <button v-if="isWujie" type="button" class="button" @click="load()">刷新</button>
+              <button v-if="isWujie" type="button" class="media-new" @click="selectTab('studio')">＋ 创建视频</button>
             </div>
           </div>
           <div class="market-filter-row" aria-label="订单视图">
@@ -1246,10 +1251,21 @@ onBeforeUnmount(() => {
 .video-crumbs button { padding:0; background:none; border:0; font:inherit; color:inherit; cursor:pointer }
 .video-crumbs button:hover, .video-crumbs button:focus-visible { color:var(--green); text-decoration:underline }
 .video-crumbs [aria-current] { color:var(--ink); overflow-wrap:anywhere; min-width:0 }
-.wujie-tab-bar { display:flex; align-items:center; gap:24px; margin:0 0 14px; padding:0; border-bottom:1px solid var(--line) }
-.wujie-tab-btn { appearance:none; background:none; border:0; border-bottom:2px solid transparent; padding:8px 4px 12px; font-size:14px; font-weight:500; color:var(--muted); cursor:pointer; transition:color 0.15s ease,border-color 0.15s ease }
-.wujie-tab-btn:hover { color:var(--paper,var(--ink)) }
-.wujie-tab-btn.active { color:var(--green,#75c7ab); border-bottom-color:var(--green,#75c7ab); font-weight:600 }
+.media-head {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 14px;min-height:42px;border-bottom:1px solid var(--line,#29322f);padding:0 0 5px;margin:0 0 9px}
+.media-brand {display:flex;align-items:baseline;gap:12px;white-space:nowrap}
+.media-brand strong {font-size:16px;letter-spacing:-.35px;font-weight:650;color:inherit}
+.media-brand small {font-size:12px;color:var(--muted,#95a199)}
+.media-head .media-tabs {display:flex;align-items:center;gap:2px;max-width:100%;padding:3px;border:1px solid var(--line,#2a322f);border-radius:10px;background:color-mix(in srgb,currentColor 5%,transparent);box-sizing:border-box;overflow:auto;margin:0}
+.media-head .media-tabs .media-tab {display:inline-flex;align-items:center;justify-content:center;gap:6px;border:0;margin:0;padding:0 14px;height:30px;min-height:30px;line-height:1;border-radius:7px;box-shadow:none;font-size:12px;font-weight:500;white-space:nowrap;color:var(--muted,#99a59f);background:transparent;text-decoration:none;transition:background .16s,color .16s}
+.media-head .media-tabs .media-tab:hover {background:color-mix(in srgb,currentColor 6%,transparent);color:inherit}
+.media-head .media-tabs .media-tab.active,.media-new {color:#06241a;background:#34d6a2;font-weight:650}
+.media-head .media-tabs .media-tab:focus-visible {outline:2px solid #36cfa4;outline-offset:-2px}
+.media-tab .work-count {border-radius:12px;padding:3px 7px;background:rgb(0 0 0 / 12%);font:600 11px/1 ui-monospace,monospace}
+.media-new {height:32px;padding:0 12px;border-radius:7px;font-size:12px;border:0;cursor:pointer;white-space:nowrap}
+.media-new:hover {background:#54dfb3;color:#06241a}
+.media-head[hidden],.media-head .media-tabs .media-tab[hidden],.media-new[hidden] {display:none!important}
+@media(max-width:700px){.media-brand small{display:none}.media-head .media-tabs .media-tab{padding:0 9px}}
+@media(max-width:500px){.media-head .media-tabs{width:100%}.media-head .media-tabs .media-tab{flex:1;padding:0 5px;gap:4px}}
 .toolbar-right-actions { display:flex; align-items:center; gap:10px; margin-left:auto }
 .view-mode-switch { display:inline-flex; gap:4px }
 .task-identity { pointer-events:auto }
