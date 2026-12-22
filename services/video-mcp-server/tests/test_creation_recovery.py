@@ -81,6 +81,56 @@ class CreationRecoveryTests(unittest.TestCase):
                 self.assertEqual(client.get(path, headers=headers).status_code, 403)
                 self.assertEqual(server.video_list().structured_content["total"], 0)
 
+    def test_owned_cluster_tasks_are_listed_once_and_read_only(self):
+        from app import h3_history
+        tid = 'vec-20261222101203-0003'
+        t = dict(taskId=tid, userId="alice", organizationId="team", projectId="mine",
+                 appId="video-engine-cluster", tool="videoh3.generate", status="succeeded",
+                 route="h3-fasth3", outputArtifactId="art_" + "3"*32,
+                 createdAt="2026-12-22T10:12:03Z", updatedAt="2026-12-22T10:14:08Z",
+                 params={"prompt": "boat", "secret": "never"}, stageOutputs={"media": {"duration_seconds": 4}})
+        def respond(req):
+            self.assertEqual(req.method, "GET")
+            self.assertEqual(req.headers["X-User-Id"], "alice")
+            self.assertEqual(req.headers["X-Organization-Id"], "team")
+            if req.url.path.endswith("/" + tid):
+                return httpx.Response(200, json=t)
+            self.assertEqual(req.url.path, "/api/v1/tasks")
+            self.assertEqual(req.headers["X-Project-Id"], "mine")
+            items = [t, t]
+            for i, invalid in enumerate((dict(userId="else"), dict(organizationId="other"),
+                                        dict(projectId="unknown"), dict(hidden=True), dict(tool="other"))):
+                items.append(dict(t, taskId=tid + str(i), **invalid))
+            return httpx.Response(200, json={"items": items})
+        self.enterContext(patch.dict(os.environ, {"VIDEO_ENGINE_CLUSTER_MCP_URL": "https://engine.invalid/mcp"}))
+        self.enterContext(patch.object(operator_forward, "_client",
+            self.enterContext(httpx.Client(transport=httpx.MockTransport(respond)))))
+        page = server.video_list(project_id="mine").structured_content
+        self.assertEqual(page["total"], 1)
+        self.assertEqual(page["tasks"][0]["video_task_id"], tid)
+        self.assertEqual(server.video_list(project_id="mine", status="failed").structured_content["total"], 0)
+        self.assertEqual(server.video_list(project_id="mine", offset=1).structured_content["tasks"], [])
+        record = h3_history.get(self.store, tid)
+        self.assertNotIn("secret", record.request)
+        self.assertEqual(record.artifact_id, t["outputArtifactId"])
+        self.assertEqual(self.store.list_tasks()[1], 0)
+        t.update(userId="someone-else")
+        self.assertEqual(h3_history.records(task_id=tid), [])
+        t.update(userId="alice")
+        with patch.object(server, "authorize", side_effect=PermissionError("revoked")):
+            with self.assertRaises(PermissionError):
+                server.video_list(project_id="mine")
+
+    def test_cluster_outage_no_fake_empty_history(self):
+        from app import h3_history
+        self.enterContext(patch.dict(os.environ, {"VIDEO_ENGINE_CLUSTER_MCP_URL": "https://engine.invalid/mcp"}))
+        client = self.enterContext(httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(503))))
+        with patch.object(operator_forward, "_client", client):
+            local = [self.seed()]
+            self.assertEqual(h3_history.merge(local, best_effort=True), local)
+            with self.assertRaisesRegex(RuntimeError, "h3_history_unavailable"):
+                h3_history.merge(local, "mine")
+
     def test_operator_lookup_uses_only_status_and_validates_reply(self):
         data = {**self.query, "task_id": "vec-20261222000000-0001", "status": "warming", "prompt": "private"}
         def respond(req):

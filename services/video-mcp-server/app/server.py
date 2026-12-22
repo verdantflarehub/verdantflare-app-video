@@ -26,7 +26,7 @@ from . import __version__, titles
 from .content_rating import ContentRatingError, ContentRatingStore, include_nsfw_from_headers
 from .executor import ExecutionError, VideoExecutor
 from .channel_errors import MESSAGES, tool_errors
-from . import operator_forward
+from . import h3_history, operator_forward
 from .dashboard import (Dashboard, _etag_matches, _record_organization_id, _require_history_identity,
                         public_admission_reconciliation, public_gpu_queue, public_task)
 from .registry import EtcdRegistry
@@ -1659,6 +1659,12 @@ def video_list(
         authorize(executor.client, project_id, require_write=False)
     candidates, _ = t_store.list_tasks(project_id=project_id, service=service, route=route,
         status=status, limit=None, offset=0, include_nsfw=False, ratings_store=r_store)
+    if (view == "tasks" and service in {None, "h3-fasth3", "h3-singularity"}
+            and route in {None, "h3-fasth3", "h3-singularity"}):
+        candidates = h3_history.merge(candidates, project_id)
+        candidates = [item for item in candidates if not item.video_task_id.startswith("vec-") or (
+            (not status or status == item.status) and (not service or service == item.service)
+            and (not route or route == item.runtime_route) and not t_store.is_record_nsfw(item, r_store))]
     actor = CALLER.get()
     projects = {}
     records = []

@@ -32,7 +32,7 @@ from .executor import ExecutionError
 from .resources import Resources
 from .tasks import TaskConflict, TaskNotFound, TaskRecord, TaskStore, is_generation_order_retained
 from .collection import public_collection
-from . import __version__, titles
+from . import __version__, h3_history, titles
 from .project_labels import project_options
 
 _PACKAGE_FRONTEND = Path(__file__).parent.parent / "frontend"
@@ -929,7 +929,7 @@ class Dashboard:
         query = params_override if params_override is not None else request.query_params
         page = max(1, int(query.get("page", "1")))
         size = max(1, min(100, int(query.get("page_size", "24"))))
-        records = self.records(tasks_store)
+        records = h3_history.merge(self.records(tasks_store), best_effort=True)
 
         # Single bulk SQLite read for all content ratings instead of N*K per-record queries.
         by_version, by_task = ratings_store.load_all_ratings()
@@ -1057,7 +1057,7 @@ class Dashboard:
         caller = CALLER.get() or {}
         caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
         if caller_org:
-            all_records = self._filter_authorized_records(self.records(tasks_store))
+            all_records = self._filter_authorized_records(h3_history.merge(self.records(tasks_store), project_id, best_effort=True))
             by_version, by_task = ratings_store.load_all_ratings()
             filtered_recs: list[TaskRecord] = []
             for rec in all_records:
@@ -1117,7 +1117,7 @@ class Dashboard:
         caller = CALLER.get() or {}
         caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
         if caller_org:
-            authorized = self._filter_authorized_records(self.records(tasks_store))
+            authorized = self._filter_authorized_records(h3_history.merge(self.records(tasks_store), project_id, best_effort=True))
             by_version, by_task = ratings_store.load_all_ratings()
             by_status: dict[str, int] = {}
             total_count = 0
@@ -1139,7 +1139,7 @@ class Dashboard:
     def detail(self, task_id, request=None):
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers) if request is not None else False
-        record = tasks_store.get(task_id)
+        record = h3_history.get(tasks_store, task_id)
         if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)
@@ -1196,7 +1196,7 @@ class Dashboard:
     ) -> tuple[Path | None, str, dict[str, str], JSONResponse | None]:
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers) if request is not None else False
-        record = tasks_store.get(task_id)
+        record = h3_history.get(tasks_store, task_id)
         if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)
@@ -1335,7 +1335,7 @@ class Dashboard:
     def video_chunk_json(self, task_id: str, chunk_index: int, request: Request) -> JSONResponse:
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers)
-        record = tasks_store.get(task_id)
+        record = h3_history.get(tasks_store, task_id)
         if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)
@@ -1384,7 +1384,9 @@ class Dashboard:
         direct = tasks_store.find_by_artifact_or_task(artifact_id)
         if direct is not None:
             return direct
-        for rec in self.records(tasks_store):
+        for rec in h3_history.merge(self.records(tasks_store), best_effort=True):
+            if artifact_id == rec.artifact_id:
+                return rec
             req = rec.request or {}
             if artifact_id in {
                 req.get("source_video_artifact_id"),

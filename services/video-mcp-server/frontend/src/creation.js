@@ -110,7 +110,8 @@ export function mountCreation(root, { call, blob, detail, works }) {
     wrap.innerHTML = title(index,label)
     const row = node('div','','cr-choices')
     for (const value of values) {
-      const b = btn(String(value) + (key === 'durationSeconds' ? ' 秒' : ''), () => {
+      const label = ({adaptive:'自适应','fasth3-nvfp4':'FastH3 · NVFP4','du-0':'Singularity · DU-0'})[value] || String(value)
+      const b = btn(label + (key === 'durationSeconds' ? ' 秒' : ''), () => {
         draft[key] = value
         row.querySelectorAll('button').forEach(item => item.setAttribute('aria-pressed', String(item === b)))
         check()
@@ -305,7 +306,9 @@ export function mountCreation(root, { call, blob, detail, works }) {
   }
   async function update(row,serial) {
     if (!active || serial!==seq) return
+    const finished = phase(row.status) !== '进行中'
     current = row
+    if (finished && !sending) void history()
     check()
     if (success(row.status)) {
       message('正在核对原件','校验输出文件和任务回执',true)
@@ -357,7 +360,7 @@ export function mountCreation(root, { call, blob, detail, works }) {
       for(const task of page.tasks) {
         if ($('select').value && phase(task.status)!==$('select').value) continue
         const link=page.intents.find(r=>r.taskId===task.taskId)
-        const b=btn(states[task.status] || phase(task.status),()=>link?recover(link.intentId):detail(task.taskId))
+        const b=btn(states[task.status] || phase(task.status),()=>link?recover(link.intentId):detail(task.taskId),task.taskId===current?.taskId)
         b.append(node('span',task.taskId.slice(-8)))
         list.append(b)
       }
@@ -408,7 +411,9 @@ export function mountCreation(root, { call, blob, detail, works }) {
       if (!active || version!==catalogVersion) return
       if(!items.length) throw Error('NO_OPTIONS')
       menu=items
-      choose(menu.find(m=>m.path===model?.path && m.model===model.model) || menu.find(m=>!m.personalBlockers.length)||menu[0])
+      choose(menu.find(m=>m.path===model?.path && m.model===model.model) ||
+        menu.find(m=>!m.personalBlockers.length && !m.budgetUnit) ||
+        menu.find(m=>!m.personalBlockers.length) || menu[0])
     } catch (error) {
       if(version!==catalogVersion) return
       model=null
