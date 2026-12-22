@@ -254,7 +254,7 @@ class TaskStore:
         now = datetime.now(UTC).isoformat()
         if request.get("service") in {"depth", "sr", "interpolate", "regenerate_2k", "character_swap", "lipsync", "h3-latent-upscale"}:
             service = str(request["service"])
-        elif request.get("route") in {"fal", "grok", "google", "higgsfield", "google-flow", "apimart"}:
+        elif request.get("route") in {"fal", "grok", "google", "higgsfield", "google-flow", "apimart", "jimeng"}:
             service = str(request["route"])
         elif request.get("service") == "h3-sol":
             service = "h3-sol"

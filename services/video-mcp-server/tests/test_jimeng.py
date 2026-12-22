@@ -280,6 +280,7 @@ class JimengAdapterTests(unittest.TestCase):
                     references={"images": [{"artifact_id": art.artifact_id, "purpose": "first_frame"}]},
                 )
                 self.assertEqual(first.video_task_id, second.video_task_id)
+                self.assertEqual(first.service, "jimeng")
                 self.assertEqual(len(submitted_bodies), 1)
                 sent = submitted_bodies[0]
                 self.assertEqual(sent["model_id"], "seedance_2_6")
