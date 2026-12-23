@@ -148,6 +148,24 @@ test('task cards render Model x [Logo] Channel and 5 output tags without total f
   })`);
   assert.match(tagsHtml, />R2V<\/span><span>720p<\/span><span>9:16<\/span><span>8S<\/span><span>24FPS<\/span>/);
   assert.doesNotMatch(tagsHtml, /192/);
+
+  const floatFpsTagsHtml = app.run(`taskTags({
+    service: 'higgsfield',
+    route: 'jimeng',
+    resolution: '720p',
+    aspect_ratio: '16:9',
+    duration_seconds: 8,
+    media: { frame_rate: 24.074844074844076, frames: 193 },
+    presentation: { is_generation: true, generation_code: 'I2V', generation_label: '图生视频' }
+  })`);
+  assert.match(floatFpsTagsHtml, />I2V<\/span><span>720p<\/span><span>16:9<\/span><span>8S<\/span><span>24FPS<\/span>/);
+  assert.doesNotMatch(floatFpsTagsHtml, /24\.07/);
+
+  const nonGenFloatFpsHtml = app.run(`taskTags({
+    service: 'interpolate',
+    media: { width: 1280, height: 720, frame_rate: '24000/1001' }
+  })`);
+  assert.equal(nonGenFloatFpsHtml, '<span>1280×720</span><span>24FPS</span>');
 });
 
 test('task detail HTML and CSS match prototype v1.3 two-pane inspector, 380px stage, 3-col video grid, and affine zoom lightbox', () => {

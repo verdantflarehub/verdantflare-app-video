@@ -245,7 +245,7 @@ async function loadTaskResult(task, version, retrieve = false) {
       });
       $("resultActions").append(compare);
     }
-    $("resultMessage").textContent = `${task.media?.width || "—"} × ${task.media?.height || "—"} · ${task.media?.frame_rate || "—"} FPS`;
+    $("resultMessage").textContent = `${task.media?.width || "—"} × ${task.media?.height || "—"} · ${formatFpsNumber(task.media?.frame_rate) || "—"} FPS`;
     resultArtifact = task.content_ref?.version_id || task.artifact.artifact_id;
     $("outputCount").textContent = "1 / 1 个视频产物";
   } catch (error) {
@@ -300,7 +300,8 @@ async function refreshTaskDetail(id, version) {
     } else {
       pills.push(`<span>${escapeHTML(taskOperation(task))}</span>`);
       if (task.media?.width && task.media?.height) pills.push(`<span>${escapeHTML(task.media.width)}×${escapeHTML(task.media.height)}</span>`);
-      if (task.media?.frame_rate) pills.push(`<span>${escapeHTML(task.media.frame_rate)}FPS</span>`);
+      const fpsVal = formatFpsNumber(task.media?.frame_rate);
+      if (fpsVal) pills.push(`<span>${escapeHTML(fpsVal)}FPS</span>`);
     }
     $("detailOutputMeta").innerHTML = pills.join("");
   }

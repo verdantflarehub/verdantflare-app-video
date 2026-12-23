@@ -222,7 +222,11 @@ const taskDurationAspect = (t) => {
   if (aspect) parts.push(aspect);
   return parts.length ? parts.join(" · ") : "—";
 };
-const taskFps = (task) => `${task.media?.frame_rate || 24}FPS`;
+const formatFpsNumber = (value) => {
+  const fps = parseFrameRateNumber(value);
+  return fps != null ? String(Math.round(fps)) : "";
+};
+const taskFps = (task) => `${formatFpsNumber(task.media?.frame_rate) || 24}FPS`;
 const taskTags = (task) => {
   if (generationServices.has(task.service)) {
     const res = taskResolution(task);
@@ -235,8 +239,9 @@ const taskTags = (task) => {
     media.width && media.height
       ? `<span>${escapeHTML(media.width)}×${escapeHTML(media.height)}</span>`
       : "";
-  const fps = media.frame_rate
-    ? `<span>${escapeHTML(media.frame_rate)}FPS</span>`
+  const fpsVal = formatFpsNumber(media.frame_rate);
+  const fps = fpsVal
+    ? `<span>${escapeHTML(fpsVal)}FPS</span>`
     : "";
   return `${size}${fps}`;
 };

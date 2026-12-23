@@ -323,14 +323,26 @@ const taskResolution = (task: Task) => {
   if (task.service === 'higgsfield' || task.service === 'grok') return '720p'
   return ''
 }
-const taskFps = (task: Task) => `${task.media?.frame_rate || 24}FPS`
+const parseFrameRateNumber = (value?: number | string | null) => {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (/^\d+\/\d+$/.test(trimmed)) {
+      const [num, den] = trimmed.split('/').map(Number)
+      if (den > 0) return num / den
+    }
+    const parsed = Number(trimmed)
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
+  }
+  return null
+}
+const taskFps = (task: Task) => `${Math.round(parseFrameRateNumber(task.media?.frame_rate) ?? 24)}FPS`
 const taskDuration = (task: Task) => {
   if (task.duration_seconds != null && Number.isFinite(Number(task.duration_seconds))) return `${task.duration_seconds}S`
   if (task.media?.duration_seconds != null && Number(task.media.duration_seconds) > 0) return `${Math.round(Number(task.media.duration_seconds) * 10) / 10}S`
   const frames = Number(task.media?.frames)
-  const rawFps = task.media?.frame_rate
-  const fps = typeof rawFps === 'number' ? rawFps : typeof rawFps === 'string' && /^\d+\/\d+$/.test(rawFps) ? Number(rawFps.split('/')[0]) / Math.max(1, Number(rawFps.split('/')[1])) : Number(rawFps)
-  if (Number.isFinite(frames) && frames > 0 && Number.isFinite(fps) && fps > 0) return `${Math.round((frames / fps) * 10) / 10}S`
+  const fps = parseFrameRateNumber(task.media?.frame_rate)
+  if (Number.isFinite(frames) && frames > 0 && fps != null && fps > 0) return `${Math.round((frames / fps) * 10) / 10}S`
   return ''
 }
 const isFalChannel = (task: Task) => task.presentation?.channel_icon === 'fal' || task.presentation?.channel_label === 'fal.ai' || task.route === 'fal' || task.service === 'fal'
