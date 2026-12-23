@@ -1452,6 +1452,11 @@ class Dashboard:
                         isinstance(it, dict) and it.get("artifact_id") == artifact_id for it in items
                     ):
                         return rec
+            ref_mapping = req.get("reference_mapping")
+            if isinstance(ref_mapping, list) and any(
+                isinstance(it, dict) and it.get("artifact_id") == artifact_id for it in ref_mapping
+            ):
+                return rec
         return None
 
     def artifact_chunk_json(self, artifact_id: str, chunk_index: int, request: Request) -> JSONResponse:

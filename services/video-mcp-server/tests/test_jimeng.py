@@ -477,6 +477,27 @@ class JimengAdapterTests(unittest.TestCase):
                 self.assertEqual(ref["artifact_id"], art.artifact_id)
                 self.assertEqual(ref["filename"], "s03_first_frame.png")
 
+            # Also verify _find_owning_task_for_artifact finds legacy reference_mapping-only tasks
+            legacy_only_tasks = TaskStore(root / "tasks_legacy_only")
+            legacy_only_rec = legacy_only_tasks.create(
+                project_id="proj_s03",
+                idempotency_key="legacy-only-ref-1",
+                input_digest="sha256:legacy-only",
+                request={
+                    "route": "jimeng",
+                    "model": "seedance_2_6",
+                    "reference_mapping": [
+                        {"role": "images", "artifact_id": art.artifact_id, "purpose": "first_frame"}
+                    ],
+                },
+                runtime_task_id="jm_legacy_only",
+                status="succeeded",
+                runtime_route="jimeng",
+            )
+            owner = dash._find_owning_task_for_artifact(legacy_only_tasks, art.artifact_id)
+            self.assertIsNotNone(owner)
+            self.assertEqual(owner.video_task_id, legacy_only_rec.video_task_id)
+
 
 if __name__ == "__main__":
     unittest.main()
