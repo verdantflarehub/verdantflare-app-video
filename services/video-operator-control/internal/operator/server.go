@@ -150,6 +150,18 @@ type ProjectVerifier interface {
 	VerifyProject(ctx context.Context, userID, orgID, projectID string) error
 }
 
+// ProjectInfo describes one project visible to the caller in Tela.
+type ProjectInfo struct {
+	ProjectID string `json:"projectId"`
+	Name      string `json:"name"`
+	Category  string `json:"category,omitempty"`
+}
+
+// ProjectLister lists projects readable by the caller.
+type ProjectLister interface {
+	ListProjects(ctx context.Context, userID, orgID string) ([]ProjectInfo, error)
+}
+
 // AppProjectVerifier calls app-project /internal/v1/project/open to enforce pre-admission ACL.
 type AppProjectVerifier struct {
 	BaseURL      string
@@ -240,6 +252,78 @@ func (v *AppProjectVerifier) VerifyProject(ctx context.Context, userID, orgID, p
 	return nil
 }
 
+// ListProjects reads projects accessible to the caller via app-project /internal/v1/project/list.
+func (v *AppProjectVerifier) ListProjects(ctx context.Context, userID, orgID string) ([]ProjectInfo, error) {
+	if v == nil || v.BaseURL == "" {
+		return nil, nil
+	}
+	hc := v.Client
+	if hc == nil {
+		hc = &http.Client{Timeout: 15 * time.Second}
+	}
+	items := make([]ProjectInfo, 0)
+	seen := map[string]bool{}
+	cursor := ""
+	for page := 0; page < 20; page++ {
+		payload := map[string]any{"limit": 100}
+		if cursor != "" {
+			payload["cursor"] = cursor
+		}
+		raw, _ := json.Marshal(payload)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, v.BaseURL+"/internal/v1/project/list", bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept-Encoding", "identity")
+		req.Header.Set("X-User-Id", userID)
+		req.Header.Set("X-Organization-Id", orgID)
+		req.Header.Set("X-Request-Id", newRequestUUIDv7())
+		if v.ServiceToken != "" {
+			req.Header.Set("Authorization", "Bearer "+v.ServiceToken)
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("PROJECT_UNAVAILABLE: %v", err)
+		}
+		var pageData struct {
+			Items []struct {
+				ProjectID string `json:"project_id"`
+				Name      string `json:"name"`
+				Category  string `json:"category"`
+			} `json:"items"`
+			NextCursor string `json:"next_cursor"`
+		}
+		status := resp.StatusCode
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&pageData)
+		resp.Body.Close()
+		if status == http.StatusUnauthorized || status == http.StatusForbidden {
+			return nil, errors.New("PERMISSION_DENIED: project list access denied")
+		}
+		if status < 200 || status >= 300 || decErr != nil {
+			return nil, fmt.Errorf("PROJECT_UNAVAILABLE: project list status %d", status)
+		}
+		for _, item := range pageData.Items {
+			id := strings.TrimSpace(item.ProjectID)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			name := strings.TrimSpace(item.Name)
+			if name == "" {
+				name = id
+			}
+			items = append(items, ProjectInfo{ProjectID: id, Name: name, Category: strings.TrimSpace(item.Category)})
+		}
+		next := strings.TrimSpace(pageData.NextCursor)
+		if next == "" || next == cursor {
+			break
+		}
+		cursor = next
+	}
+	return items, nil
+}
+
 // Server is the HTTP handler of one operator control plane.
 type Server struct {
 	uploads                 engine.TelaUploads
@@ -286,10 +370,24 @@ func (s *Server) principalOf(r *http.Request) (principal, bool) {
 		ProjectID: strings.TrimSpace(r.Header.Get("X-Project-Id")),
 		CanManage: bearer || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-App-Manage")), "true"),
 	}
-	if s.Profile.AppID == "tela" && p.ProjectID == "" && strings.HasPrefix(r.URL.Path, "/api/v1/") {
-		p.ProjectID = s.TelaValidationProject
-	}
 	return p, p.UserID != "" && p.OrgID != ""
+}
+
+// telaProjectScope resolves the explicit project scope for Tela API requests.
+// It never silently falls back to TelaValidationProject; when the host provides
+// X-Project-Id, a conflicting query project_id is rejected.
+func (s *Server) telaProjectScope(r *http.Request, p principal) (string, int, error) {
+	if s.Profile.AppID != "tela" {
+		return p.ProjectID, 0, nil
+	}
+	requested := strings.TrimSpace(r.URL.Query().Get("project_id"))
+	if p.ProjectID != "" {
+		if requested != "" && requested != p.ProjectID {
+			return "", http.StatusForbidden, errors.New("PERMISSION_DENIED: project mismatch")
+		}
+		return p.ProjectID, 0, nil
+	}
+	return requested, 0, nil
 }
 
 func (s *Server) studioToken() string {
@@ -322,18 +420,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "appId": s.Profile.AppID})
 	case path == "/mcp" && r.Method == http.MethodPost:
 		s.handleMCP(w, r)
+	case s.Profile.AppID == "tela" && path == "/api/v1/projects" && r.Method == http.MethodGet:
+		s.handleProjects(w, r)
 	case s.Profile.AppID == "tela" && path == "/api/v1/materials" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
 		p, ok := s.principalOf(r)
 		if !ok {
 			writeErr(w, 401, "UNAUTHENTICATED", "missing identity headers")
 			return
 		}
-		if code, err := s.taskProjectAccess(r.Context(), p, p.ProjectID, ""); err != nil {
+		project, code, err := s.telaProjectScope(r, p)
+		if err != nil {
+			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
+		if code, err := s.taskProjectAccess(r.Context(), p, project, ""); err != nil {
 			writeErr(w, code, errCode(err), err.Error())
 			return
 		}
 		if r.Method == http.MethodPost {
-			if p.ProjectID == "" || s.ProjectACL == nil || !s.Profile.ProjectScopedReads || s.stopped(r.Context()) {
+			if project == "" || s.ProjectACL == nil || !s.Profile.ProjectScopedReads || s.stopped(r.Context()) {
 				writeErr(w, 403, "FORBIDDEN", "项目不可用")
 				return
 			}
@@ -342,7 +447,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, 400, "INVALID_ARGUMENT", "上传分段无效")
 				return
 			}
-			session, id, err := s.uploads.Append(p.OrgID+"\x00"+p.UserID, p.ProjectID, chunk)
+			session, id, err := s.uploads.Append(p.OrgID+"\x00"+p.UserID, project, chunk)
 			if err != nil {
 				writeErr(w, 400, "INVALID_ARGUMENT", err.Error())
 				return
@@ -354,7 +459,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 503, "UNAVAILABLE", "项目素材服务不可用")
 			return
 		}
-		items, err := s.Materials(r.Context(), p.ProjectID)
+		items, err := s.Materials(r.Context(), project)
 		if err != nil {
 			writeErr(w, 503, "UNAVAILABLE", "项目素材读取失败")
 			return
@@ -420,7 +525,16 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 		"tools": tools, "workloads": s.Profile.Workloads, "artifactBase": firstCode(s.Profile.ArtifactBase, "/video/artifacts/"), "canManage": p.CanManage, "stopped": s.stopped(r.Context()),
 	}
 	if s.Profile.AppID == "tela" {
-		payload["projectRequired"] = p.ProjectID == ""
+		project, code, err := s.telaProjectScope(r, p)
+		if err != nil {
+			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
+		payload["projectRequired"] = project == ""
+		payload["boundProjectId"] = p.ProjectID
+		if project != "" {
+			payload["projectId"] = project
+		}
 	}
 	if s.Profile.StatusTool == "videoh3.status" {
 		payload["submissionLookup"] = s.ProjectACL != nil
@@ -432,6 +546,40 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 		payload["queueState"] = snap
 	}
 	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.principalOf(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "UNAUTHENTICATED", "missing identity headers")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if lister, ok := s.ProjectACL.(ProjectLister); ok && lister != nil {
+		items, err := lister.ListProjects(r.Context(), p.UserID, p.OrgID)
+		if err != nil {
+			code := http.StatusServiceUnavailable
+			if errCode(err) == "PERMISSION_DENIED" {
+				code = http.StatusForbidden
+			}
+			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
+		if items == nil {
+			items = []ProjectInfo{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items, "boundProjectId": p.ProjectID})
+		return
+	}
+	items := []ProjectInfo{}
+	if p.ProjectID != "" {
+		if code, err := s.taskProjectAccess(r.Context(), p, p.ProjectID, ""); err != nil {
+			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
+		items = append(items, ProjectInfo{ProjectID: p.ProjectID, Name: p.ProjectID})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "boundProjectId": p.ProjectID})
 }
 
 // ---- engine monitor (Runtime operator-engine proxy, scoped to own workloads) ----
@@ -576,9 +724,14 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	case (s.Profile.AppID == "tela" || s.Profile.StatusTool == "videoh3.status") && rest == "remove" && r.Method == "POST":
 		s.removeTasks(w, r, p)
 	case rest == "" && r.Method == http.MethodGet:
+		project, code, err := s.telaProjectScope(r, p)
+		if err != nil {
+			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
 		// Studio's app-center launch can have no project. Never pass that
 		// empty scope to List, where it means all projects in the organization.
-		if s.Profile.AppID == "tela" && p.ProjectID == "" {
+		if s.Profile.AppID == "tela" && project == "" {
 			writeJSON(w, http.StatusOK, map[string]any{"items": []Task{}, "projectRequired": true})
 			return
 		}
@@ -606,11 +759,16 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"items": visible})
 			return
 		}
-		if code, err := s.taskProjectAccess(r.Context(), p, p.ProjectID, ""); err != nil {
+		if code, err := s.taskProjectAccess(r.Context(), p, project, ""); err != nil {
 			writeErr(w, code, errCode(err), err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": s.Ledger.List(p.OrgID, p.ProjectID)})
+		resp := map[string]any{"items": s.Ledger.List(p.OrgID, project)}
+		if s.Profile.AppID == "tela" {
+			resp["projectId"] = project
+			resp["projectRequired"] = false
+		}
+		writeJSON(w, http.StatusOK, resp)
 	case rest == "" && r.Method == http.MethodPost:
 		var req struct {
 			Tool           string         `json:"tool"`
@@ -624,8 +782,17 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		if req.Arguments == nil {
 			req.Arguments = map[string]any{}
 		}
-		if p.ProjectID != "" {
-			req.Arguments["project_id"] = p.ProjectID
+		project, code, err := s.telaProjectScope(r, p)
+		if err != nil {
+			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
+		if project != "" {
+			if bodyProj, _ := req.Arguments["project_id"].(string); strings.TrimSpace(bodyProj) != "" && strings.TrimSpace(bodyProj) != project {
+				writeErr(w, http.StatusForbidden, "PERMISSION_DENIED", "project mismatch")
+				return
+			}
+			req.Arguments["project_id"] = project
 		}
 		task, replayed, code, err := s.submit(r.Context(), "ui", p, req.Tool, req.IdempotencyKey, req.Arguments)
 		if err != nil {
@@ -645,8 +812,13 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			id, part, _ = strings.Cut(rest, "/inputs/")
 			role, part, _ = strings.Cut(part, "/")
 		}
+		requested, code, scopeErr := s.telaProjectScope(r, p)
+		if scopeErr != nil {
+			writeErr(w, code, errCode(scopeErr), scopeErr.Error())
+			return
+		}
 		index, err := strconv.Atoi(part)
-		if err != nil || index < 0 || strings.Contains(id, "/") || p.ProjectID == "" {
+		if err != nil || index < 0 || strings.Contains(id, "/") {
 			writeErr(w, 404, "NOT_FOUND", "content unavailable")
 			return
 		}
@@ -655,7 +827,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 404, "NOT_FOUND", "content unavailable")
 			return
 		}
-		if code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, ""); err != nil {
+		if code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, requested); err != nil {
 			writeErr(w, code, errCode(err), err.Error())
 			return
 		}
@@ -681,12 +853,17 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, 200, chunk)
 	case rest != "" && !strings.Contains(rest, "/") && r.Method == http.MethodGet:
+		requested, code, scopeErr := s.telaProjectScope(r, p)
+		if scopeErr != nil {
+			writeErr(w, code, errCode(scopeErr), scopeErr.Error())
+			return
+		}
 		t, err := s.Ledger.Get(p.OrgID, rest)
-		if err != nil {
+		if err != nil || (s.Profile.AppID == "tela" && t.Hidden) {
 			writeErr(w, http.StatusNotFound, "NOT_FOUND", "task not found")
 			return
 		}
-		if code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, ""); err != nil {
+		if code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, requested); err != nil {
 			writeErr(w, code, errCode(err), err.Error())
 			return
 		}
@@ -694,12 +871,17 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(rest, "/cancel") && r.Method == http.MethodPost:
 		id := strings.TrimSuffix(rest, "/cancel")
 		if s.Profile.ProjectScopedReads {
+			requested, code, scopeErr := s.telaProjectScope(r, p)
+			if scopeErr != nil {
+				writeErr(w, code, errCode(scopeErr), scopeErr.Error())
+				return
+			}
 			t, err := s.Ledger.Get(p.OrgID, id)
-			if err != nil {
+			if err != nil || (s.Profile.AppID == "tela" && t.Hidden) {
 				writeErr(w, http.StatusNotFound, "NOT_FOUND", "task not found")
 				return
 			}
-			if code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, ""); err != nil {
+			if code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, requested); err != nil {
 				writeErr(w, code, errCode(err), err.Error())
 				return
 			}

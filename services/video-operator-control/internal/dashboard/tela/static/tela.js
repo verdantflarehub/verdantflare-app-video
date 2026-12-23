@@ -2,17 +2,35 @@ const $ = (id) => document.getElementById(id);
 const host = window.$wujie?.props;
 const sdk = host?.appSDK || host?.sdk || window.AppSDK || window.__VF_APP_SDK__;
 document.querySelector(".operator-app").classList.toggle("studio-embedded", !!sdk?.app?.request);
-async function api(path, body, method = body ? "POST" : "GET") {
+let boundProjectId = "",
+  selectedProject = "",
+  availableProjects = [],
+  returnHash = "";
+try {
+  selectedProject = sessionStorage.getItem("tela.projectId") || "";
+} catch {}
+function taskIdFromHash() {
+  const m = (location.hash || "").match(/(?:^|#\/?)(?:apps\/tela\/)?tasks\/([^/?#]+)/);
+  return m ? decodeURIComponent(m[1]) : "";
+}
+function withProject(path, skipProject = false) {
+  if (skipProject || boundProjectId || !selectedProject) return path;
+  if (path === "projects" || path.startsWith("engine/")) return path;
+  if (/(?:^|[?&])project_id=/.test(path)) return path;
+  return path + (path.includes("?") ? "&" : "?") + "project_id=" + encodeURIComponent(selectedProject);
+}
+async function api(path, body, method = body ? "POST" : "GET", skipProject = false) {
+  const reqPath = withProject(path, skipProject);
   if (sdk?.app?.request) {
     const r = await sdk.app.request({
-      path: "/api/v1/" + path,
+      path: "/api/v1/" + reqPath,
       method,
       ...(body ? { body } : {}),
     });
     if (r.status >= 200 && r.status < 300) return r.data;
     throw Error(r.data?.message || "请求失败");
   }
-  const r = await fetch("api/v1/" + path, {
+  const r = await fetch("api/v1/" + reqPath, {
     method,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -938,7 +956,7 @@ function gallery() {
     cards.push(stateCard(t, date));
   }
   if (!shown.length) {
-    const empty = el("div",profile.projectRequired ? "当前未关联项目，无法查看作品。" : tasks.length ? "没有符合条件的作品　" : "暂无作品");
+    const empty = el("div",profile.projectRequired ? "请先选择有权项目以查看作品。" : tasks.length ? "没有符合条件的作品　" : "暂无作品");
     empty.id = "empty";
     if (tasks.length) empty.append(btn("清除筛选",clearFilters));
     cards.push(empty);
@@ -1196,8 +1214,15 @@ function go(p) {
       if (node.scrollTop) worksScroll.push([node,node.scrollTop]);
     for (const [node] of worksScroll) node.scrollTop = 0;
   }
-  if (p === "works" && page === "task" && worksScroll)
-    requestAnimationFrame(() => worksScroll.forEach(([node,y]) => node.scrollTop = y));
+  if (p === "works" && page === "task") {
+    if (taskIdFromHash()) {
+      try {
+        history.replaceState(null, "", returnHash && !returnHash.includes("/tasks/") ? returnHash : "#/apps/tela/works");
+      } catch {}
+    }
+    if (worksScroll)
+      requestAnimationFrame(() => worksScroll.forEach(([node,y]) => node.scrollTop = y));
+  }
   page = p;
   if (p === "task") $("taskPage").scrollTop = 0;
   $("taskPage").hidden = p !== "task";
@@ -1294,6 +1319,13 @@ function confirmRemoval(single) {
 let viewed;
 function openTask(t) {
   viewed = t;
+  const targetHash = "#/apps/tela/tasks/" + encodeURIComponent(t.taskId);
+  if (location.hash !== targetHash) {
+    if (!taskIdFromHash()) returnHash = location.hash;
+    try {
+      history.replaceState(null, "", targetHash);
+    } catch {}
+  }
   go("task");
   const grid = el("div",null,"takeGrid"), viewer = el("div",null,"takeViewer");
   const info = el("aside",null,"takeInfo"), dl = el("dl"), actions = el("div",null,"takeActions");
@@ -1401,12 +1433,82 @@ for (const id of ["size", "length"]) $(id).onchange = () => custom(id);
 document
   .querySelectorAll(".page-tab")
   .forEach((b) => (b.onclick = () => go(b.dataset.page)));
+function syncProjectSelect() {
+  const sel = $("projectFilter");
+  if (!sel) return;
+  sel.replaceChildren();
+  if (boundProjectId) {
+    const item = availableProjects.find((p) => p.projectId === boundProjectId);
+    sel.append(new Option(item ? item.name : boundProjectId, boundProjectId));
+    sel.value = boundProjectId;
+    sel.disabled = true;
+    return;
+  }
+  sel.disabled = false;
+  sel.append(new Option("请选择项目…", ""));
+  for (const item of availableProjects) {
+    sel.append(new Option(item.name || item.projectId, item.projectId));
+  }
+  if (selectedProject && !availableProjects.some((p) => p.projectId === selectedProject)) {
+    selectedProject = "";
+    try { sessionStorage.removeItem("tela.projectId"); } catch {}
+  }
+  sel.value = selectedProject;
+}
+async function loadProjects() {
+  try {
+    const data = await api("projects", undefined, "GET", true);
+    boundProjectId = data.boundProjectId || profile.boundProjectId || "";
+    availableProjects = Array.isArray(data.items) ? data.items : [];
+    if (boundProjectId) selectedProject = boundProjectId;
+    syncProjectSelect();
+    profile.projectRequired = !(boundProjectId || selectedProject);
+  } catch {
+    boundProjectId = profile.boundProjectId || "";
+    if (boundProjectId) selectedProject = boundProjectId;
+    syncProjectSelect();
+  }
+}
+$("projectFilter").onchange = () => {
+  if (boundProjectId) return;
+  selectedProject = $("projectFilter").value;
+  try {
+    if (selectedProject) sessionStorage.setItem("tela.projectId", selectedProject);
+    else sessionStorage.removeItem("tela.projectId");
+  } catch {}
+  profile.projectRequired = !selectedProject;
+  check();
+  if (page === "task" && viewed && viewed.projectId !== selectedProject) go("works");
+  else refresh();
+};
 $("submit").disabled = true;
 (async () => {
   try {
     profile = await api("profile");
+    await loadProjects();
     load(null, false);
-    go("works");
+    const directId = taskIdFromHash();
+    if (directId) {
+      try {
+        const directTask = await api("tasks/" + encodeURIComponent(directId), undefined, "GET", !boundProjectId);
+        if (!boundProjectId && directTask?.projectId) {
+          selectedProject = directTask.projectId;
+          if (!availableProjects.some((p) => p.projectId === selectedProject))
+            availableProjects.push({ projectId: selectedProject, name: selectedProject });
+          try { sessionStorage.setItem("tela.projectId", selectedProject); } catch {}
+          syncProjectSelect();
+          profile.projectRequired = false;
+          check();
+        }
+        openTask(directTask);
+        refresh();
+      } catch (e) {
+        go("works");
+        warn(e, "tasks");
+      }
+    } else {
+      go("works");
+    }
     if (!profile.capabilities?.available)
       warn("环境清单不可用，请检查引擎配置");
   } catch (e) {

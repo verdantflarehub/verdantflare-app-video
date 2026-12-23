@@ -22,14 +22,15 @@ import httpx
 ENGINE_CLUSTER = "video-engine-cluster"
 LIPSYNC = "video-lipsync"
 CHARSWAP = "video-minimax-h3-character-swap"
-
 MOTION_TRANSFER = "video-minimax-h3-motion-transfer"
+TELA = "tela"
 
 OPERATORS: dict[str, dict[str, str]] = {
     MOTION_TRANSFER: {"env": "H3_MOTION_TRANSFER_OPERATOR_MCP_URL", "status_tool": "h3motion.status", "cancel_tool": "h3motion.cancel", "prefix": "hmt-"},
     ENGINE_CLUSTER: {"env": "VIDEO_ENGINE_CLUSTER_MCP_URL", "status_tool": "videoh3.status", "cancel_tool": "videoh3.cancel", "prefix": "vec-"},
     LIPSYNC: {"env": "VIDEO_LIPSYNC_OPERATOR_MCP_URL", "status_tool": "videolipsync.status", "cancel_tool": "videolipsync.cancel", "prefix": "vls-"},
     CHARSWAP: {"env": "H3_CHARSWAP_OPERATOR_MCP_URL", "status_tool": "h3charswap.status", "cancel_tool": "h3charswap.cancel", "prefix": "hcs-"},
+    TELA: {"env": "TELA_OPERATOR_MCP_URL", "status_tool": "tela.status", "cancel_tool": "", "prefix": "tela-"},
 }
 
 ROUTE_WORKLOAD: dict[str, str] = {
@@ -72,7 +73,14 @@ def set_client(client: httpx.Client | None) -> None:
 
 def operator_url(app_id: str) -> str:
     spec = OPERATORS.get(app_id)
-    return os.environ.get(spec["env"], "").strip() if spec else ""
+    if not spec:
+        return ""
+    explicit = os.environ.get(spec["env"], "").strip()
+    if explicit:
+        return explicit
+    if app_id == TELA and os.environ.get("TELA_CALLBACK_TOKEN", "").strip():
+        return "http://tela-control:8080/mcp"
+    return ""
 
 
 def operator_for_task(task_id: str) -> str | None:
@@ -336,10 +344,99 @@ def status(task_id: str, *, project_id: str = "", action: str = "status") -> dic
     tool = OPERATORS[app_id]["status_tool"]
     if action == "cancel":
         tool = OPERATORS[app_id]["cancel_tool"]
+        if not tool:
+            return {
+                "error": {
+                    "code": "UNSUPPORTED_OPERATION",
+                    "message": f"{app_id} does not support MCP cancel forwarding",
+                },
+                "operator_app_id": app_id,
+            }
     elif app_id == MOTION_TRANSFER and action in {"result", "preview"}:
         tool = f"h3motion.{action}"
     status_code, body = call_tool(app_id, tool, {"task_id": task_id}, project_id=project_id)
-    return _shape(status_code, body, canonical_tool=tool, app_id=app_id, alias=False)
+    shaped = _shape(status_code, body, canonical_tool=tool, app_id=app_id, alias=False)
+    if app_id == TELA and isinstance(shaped, dict) and not shaped.get("error"):
+        shaped.setdefault("tela_task_path", f"#/apps/tela/tasks/{task_id}")
+    return shaped
+
+
+def _tela_api_url(path: str) -> str:
+    mcp_url = operator_url(TELA)
+    if not mcp_url:
+        return ""
+    parts = urlsplit(mcp_url)
+    base_path = parts.path.rstrip("/")
+    if base_path.endswith("/mcp"):
+        base_path = base_path[:-4]
+    return urlunsplit((parts.scheme, parts.netloc, f"{base_path}{path}", "", ""))
+
+
+def list_tela_tasks(*, project_id: str, status: str | None = None, timeout: float = 10.0) -> list[dict]:
+    """List visible Tela tasks for an explicit project using the caller's identity.
+
+    Tela control enforces project ACL and excludes hidden tasks. Returns an empty
+    list on permission denial or unreachable operator without leaking metadata.
+    """
+    if not project_id or not operator_url(TELA):
+        return []
+    caller = _caller()
+    user_id = str(caller.get("user_id") or "").strip()
+    org_id = str(caller.get("organization_id") or "").strip()
+    if not user_id or not org_id:
+        return []
+    url = _tela_api_url("/api/v1/tasks")
+    if not url:
+        return []
+    headers = {
+        "X-User-Id": user_id,
+        "X-Organization-Id": org_id,
+        "X-Project-Id": project_id,
+    }
+    client = _client or httpx.Client(timeout=timeout, trust_env=False)
+    try:
+        response = client.get(url, params={"project_id": project_id}, headers=headers)
+    except httpx.HTTPError:
+        return []
+    finally:
+        if _client is None:
+            client.close()
+    if response.status_code != 200:
+        return []
+    try:
+        payload = response.json()
+    except ValueError:
+        return []
+    raw_items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(raw_items, list):
+        return []
+    out: list[dict] = []
+    for item in raw_items:
+        if not isinstance(item, dict) or item.get("hidden"):
+            continue
+        tid = str(item.get("taskId") or "").strip()
+        if not tid:
+            continue
+        item_status = str(item.get("status") or "")
+        if status and item_status != status:
+            continue
+        out.append({
+            "task_id": tid,
+            "video_task_id": tid,
+            "project_id": str(item.get("projectId") or project_id),
+            "service": "tela",
+            "runtime_route": "tela",
+            "operator_app_id": TELA,
+            "canonical_tool": str(item.get("tool") or "tela.render"),
+            "status": item_status,
+            "stage": str(item.get("stage") or ""),
+            "artifact_id": item.get("outputArtifactId") or None,
+            "created_at": str(item.get("createdAt") or ""),
+            "updated_at": str(item.get("updatedAt") or ""),
+            "source": str(item.get("source") or ""),
+            "tela_task_path": f"#/apps/tela/tasks/{tid}",
+        })
+    return out
 
 
 def capabilities() -> dict:

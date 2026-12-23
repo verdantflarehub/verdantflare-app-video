@@ -108,8 +108,16 @@ func (s *Server) videoCallback(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) removeTasks(w http.ResponseWriter, r *http.Request, p principal) {
 	crossProject := s.Profile.StatusTool == "videoh3.status" && p.ProjectID == ""
+	project := p.ProjectID
 	if !crossProject {
-		if status, err := s.taskProjectAccess(r.Context(), p, p.ProjectID, ""); err != nil {
+		var code int
+		var err error
+		project, code, err = s.telaProjectScope(r, p)
+		if err != nil {
+			writeErr(w, code, errCode(err), err.Error())
+			return
+		}
+		if status, err := s.taskProjectAccess(r.Context(), p, project, ""); err != nil {
 			writeErr(w, status, errCode(err), err.Error())
 			return
 		}
@@ -154,7 +162,7 @@ func (s *Server) removeTasks(w http.ResponseWriter, r *http.Request, p principal
 			if !checkedProjects[t.ProjectID] {
 				continue
 			}
-		} else if t.ProjectID != p.ProjectID {
+		} else if t.ProjectID != project {
 			continue
 		}
 		if allowStuckActive {
@@ -169,7 +177,7 @@ func (s *Server) removeTasks(w http.ResponseWriter, r *http.Request, p principal
 		}
 		changed := false
 		_, err = s.Ledger.Update(item.ID, func(t *Task) {
-			if !t.Hidden && t.OrganizationID == p.OrgID && (crossProject || t.ProjectID == p.ProjectID) && t.Status == item.Status {
+			if !t.Hidden && t.OrganizationID == p.OrgID && (crossProject || t.ProjectID == project) && t.Status == item.Status {
 				t.Hidden = true
 				changed = true
 			}

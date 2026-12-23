@@ -92,26 +92,51 @@ func TestTelaAdmission(t *testing.T) {
 		t.Fatal("MCP replay created duplicate task")
 	}
 	delete(hdr, "X-Project-Id")
-	for _, path := range []string{"/api/v1/tasks", "/api/v1/tasks?project_id=prj"} {
-		got := do(s, "GET", path, "", hdr)
-		if got.Code != 200 || !strings.Contains(got.Body.String(), `"projectRequired":true`) || !strings.Contains(got.Body.String(), `"items":[]`) || strings.Contains(got.Body.String(), original.TaskID) {
-			t.Fatalf("unbound list %d %s", got.Code, got.Body.String())
-		}
-	}
+	// Without X-Project-Id or explicit project_id, list must require project selection
+	// and never silently fall back to TelaValidationProject.
 	s.TelaValidationProject = "prj"
+	if got := do(s, "GET", "/api/v1/tasks", "", hdr); got.Code != 200 || !strings.Contains(got.Body.String(), `"projectRequired":true`) || !strings.Contains(got.Body.String(), `"items":[]`) || strings.Contains(got.Body.String(), original.TaskID) {
+		t.Fatalf("unbound list fell back to validation project: %d %s", got.Code, got.Body.String())
+	}
+	if got := do(s, "GET", "/api/v1/profile", "", hdr); got.Code != 200 || !strings.Contains(got.Body.String(), `"projectRequired":true`) {
+		t.Fatalf("unbound profile should require project: %d %s", got.Code, got.Body.String())
+	}
+	// Explicit project_id query without X-Project-Id enforces ACL and lists that project.
 	s.ProjectACL = nil
+	post(400, "project_id is required")
+	hdr["X-Project-Id"] = "prj"
 	post(503, "PROJECT_UNAVAILABLE")
+	delete(hdr, "X-Project-Id")
+	if got := do(s, "GET", "/api/v1/tasks?project_id=prj", "", hdr); got.Code != 503 {
+		t.Fatalf("expected 503 without ACL, got %d", got.Code)
+	}
 	s.ProjectACL = denyTelaProject{}
-	if got := do(s, "GET", "/api/v1/tasks", "", hdr); got.Code != 403 {
-		t.Fatal(got.Code)
+	if got := do(s, "GET", "/api/v1/tasks?project_id=prj", "", hdr); got.Code != 403 {
+		t.Fatalf("expected 403 when ACL denies project, got %d", got.Code)
+	}
+	if got := do(s, "GET", "/api/v1/tasks/"+original.TaskID, "", hdr); got.Code != 403 {
+		t.Fatalf("expected 403 on direct detail when ACL denies project, got %d", got.Code)
 	}
 	s.ProjectACL = allowProject{}
-	if got := do(s, "GET", "/api/v1/tasks?project_id=other", "", hdr); got.Code != 200 || !strings.Contains(got.Body.String(), original.TaskID) {
-		t.Fatal(got.Code)
+	if got := do(s, "GET", "/api/v1/tasks?project_id=prj", "", hdr); got.Code != 200 || !strings.Contains(got.Body.String(), original.TaskID) || !strings.Contains(got.Body.String(), `"projectRequired":false`) {
+		t.Fatalf("explicit project list failed: %d %s", got.Code, got.Body.String())
 	}
-	post(200, "tela.render")
+	if got := do(s, "GET", "/api/v1/tasks?project_id=other", "", hdr); got.Code != 200 || strings.Contains(got.Body.String(), original.TaskID) {
+		t.Fatalf("other project leaked original task: %d %s", got.Code, got.Body.String())
+	}
+	// Direct detail without X-Project-Id succeeds for authorized caller and rejects wrong project_id.
+	if got := do(s, "GET", "/api/v1/tasks/"+original.TaskID, "", hdr); got.Code != 200 || !strings.Contains(got.Body.String(), original.TaskID) {
+		t.Fatalf("direct detail failed: %d %s", got.Code, got.Body.String())
+	}
+	if got := do(s, "GET", "/api/v1/tasks/"+original.TaskID+"?project_id=other", "", hdr); got.Code != 404 {
+		t.Fatalf("cross-project detail should return 404, got %d", got.Code)
+	}
+	// When host binds X-Project-Id, conflicting query project_id is rejected.
 	s.TelaValidationProject = "other"
 	hdr["X-Project-Id"] = "prj"
+	if got := do(s, "GET", "/api/v1/tasks?project_id=other", "", hdr); got.Code != 403 {
+		t.Fatalf("conflicting query project_id should return 403, got %d", got.Code)
+	}
 	s.ProjectACL = denyTelaProject{}
 	if got := do(s, "GET", "/api/v1/tasks", "", hdr); got.Code != 403 {
 		t.Fatal(got.Code)
@@ -120,6 +145,7 @@ func TestTelaAdmission(t *testing.T) {
 	if got := do(s, "GET", "/api/v1/tasks", "", hdr); got.Code != 200 || !strings.Contains(got.Body.String(), original.TaskID) {
 		t.Fatal(got.Code)
 	}
+	post(200, "tela.render")
 	_, err := s.Ledger.Update(original.TaskID, func(t *operator.Task) { t.Status = "failed"; t.ErrorCode = "RENDER_FAILED" })
 	if err != nil {
 		t.Fatal(err)
@@ -183,6 +209,10 @@ func TestTelaAdmission(t *testing.T) {
 	if remove("failed") != 200 || len(s.Ledger.List("org-1", "prj")) != beforeCount-1 {
 		t.Fatal("list removal")
 	}
+	// Hidden task is excluded from detail and media endpoints while retained in ledger for audit.
+	if got := do(s, "GET", "/api/v1/tasks/"+id, "", hdr); got.Code != 404 {
+		t.Fatalf("hidden task detail should return 404, got %d", got.Code)
+	}
 	if t1, err := s.Ledger.Get("org-1", id); err != nil || !t1.Hidden {
 		t.Fatal("audit lost")
 	}
@@ -221,5 +251,34 @@ func TestTelaStationProfile(t *testing.T) {
 	p := profiles.TelaProfile("")
 	if p.AppID != "tela" || len(p.Workloads) != 1 || p.Workloads[0].ConsumerKind != "h3" || p.Workloads[0].Name != "tela-worker" {
 		t.Fatal("expected independent Tela identity and Station H3 exclusive reservation")
+	}
+}
+
+type fakeProjectLister struct {
+	allowProject
+	projects []operator.ProjectInfo
+}
+
+func (f fakeProjectLister) ListProjects(context.Context, string, string) ([]operator.ProjectInfo, error) {
+	return f.projects, nil
+}
+
+func TestTelaProjectsAPI(t *testing.T) {
+	profile := profiles.TelaProfile("")
+	stopped := false
+	s, _ := newServer(profile, profiles.SingleStagePlanner(profile.Workloads[0]), &stopped)
+	s.ProjectACL = fakeProjectLister{projects: []operator.ProjectInfo{
+		{ProjectID: "prj-dance", Name: "翡翠金焰 · 六人舞台试拍", Category: "creative_video"},
+		{ProjectID: "prj-val", Name: "Tela · 5090 独立验证", Category: "creative_video"},
+	}}
+	hdr := map[string]string{"X-User-Id": "u1", "X-Organization-Id": "org-1"}
+	got := do(s, "GET", "/api/v1/projects", "", hdr)
+	if got.Code != 200 || !strings.Contains(got.Body.String(), "prj-dance") || !strings.Contains(got.Body.String(), `"boundProjectId":""`) {
+		t.Fatalf("unexpected projects response: %d %s", got.Code, got.Body.String())
+	}
+	hdr["X-Project-Id"] = "prj-dance"
+	got = do(s, "GET", "/api/v1/projects", "", hdr)
+	if got.Code != 200 || !strings.Contains(got.Body.String(), `"boundProjectId":"prj-dance"`) {
+		t.Fatalf("expected boundProjectId, got: %d %s", got.Code, got.Body.String())
 	}
 }

@@ -1750,17 +1750,27 @@ def video_list(
         from .generation_orders import list_orders
         rows = list_orders(records, order_filter)
         return _result({"orders": rows[offset:offset+limit], "total": len(rows), "limit": limit, "offset": offset})
-    total = len(records)
-    records = records[offset:offset+limit]
     _ui_only = {"content_rating", "content_rating_detail", "can_clear_rating", "can_mark_rating"}
+    tasks = [
+        {
+            **{k: v for k, v in public_task(r, t_store, r_store).items() if k not in _ui_only},
+            "task_id": r.video_task_id,
+        }
+        for r in records
+    ]
+    if project_id and service in {None, "tela"} and route in {None, "tela"}:
+        seen_ids = {item["task_id"] for item in tasks}
+        tela_tasks = [
+            item for item in operator_forward.list_tela_tasks(project_id=project_id, status=status)
+            if item["task_id"] not in seen_ids
+        ]
+        if tela_tasks:
+            tasks.extend(tela_tasks)
+            tasks.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    total = len(tasks)
+    tasks = tasks[offset:offset+limit]
     return _result({
-        "tasks": [
-            {
-                **{k: v for k, v in public_task(r, t_store, r_store).items() if k not in _ui_only},
-                "task_id": r.video_task_id,
-            }
-            for r in records
-        ],
+        "tasks": tasks,
         "total": total,
         "limit": limit,
         "offset": offset,

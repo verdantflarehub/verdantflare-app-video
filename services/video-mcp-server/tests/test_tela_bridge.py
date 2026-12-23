@@ -34,3 +34,82 @@ def test_tela_transport(monkeypatch, tmp_path):
             assert post.call_args.kwargs["headers"]["Authorization"] == "Bearer callback"
 
     asyncio.run(run())
+
+
+def test_tela_status_and_list_forwarding(monkeypatch, tmp_path):
+    monkeypatch.setenv("TELA_OPERATOR_MCP_URL", "http://tela-control:8080/mcp")
+    monkeypatch.setenv("VIDEO_ARTIFACT_ROOT", str(tmp_path))
+    from app import operator_forward, server
+
+    seen_requests: list[tuple[str, str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((request.method, str(request.url), dict(request.headers)))
+        if request.url.path == "/mcp":
+            body = request.read().decode("utf-8")
+            assert "tela.status" in body
+            assert "tela-20261223134529-0029" in body
+            return httpx.Response(200, json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "structuredContent": {
+                        "task_id": "tela-20261223134529-0029",
+                        "project_id": "prj-dance",
+                        "status": "succeeded",
+                        "output_artifact_id": "art_75eea04d9f32041f9be200f62dbd68af",
+                    },
+                    "isError": False,
+                },
+            })
+        if request.url.path == "/api/v1/tasks":
+            assert request.url.params.get("project_id") == "prj-dance"
+            assert request.headers.get("x-project-id") == "prj-dance"
+            return httpx.Response(200, json={
+                "items": [
+                    {
+                        "taskId": "tela-20261223134529-0029",
+                        "projectId": "prj-dance",
+                        "tool": "tela.render",
+                        "source": "mcp",
+                        "status": "succeeded",
+                        "stage": "done",
+                        "outputArtifactId": "art_75eea04d9f32041f9be200f62dbd68af",
+                        "createdAt": "2026-12-23T13:45:29Z",
+                        "updatedAt": "2026-12-23T13:47:59Z",
+                    },
+                    {
+                        "taskId": "tela-hidden",
+                        "projectId": "prj-dance",
+                        "status": "succeeded",
+                        "hidden": True,
+                    },
+                ],
+            })
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    operator_forward.set_client(mock_client)
+    token = server.CALLER.set({"user_id": "u1", "organization_id": "org-1"})
+    try:
+        st = server.video_status(task_id="tela-20261223134529-0029").structuredContent
+        assert st["task_id"] == "tela-20261223134529-0029"
+        assert st["project_id"] == "prj-dance"
+        assert st["operator_app_id"] == "tela"
+        assert st["tela_task_path"] == "#/apps/tela/tasks/tela-20261223134529-0029"
+
+        listed = server.video_list(project_id="prj-dance", view="tasks").structuredContent
+        tela_rows = [row for row in listed["tasks"] if row["task_id"] == "tela-20261223134529-0029"]
+        assert len(tela_rows) == 1
+        assert tela_rows[0]["service"] == "tela"
+        assert tela_rows[0]["artifact_id"] == "art_75eea04d9f32041f9be200f62dbd68af"
+        assert tela_rows[0]["tela_task_path"] == "#/apps/tela/tasks/tela-20261223134529-0029"
+        assert all(row["task_id"] != "tela-hidden" for row in listed["tasks"])
+
+        # Orders view stays separate and does not fabricate duplicate orders for Tela samples.
+        orders = server.video_list(project_id="prj-dance", view="orders").structuredContent
+        assert all(o.get("task_id") != "tela-20261223134529-0029" for o in orders["orders"])
+    finally:
+        server.CALLER.reset(token)
+        operator_forward.set_client(None)
+        mock_client.close()
