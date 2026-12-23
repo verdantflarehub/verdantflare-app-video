@@ -903,6 +903,21 @@ onMounted(() => {
     creator = mountCreation(creationRoot.value, {
       call: body => appSDK?.capabilities?.call?.('video.creation',body) ?? Promise.reject(new Error('CAPABILITY_DENIED')),
       blob: id => fetchChunkedMediaBlob('artifact',id,token.value,base,'video/mp4'),
+      preview: async id => {
+        const task = await apiRequest<Task>({method:'GET',path:'/api/tasks/'+encodeURIComponent(id),token:token.value,base})
+        if (task.video_task_id !== id || task.content_rating === 'nsfw' || !hasResultPreview(task)) throw Error('NO_PREVIEW')
+        const art = task.artifact?.artifact_id || task.delivery?.final_artifact_id || task.artifact_id
+        return {
+          prompt: task.prompt,
+          cover: () => fetchTaskThumbnailBlob(id, token.value, base),
+          media: async () => {
+            const file = await fetchChunkedMediaBlob(art ? 'artifact' : 'task',art || id,token.value,base,'video/mp4')
+            if (id.startsWith('vec-') || task.artifact?.sha256)
+              await verifySource(file, task.artifact?.sha256, task.artifact?.size ?? task.artifact?.size_bytes)
+            return file
+          }
+        }
+      },
       works: () => selectTab('tasks'),
       detail: id => { selectTab('tasks',false); void openTaskById(id) },
     })
@@ -1232,6 +1247,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.media-head .wujie-tab-bar.media-tabs {background:transparent;border:0;padding:0;border-radius:0;gap:10px}
+.media-head .media-tabs .wujie-tab-btn.media-tab {height:42px;font-size:13px;background:transparent;color:inherit;border-radius:0;border-bottom:3px solid transparent}
+.media-head .media-tabs .wujie-tab-btn.media-tab.active {border-bottom-color:var(--green,#70ceaf);background:none;color:inherit}
+.media-head .media-brand strong {font-size:19px}
 .order-facts {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 20px;margin-top:16px;padding-top:16px;border-top:1px solid #8796a538;font-size:14px;line-height:1.6}
 .order-facts>* {grid-column:1/-1;margin:0;overflow-wrap:anywhere}
 .order-facts h3 {font-size:16px;order:-4}
