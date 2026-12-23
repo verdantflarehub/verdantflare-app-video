@@ -675,6 +675,23 @@ class Dashboard:
         ):
             delivery_authorize(self.executor.client, record.project_id, require_write=require_write)
 
+    @staticmethod
+    def _my_records(request, records, project_id=None):
+        """Filter before totals and pagination; this never replaces project authorization."""
+        personal = request.headers.get("X-VF-Personal-Project")
+        if not personal:
+            return records
+        if project_id and project_id != "all":
+            return [record for record in records if record.project_id == project_id]
+        caller = CALLER.get() or {}
+        def mine(record):
+            if personal != "none" and record.project_id == personal:
+                return True
+            actor = record.authority or {}
+            return all(caller.get(key) and caller[key] == actor.get(key)
+                       for key in ("organization_id", "user_id"))
+        return [r for r in records if mine(r)]
+
     def _filter_authorized_records(self, records):
         caller = CALLER.get() or {}
         caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
@@ -945,7 +962,7 @@ class Dashboard:
             rating_by_task_id[record.video_task_id] = matched_rec
             non_nsfw_records.append(record)
 
-        records = self._filter_authorized_records(non_nsfw_records)
+        records = self._filter_authorized_records(self._my_records(request, non_nsfw_records, query.get("project_id")))
         projects = sorted({r.project_id for r in records})
         options = project_options(self.executor.client, projects)
         project_labels = {item["id"]: item["label"] for item in options}
@@ -1064,7 +1081,8 @@ class Dashboard:
         caller = CALLER.get() or {}
         caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
         if caller_org:
-            all_records = self._filter_authorized_records(h3_history.merge(self.records(tasks_store), project_id, best_effort=True))
+            all_records = self._filter_authorized_records(self._my_records(
+                request, h3_history.merge(self.records(tasks_store), project_id, best_effort=True), project_id))
             by_version, by_task = ratings_store.load_all_ratings()
             filtered_recs: list[TaskRecord] = []
             for rec in all_records:
@@ -1124,7 +1142,8 @@ class Dashboard:
         caller = CALLER.get() or {}
         caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
         if caller_org:
-            authorized = self._filter_authorized_records(h3_history.merge(self.records(tasks_store), project_id, best_effort=True))
+            authorized = self._filter_authorized_records(self._my_records(
+                request, h3_history.merge(self.records(tasks_store), project_id, best_effort=True), project_id))
             by_version, by_task = ratings_store.load_all_ratings()
             by_status: dict[str, int] = {}
             total_count = 0
