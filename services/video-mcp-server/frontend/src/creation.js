@@ -2,34 +2,6 @@
 // scoped Studio SDK. No URL, account, project or MCP tool is provided by a form.
 export function mountCreation(root, { call, blob, detail, preview, backToImage }) {
   const video = true
-  function setupSharing(footer) {
-    const box = footer.ownerDocument.createElement('div')
-    box.className = 'vf-share'
-    box.innerHTML = '<label><input type="checkbox" autocomplete="off">向组织公开本次成品</label><div role="status"></div>'
-    const check = box.querySelector('input')
-    const note = box.querySelector('[role=status]')
-    check.checked = false
-    check.onchange = () => {
-      note.textContent = check.checked ? '当前组织成员可查看本次全部成品，不含提示词和参考素材。' : ''
-    }
-    footer.querySelector('button').before(box)
-    function reset() {
-      check.checked = false
-      note.textContent = ''
-    }
-    return {
-      reset,
-      take() {
-        const publish = check.checked
-        reset()
-        return publish ? { share: true } : {}
-      },
-      received(row) {
-        if (row?.privateOnly) note.textContent = '尚未公开，仅本人可见。在“我的作品 → 组织公开”重试，不会重新生成。'
-      }
-    }
-  }
-
   function setupWriting(input, counter) {
     const hint = input.ownerDocument.createElement('small')
     hint.className = 'vf-writing-hint'
@@ -202,7 +174,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
        <div class="cr-alert" role="status"></div>
      </div>
 
-     <footer class="cr-row"><small>个人创作空间</small><span></span><button type="submit" disabled>生成` + noun + `</button></footer>
+     <footer class="cr-row"><small>组织作品</small><span></span><button type="submit" disabled>生成` + noun + `</button></footer>
    </form>
    <div class="cr-right">
      <div class="cr-row"><span>预览区　/</span><strong class="cr-name">创作预览</strong>
@@ -265,7 +237,6 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     first_last_frame_to_video:'首尾帧',reference_to_video:'参考生视频',lip_sync:'对口型',reference:'参考生视频'}
   const opName = m => ({'h3-fasth3':'FastH3','h3-singularity':'Singularity'})[m.path] ||
     labels[m.operation] || m.label.split(' · ')[1] || m.operation || m.model
-  const sharing = setupSharing($('footer'))
   const checkWriting = setupWriting(prompt, $('output'))
   prompt.placeholder = video ? '描述主体动作、运镜和环境变化…' : '描述画面、光线和构图…'
   prompt.oninput = check
@@ -628,6 +599,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
       if (staged !== ref) releaseLocal(staged)
       staged = source
       thumb = thumbnail
+      strip.hidden = !source
       msg.textContent = ''
       update()
     }
@@ -706,7 +678,6 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     draft = {}
     model = m
     checkWriting(m.promptLimit || 2000)
-    $('.cr-name').textContent = [family(m), via(m), opName(m) !== m.model && opName(m) !== '文生图' && opName(m)].filter(Boolean).join(' · ')
     drawMenu()
     reference()
     const rows = $('.cr-options')
@@ -769,6 +740,16 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     text.append(node('i'),node('strong',label),node('span',hint))
     stage.replaceChildren(text)
   }
+  // A draft can change while a different task is still playing or loading.
+  function draftTitle() {
+    if (!model) return '创作预览'
+    const op = opName(model)
+    return [family(model), via(model), op !== model.model && op !== '文生图' && op].filter(Boolean).join(' · ')
+  }
+  function describeTask(data) {
+    if (data.source) $('.cr-name').textContent = data.source
+    describe(data.prompt)
+  }
   function clear() {
     clearTimeout(tick)
     urls.forEach(url=>URL.revokeObjectURL(url))
@@ -776,12 +757,14 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     current = null
     intent = null
     original = null
+    $('.cr-name').textContent = '创作预览'
     describe()
     outputs.replaceChildren()
     bar.replaceChildren()
     return ++seq
   }
   function empty() {
+    $('.cr-name').textContent = draftTitle()
     if (model?.personalBlockers.length) {
       message('当前渠道仅供查看', model.personalBlockers.join(' · '))
     } else if (video) {
@@ -800,7 +783,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
   async function showResults(serial) {
     const data = await call({action:'result',intentId:intent})
     if (preview && current?.taskId && serial === seq && active) {
-      preview(current.taskId).then(row => { if (serial === seq && active) describe(row.prompt) }).catch(()=>{})
+      preview(current.taskId).then(row => { if (serial === seq && active) describeTask(row) }).catch(()=>{})
     }
     if (serial !== seq || !active) return
     const files = []
@@ -845,6 +828,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
   async function update(row,serial) {
     if (!active || serial!==seq) return
     const finished = phase(row.status) !== '进行中'
+    if (!current && !sending && row.taskId) $('.cr-name').textContent = '作品 · ' + row.taskId.slice(-8)
     current = row
     if (finished && !sending) void history()
     check()
@@ -860,7 +844,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     const busy = phase(row.status)==='进行中'
     const cancelling = row.cancelPending || ['canceling','cancelling'].includes(row.status)
     message(cancelling && busy ? '正在取消' : states[row.status] || '处理中',
-      busy ? '任务在后台运行，离开后可在「我的作品」查看。' : '可调整参数后重新生成。',busy)
+      busy ? '任务在后台运行，离开后可在「作品」查看。' : '可调整参数后重新生成。',busy)
     bar.replaceChildren(node('span','任务 · '+row.taskId.slice(-8)),btn('查看详情',()=>detail(row.taskId)))
     if (!busy) return
     if (!cancelling) bar.append(btn('取消任务', async () => {
@@ -908,12 +892,13 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     const serial = clear()
     check()
     for (const item of $('.cr-list').children) item.setAttribute('aria-pressed',String(item === button))
-    message('正在读取预览','从个人创作空间读取'+noun,true)
+    $('.cr-name').textContent = '作品 · ' + task.taskId.slice(-8)
+    message('正在读取预览','从组织作品读取'+noun,true)
     bar.append(node('span','已完成'),btn('查看详情',()=>detail(task.taskId)))
     try {
       const data = await entry
       if (!active || serial !== seq) return
-      describe(data.prompt)
+      describeTask(data)
       const file = await data.media()
       if (!active || serial !== seq) return
       if (!file.size) throw Error('EMPTY_PREVIEW')
@@ -977,7 +962,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
           b.classList.add('cr-covered')
         }).catch(() => { /* The task button remains usable without a cover. */ })
       }
-      if(!list.children.length) list.append(node('span',page.total?'没有匹配的作品':'生成后的作品会保存在个人创作空间。'))
+      if(!list.children.length) list.append(node('span',page.total?'没有匹配的作品':'生成后的作品会保存在组织作品。'))
       if(resume && !sending && !current) {
         const key=intent || page.intents[0]?.intentId
         if(key) void recover(key)
@@ -991,14 +976,14 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     event.preventDefault()
     if (sending || submit.disabled || !active) return
     const serial=clear()
+    $('.cr-name').textContent = draftTitle()
     intent=crypto.randomUUID()
     sending=true
     check()
     message('正在准备任务',ref?'核对参考图与生成规格':'核对模型与生成规格',true)
     try {
-      const row=await call({action:'submit',...sharing.take(),intentId:intent,revision:model.revision,model:model.model,path:model.path,
+      const row=await call({action:'submit',intentId:intent,revision:model.revision,model:model.model,path:model.path,
         prompt:prompt.value.trim(),...draft,...(ref?{reference:ref}:{})})
-      sharing.received(row)
       await update(row,serial)
     } catch {
       if (serial!==seq) return
@@ -1009,7 +994,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
         if (page.intents.some(r=>r.intentId===intent)) missing()
         else {
           intent=null
-          message('未取得提交回执','请检查参考图、模型和提示，或前往「我的作品」核对。')
+          message('未取得提交回执','请检查参考图、模型和提示，或前往「作品」核对。')
         }
       } catch { if(serial===seq) missing() }
     } finally {
@@ -1049,7 +1034,10 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
       loading=true
       submit.disabled=true
       for (const el of [providers,models,$('.cr-options'),$('.cr-reference'),$('.cr-mode')]) el.replaceChildren()
-      alert.textContent=error?.message==='NO_OPTIONS'?'暂时没有支持个人创作的模型。':'当前安装未开放创作或服务暂不可用。'
+      const code = error?.code || error?.message
+      if (code === 'CAPABILITY_DENIED') alert.textContent = '当前应用未获创作授权，请联系管理员检查应用配置。'
+      else if (code === 'SESSION_EXPIRED' || code === 'SESSION_REVOKED') alert.textContent = '应用会话已失效，请重新打开应用。'
+      else alert.textContent = code === 'NO_OPTIONS' ? '暂时没有可用的创作模型。' : '创作服务暂不可用，请重新读取。'
       closeModels()
       trigger.disabled = true
       trigger.textContent = '暂无模型'

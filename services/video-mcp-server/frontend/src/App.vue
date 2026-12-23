@@ -237,6 +237,11 @@ const filtered = computed(() => tasks.value)
 const hasMore = computed(() => total.value > 0 && tasks.value.length < total.value && page.value * 24 < total.value)
 const modelName = (task: Task) => generation.has(task.service) ? (task.presentation?.model_label || '未记录模型') : (operations[task.service] || '视频处理')
 const routeName = (task: Task) => task.presentation?.channel_label || (localProcessing.has(task.service) ? '本地' : '未记录渠道')
+function previewSource(task: Task) {
+  const engine = task.service === 'h3-fasth3' ? 'FastH3' : task.service === 'h3-singularity' ? 'Singularity' : ''
+  const label = task.presentation?.model_label || modelName(task)
+  return [label, routeName(task), engine && !label.includes(engine) && engine].filter(Boolean).join(' · ')
+}
 const isLocalIcon = (task: Task) => task.presentation?.channel_icon === 'local' || localProcessing.has(task.service)
 const isDrainingQueue = (task: Task) => Boolean(task.status === 'queued' && task.gpu_queue && (task.gpu_queue.lease_state === 'draining' || task.gpu_queue.waiting_reason === 'draining_peer' || task.gpu_queue.blocking_reason === 'draining_evictable_peer'))
 const isOriginalOnlyOrder = (task: Task) => Boolean(task.order?.delivery === 'original_only' || task.order?.can_recover)
@@ -909,6 +914,7 @@ onMounted(() => {
         if (task.video_task_id !== id || task.content_rating === 'nsfw' || !hasResultPreview(task)) throw Error('NO_PREVIEW')
         const art = task.artifact?.artifact_id || task.delivery?.final_artifact_id || task.artifact_id
         return {
+          source: previewSource(task),
           prompt: task.prompt,
           cover: () => fetchTaskThumbnailBlob(id, token.value, base),
           media: async () => {
@@ -1012,7 +1018,7 @@ onBeforeUnmount(() => {
       <header v-else-if="isWujie" class="media-head">
         <div class="media-brand"><strong>Video MCP</strong><small>视频生成与编辑</small></div>
         <nav class="wujie-tab-bar media-tabs" role="tablist" aria-label="业务页签">
-          <button v-for="item in ([['tasks','我的作品'],['studio','创建与编辑'],['models','模型'],['mcp','MCP']] as const)" :key="item[0]" type="button" role="tab" class="wujie-tab-btn media-tab" :class="{ active: active === item[0] }" :aria-selected="active === item[0] ? 'true' : 'false'" @click="selectTab(item[0])">{{ item[1] }}<span v-if="item[0] === 'tasks'" class="work-count">{{ total }}</span></button>
+          <button v-for="item in ([['tasks','作品'],['studio','创建与编辑'],['models','模型'],['mcp','MCP']] as const)" :key="item[0]" type="button" role="tab" class="wujie-tab-btn media-tab" :class="{ active: active === item[0] }" :aria-selected="active === item[0] ? 'true' : 'false'" @click="selectTab(item[0])">{{ item[1] }}<span v-if="item[0] === 'tasks'" class="work-count">{{ total }}</span></button>
         </nav>
       </header>
       <aside v-else class="workspace-nav" aria-label="业务导航"><p>WORKSPACE</p><button v-for="item in ([['tasks','01 / TASKS'],['models','02 / MODELS'],['mcp','03 / MCP']] as const)" :key="item[0]" class="nav-link" :class="{ selected: active === item[0] }" @click="selectTab(item[0])">{{ item[1] }}</button></aside>
@@ -1149,7 +1155,6 @@ onBeforeUnmount(() => {
           </div>
           <div class="work-pills">
           <div class="market-filter-row" aria-label="订单视图">
-            <button v-if="appSDK" @click="appSDK.capabilities?.call?.('video.creation',{action:'gallery'})">组织公开</button>
             <button v-for="item in [['orders','生成订单'],['order_failed','取件异常'],['order_mismatch','规格偏差']]" :key="item[0]" :class="{active:status===item[0]}" @click="status=item[0]">{{ item[1] }}</button>
           </div>
           <div class="market-filter-row"><button v-for="item in [['all','全部状态'],['queued','⏳ 排队中'],['running','⚡ 渲染中'],['unknown','⚠ 待核对'],['succeeded','✓ 已完成'],['failed','✕ 失败'],['cancelled','已取消']]" :key="item[0]" :class="{ active: status === item[0], 'amber-chip': item[0] === 'unknown' && (counts.unknown || 0) > 0 }" @click="status = item[0]">{{ item[1] }} <span v-if="item[0] !== 'all'">{{ counts[item[0]] || 0 }}</span></button></div>
