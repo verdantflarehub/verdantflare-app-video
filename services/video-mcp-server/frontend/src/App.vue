@@ -1149,6 +1149,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="work-pills">
           <div class="market-filter-row" aria-label="订单视图">
+            <button v-if="appSDK" @click="appSDK.capabilities?.call?.('video.creation',{action:'gallery'})">组织公开</button>
             <button v-for="item in [['orders','生成订单'],['order_failed','取件异常'],['order_mismatch','规格偏差']]" :key="item[0]" :class="{active:status===item[0]}" @click="status=item[0]">{{ item[1] }}</button>
           </div>
           <div class="market-filter-row"><button v-for="item in [['all','全部状态'],['queued','⏳ 排队中'],['running','⚡ 渲染中'],['unknown','⚠ 待核对'],['succeeded','✓ 已完成'],['failed','✕ 失败'],['cancelled','已取消']]" :key="item[0]" :class="{ active: status === item[0], 'amber-chip': item[0] === 'unknown' && (counts.unknown || 0) > 0 }" @click="status = item[0]">{{ item[1] }} <span v-if="item[0] !== 'all'">{{ counts[item[0]] || 0 }}</span></button></div>

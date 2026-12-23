@@ -2,43 +2,68 @@
 // scoped Studio SDK. No URL, account, project or MCP tool is provided by a form.
 export function mountCreation(root, { call, blob, detail, preview, backToImage }) {
   const video = true
-  // CSS allocates spare height. The handle adds a minimum only; it never pins
-  // the rest of the form or prevents a larger viewport from filling the panel.
-  function fitWritingArea(input) {
-    const grip = input.ownerDocument.createElement('button')
-    grip.type = 'button'
-    grip.className = 'write-grip'
-    grip.title = '拖动或用上下键调整高度，双击或按 Home 恢复自适应'
-    grip.setAttribute('aria-label', grip.title)
+  function setupSharing(footer) {
+    const box = footer.ownerDocument.createElement('div')
+    box.className = 'vf-share'
+    box.innerHTML = '<label><input type="checkbox" autocomplete="off">向组织公开本次成品</label><div role="status"></div>'
+    const check = box.querySelector('input')
+    const note = box.querySelector('[role=status]')
+    check.checked = false
+    check.onchange = () => {
+      note.textContent = check.checked ? '当前组织成员可查看本次全部成品，不含提示词和参考素材。' : ''
+    }
+    footer.querySelector('button').before(box)
+    function reset() {
+      check.checked = false
+      note.textContent = ''
+    }
+    return {
+      reset,
+      take() {
+        const publish = check.checked
+        reset()
+        return publish ? { share: true } : {}
+      },
+      received(row) {
+        if (row?.privateOnly) note.textContent = '尚未公开，仅本人可见。在“我的作品 → 组织公开”重试，不会重新生成。'
+      }
+    }
+  }
+
+  function setupWriting(input, counter) {
+    const hint = input.ownerDocument.createElement('small')
+    hint.className = 'vf-writing-hint'
+    hint.setAttribute('role', 'status')
+    counter.parentElement.after(hint)
     input.classList.add('write-main')
-    input.after(grip)
-    let drag
-    const resize = height => {
-      const value = Math.min(3000, Math.round(height))
-      if (value <= 96) input.style.removeProperty('--write-min')
-      else input.style.setProperty('--write-min', value + 'px')
-      grip.textContent = value > 96 ? '恢复自适应' : ''
-    }
-    grip.onpointerdown = event => {
-      if (event.button !== 0) return
-      drag = { start: event.clientY, height: input.offsetHeight }
-      grip.setPointerCapture(event.pointerId)
-    }
-    grip.onpointermove = event => {
-      if (drag && Math.abs(event.clientY - drag.start) > 3) {
-        drag.moved = true
-        resize(drag.height + event.clientY - drag.start)
+    let saved = input.value, composing = false, rejected = false
+    const count = () => Array.from(input.value).length
+    const update = (limit = 5000) => {
+      const size = count()
+      const cap = Math.min(limit, 5000)
+      if (!composing && size <= 5000 && saved !== input.value) {
+        saved = input.value
+        rejected = false
       }
+      counter.textContent = size + '/5000'
+      hint.textContent = rejected ? '本次输入超过 5000 字，已保留原文。' :
+        size > cap ? '当前上限 ' + cap + ' 字，已超出 ' + (size - cap) + ' 字。' :
+        cap < 5000 ? '当前模型最多提交 ' + cap + ' 字' : ''
+      hint.classList.toggle('is-error', rejected || size > cap)
+      return composing || size > cap
     }
-    grip.onlostpointercapture = () => { drag = null }
-    grip.onpointerup = () => { if (drag && !drag.moved) resize(0) }
-    grip.ondblclick = () => resize(0)
-    grip.onkeydown = e => {
-      if (['ArrowDown','ArrowUp','Home','Enter',' '].includes(e.key)) {
-        e.preventDefault()
-        resize(e.key === 'ArrowDown' ? input.offsetHeight + 48 : e.key === 'ArrowUp' ? input.offsetHeight - 48 : 0)
-      }
-    }
+    input.addEventListener('compositionstart', () => { composing = true })
+    input.addEventListener('compositionend', () => {
+      composing = false
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    input.addEventListener('input', () => {
+      if (composing) return
+      rejected = count() > 5000
+      if (rejected) input.value = saved
+    }, true)
+    update()
+    return update
   }
   // Keep drag state inside the mounted application; no document listeners.
   function setupSplit(desk, form) {
@@ -171,8 +196,8 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
          <div class="cr-models"></div>
        </div>
        ` + title(3,'提示词 <em>*</em>') + `
-       <textarea aria-label="提示" maxlength="2000" required></textarea>
-       <div class="vf-count"><output>0 / 2000</output><button type="button" aria-label="清空提示词">×</button></div>
+       <textarea aria-label="提示" required></textarea>
+       <div class="vf-count"><output>0/5000</output><button type="button" aria-label="清空提示词">×</button></div>
        <div class="cr-reference"></div><div class="cr-options"></div>
        <div class="cr-alert" role="status"></div>
      </div>
@@ -196,7 +221,15 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
   const providers = $('.cr-providers'), models = $('.cr-models'), alert = $('.cr-alert')
   let active = false, sending = false, menu = [], model, expand = false, draft = {}
   let intent, current, seq = 0, tick, rev = 0, urls = [], original
-  let ref = null, editing = false
+  let ref = null, editing = false, refThumb = ''
+  function releaseLocal(source) {
+    if (source?.source === 'picked') call({action:'release',handle:source.handle}).catch(()=>{})
+  }
+  function replaceRef(source, thumb = '') {
+    releaseLocal(ref)
+    ref = source
+    refThumb = thumb
+  }
   const success = s => ['completed','succeeded','partial'].includes(s)
   const phase = s => success(s) ? '已完成' : ['canceled','cancelled','failed'].includes(s) ? '已停止' : '进行中'
   // Family names are for grouping only. Keep execution keys case-sensitive.
@@ -232,9 +265,10 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     first_last_frame_to_video:'首尾帧',reference_to_video:'参考生视频',lip_sync:'对口型',reference:'参考生视频'}
   const opName = m => ({'h3-fasth3':'FastH3','h3-singularity':'Singularity'})[m.path] ||
     labels[m.operation] || m.label.split(' · ')[1] || m.operation || m.model
-  fitWritingArea(prompt)
+  const sharing = setupSharing($('footer'))
+  const checkWriting = setupWriting(prompt, $('output'))
   prompt.placeholder = video ? '描述主体动作、运镜和环境变化…' : '描述画面、光线和构图…'
-  prompt.oninput = () => { $('output').textContent = prompt.value.length + ' / ' + prompt.maxLength; check() }
+  prompt.oninput = check
   $('.cr-refresh').onclick = () => reload()
   $('.cr-recent select').onchange = () => history()
   const cards={
@@ -311,7 +345,8 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
 
   function check() {
     const blocked = !model || model.personalBlockers.length || ((model.referenceCount === 1 || editing) && !ref)
-    submit.disabled = !!(blocked || loading || prompt.value.length > prompt.maxLength || sending || !prompt.value.trim() || intent && !current ||
+    const tooLong = checkWriting(model?.promptLimit || 2000)
+    submit.disabled = !!(blocked || loading || tooLong || sending || !prompt.value.trim() || intent && !current ||
       model?.budgetUnit && !(Number(draft.budgetLimit) > 0))
     submit.textContent = sending ? '正在提交…' : '生成' + noun
     $('footer span').textContent = [draft.aspectRatio, draft.resolution || draft.qualityProfile,
@@ -329,7 +364,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     const dialog = node('dialog','','cr-picker')
     dialog.append(node('strong','新渠道不支持当前参考图'),
       node('p','切换将移除参考图，提示词会保留。'),
-      btn('取消',()=>dialog.close()),btn('移除并切换',()=>{dialog.close();ref=null;editing=false;changeRoute(next)}))
+      btn('取消',()=>dialog.close()),btn('移除并切换',()=>{dialog.close();replaceRef(null);editing=false;changeRoute(next)}))
     root.append(dialog)
     dialog.onclose = () => dialog.remove()
     dialog.showModal()
@@ -395,7 +430,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     if (!video) {
       const mode = $('.cr-mode')
       mode.replaceChildren(...['创建','编辑'].map((t,i) => {
-        const button = btn(t, () => { editing = !!i; if (!editing) ref = null; reference(); check() }, !!i === editing)
+        const button = btn(t, () => { editing = !!i; if (!editing) replaceRef(null); reference(); check() }, !!i === editing)
         button.disabled = i === 1 && !model.acceptsUpload
         return button
       }))
@@ -405,14 +440,20 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
       return
     }
     const row = node('div','','cr-choices')
-    row.append(btn(ref ? (ref.source === 'moss' ? '已选择 MOSS 作品 · '+ref.taskId.slice(-8) : '提交时选择本地文件') : '＋ 添加参考图', picker))
+    row.append(btn(ref ? (ref.source === 'moss' ? '已选择 MOSS 作品 · '+ref.taskId.slice(-8) : '更换本地图片') : '＋ 添加参考图', picker))
     if (!ref) {
       const add = row.firstChild
       add.className = 'cr-add'
       add.setAttribute('aria-label','添加参考图')
       add.innerHTML = path('M12 19H3V4h17v8M3 16l5-5 4 4 3-3 3 3M8 8h1M18 15v7m-3.5-3.5h7')
     }
-    if (ref) row.append(btn('移除',() => { ref = null; reference(); check() }))
+    if (refThumb) {
+      const img = node('img','','cr-ref-thumb')
+      img.alt = '已选起始图'
+      img.src = refThumb
+      row.prepend(img)
+    }
+    if (ref) row.append(btn('移除',() => { replaceRef(null); reference(); check() }))
     wrap.append(row)
   }
 
@@ -437,7 +478,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
       try {
         const source = await call({action:'acceptImage',id:pick.id})
         if (!valid() || !dialog.open || source?.taskId !== pick.taskId) throw Error('REFERENCE_CHANGED')
-        ref = source
+        replaceRef(source)
         reference()
         check()
         accepted = true
@@ -464,19 +505,73 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     dialog.showModal()
   }
 
+  function enableDrop(zone, receive) {
+    zone.classList.add('vf-drop')
+    zone.ondragover = event => {
+      event.preventDefault()
+      zone.classList.add('is-over')
+    }
+    zone.ondragleave = () => zone.classList.remove('is-over')
+    zone.ondrop = event => {
+      event.preventDefault()
+      zone.classList.remove('is-over')
+      // Studio captured the trusted drop; no path or bytes in the SDK request.
+      receive((zone.dataset.dropTickets || '').split(',').filter(Boolean))
+    }
+  }
+
   function picker() {
     const dialog = node('dialog','','cr-picker')
     const panel = node('div','','cr-pop')
     const tabs = node('div','','cr-choices')
-    const select = source => { ref = source; editing = !video; dialog.close(); reference(); check() }
+    let staged, version = 0
+    const select = (source, thumb) => {
+      replaceRef(source, thumb)
+      editing = !video
+      dialog.close()
+      reference()
+      check()
+    }
     const items = ['本地上传','网址','图片历史','视频历史']
     const selectTab = async index => {
       for (const [i,button] of Array.from(tabs.children).entries()) button.setAttribute('aria-pressed',String(index===i))
       panel.replaceChildren()
       const msg = node('span')
+      const page = ++version
+      panel.classList.remove('vf-drop','is-over')
+      panel.ondragover = panel.ondragleave = panel.ondrop = null
       if (index === 0 && model.acceptsUpload) {
-        msg.textContent = '为保护本地文件，提交时由 Studio 打开文件选择器。支持 PNG、JPEG、WebP。'
-        panel.append(msg,btn('使用本地图片',() => select({source:'upload'})))
+        const preview = node('img','','cr-ref-thumb')
+        preview.alt = '起始图预览'
+        preview.hidden = !staged
+        if (staged) preview.src = staged.thumbnail
+        const done = btn('完成',()=>{
+          const chosen = staged
+          staged = null
+          select({source:'picked', handle:chosen.handle},chosen.thumbnail)
+        },true)
+        done.disabled = !staged
+        const choose = btn('选择文件',()=>read({ action:'pick' }))
+        async function read(args) {
+          if (choose.disabled) return
+          choose.disabled = done.disabled = true
+          try {
+            const item = await call(args)
+            if (!dialog.open || !active || page !== version) { releaseLocal({...item,source:'picked'});return }
+            releaseLocal(staged)
+            staged = {...item,source:'picked'}
+            preview.src = staged.thumbnail
+            preview.hidden = false
+            msg.textContent = '已选择起始图，确认生成时再上传。'
+          } catch { msg.textContent='未添加图片，请选择有效的 PNG、JPEG 或 WebP，不超过 20 MiB。' }
+          finally { choose.disabled = false;done.disabled = !staged }
+        }
+        enableDrop(panel,tickets=>{
+          if (tickets.length !== 1) { msg.textContent='请只拖入一张起始图。';return }
+          read({action:'drop',ticket:tickets[0]})
+        })
+        msg.textContent = '将图片拖到这里 · PNG、JPEG、WebP · 不超过 20 MiB'
+        panel.append(msg,preview,choose,done)
       } else if (index === 2 && video) {
         panel.append(msg)
         msg.textContent = '读取个人 MOSS 图片…'
@@ -496,7 +591,8 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     items.forEach((t,i) => tabs.append(btn(t,()=>selectTab(i))))
     dialog.append(node('strong','添加图片引用'),tabs,panel,btn('取消',()=>dialog.close()))
     root.append(dialog)
-    dialog.onclose = () => dialog.remove()
+    dialog.onclose = () => { releaseLocal(staged);dialog.remove() }
+    dialog.ondragover = dialog.ondrop = e=>e.preventDefault()
     dialog.showModal()
     selectTab(model.acceptsUpload ? 0 : 2)
   }
@@ -507,8 +603,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     const compatible = draft.aspectRatio
     draft = {}
     model = m
-    prompt.maxLength = m.promptLimit || 2000
-    $('output').textContent = prompt.value.length + ' / ' + prompt.maxLength
+    checkWriting(m.promptLimit || 2000)
     $('.cr-name').textContent = [family(m), via(m), opName(m) !== m.model && opName(m) !== '文生图' && opName(m)].filter(Boolean).join(' · ')
     drawMenu()
     reference()
@@ -554,8 +649,8 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     } else {
       option(6,'分辨率','resolution',m.resolutions)
     }
-    if (previous && (!m.acceptsUpload || m.personalBlockers.length) && ref) {
-      ref = null
+    if (previous && (!m.acceptsUpload || m.referenceCount === 0 || m.personalBlockers.length) && ref) {
+      replaceRef(null)
       editing = false
       reference()
     }
@@ -799,8 +894,9 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     check()
     message('正在准备任务',ref?'核对参考图与生成规格':'核对模型与生成规格',true)
     try {
-      const row=await call({action:'submit',intentId:intent,revision:model.revision,model:model.model,path:model.path,
+      const row=await call({action:'submit',...sharing.take(),intentId:intent,revision:model.revision,model:model.model,path:model.path,
         prompt:prompt.value.trim(),...draft,...(ref?{reference:ref}:{})})
+      sharing.received(row)
       await update(row,serial)
     } catch {
       if (serial!==seq) return
