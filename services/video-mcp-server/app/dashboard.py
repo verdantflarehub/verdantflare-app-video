@@ -1192,7 +1192,7 @@ class Dashboard:
         value.update(tasks_store.record_ui_fields(record, ratings_store, can_write=True))
         value["runtime_version"] = record.runtime_version or self.executor.runtime_version
         value["references"] = []
-        references = record.request.get("references", {})
+        references = record.request.get("references") or {}
         if record.service == "lipsync":
             references = {
                 "videos": [{"artifact_id": record.request["source_video_artifact_id"], "purpose": "源视频"}],
@@ -1205,13 +1205,28 @@ class Dashboard:
                           "videos": [{"artifact_id": record.request["source_artifact_id"],
                                       "purpose": "源视频 <Video 1>"}]}
             value["reference_limits"] = {"images": 1, "videos": 1, "audios": 0}
+        if (not isinstance(references, dict) or not any(references.values())) and isinstance(
+            record.request.get("reference_mapping"), list
+        ):
+            mapped: dict[str, list[dict[str, str]]] = {}
+            for entry in record.request["reference_mapping"]:
+                if not isinstance(entry, dict) or not entry.get("artifact_id"):
+                    continue
+                role = str(entry.get("role") or entry.get("kind") or "images")
+                kind = {"image": "images", "images": "images", "video": "videos", "videos": "videos",
+                        "audio": "audios", "audios": "audios"}.get(role, role)
+                mapped.setdefault(kind, []).append(
+                    {"artifact_id": str(entry["artifact_id"]), "purpose": str(entry.get("purpose") or "")}
+                )
+            references = mapped
         for kind, items in references.items():
             for item in items:
+                purpose = str(item.get("purpose") or "")
                 try:
                     artifact = artifacts_store.get(item["artifact_id"], record.project_id)
-                    value["references"].append({"kind": kind, "purpose": item["purpose"], **artifact.model_dump()})
+                    value["references"].append({"kind": kind, "purpose": purpose, **artifact.model_dump()})
                 except (ArtifactError, ValueError):
-                    value["references"].append({"kind": kind, "purpose": item["purpose"], "unavailable": True})
+                    value["references"].append({"kind": kind, "purpose": purpose, "unavailable": True})
         artifact_id = (record.delivery or {}).get("final_artifact_id") or record.artifact_id
         if artifact_id:
             value["artifact"] = artifacts_store.get(artifact_id, record.project_id).model_dump()

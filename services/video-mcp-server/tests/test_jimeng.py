@@ -281,6 +281,10 @@ class JimengAdapterTests(unittest.TestCase):
                 )
                 self.assertEqual(first.video_task_id, second.video_task_id)
                 self.assertEqual(first.service, "jimeng")
+                self.assertEqual(
+                    first.request["references"],
+                    {"images": [{"artifact_id": art.artifact_id, "purpose": "first_frame"}], "videos": [], "audios": []},
+                )
                 self.assertEqual(len(submitted_bodies), 1)
                 sent = submitted_bodies[0]
                 self.assertEqual(sent["model_id"], "seedance_2_6")
@@ -382,6 +386,96 @@ class JimengAdapterTests(unittest.TestCase):
         self.assertIsNotNone(h3_rec)
         timed = TaskStore.with_timing(h3_rec)
         self.assertEqual(timed.timing["total_seconds"], 100.0)
+
+    def test_dashboard_detail_returns_references_for_new_and_legacy_jimeng_tasks(self):
+        from app.artifacts import ArtifactStore
+        from app.dashboard import Dashboard
+        from app.tasks import TaskStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = TaskStore(root / "tasks")
+            artifacts = ArtifactStore(root / "artifacts")
+            frame_bytes = b"\x89PNG\r\n\x1a\nfirst-frame"
+            art = artifacts.create_from_chunks(
+                project_id="proj_s03",
+                operation="reference.upload",
+                filename="s03_first_frame.png",
+                media_type="image/png",
+                chunks=(frame_bytes,),
+                expected_sha256=hashlib.sha256(frame_bytes).hexdigest(),
+            )
+            legacy_rec = tasks.create(
+                project_id="proj_s03",
+                idempotency_key="legacy-jimeng-ref-1",
+                input_digest="sha256:legacy",
+                request={
+                    "route": "jimeng",
+                    "model": "seedance_2_6",
+                    "prompt": "段誉单图起拍",
+                    "mode": "image_to_video",
+                    "reference_mapping": [
+                        {
+                            "role": "images",
+                            "artifact_id": art.artifact_id,
+                            "purpose": "first_frame",
+                            "sha256": art.sha256,
+                            "size": art.size,
+                        }
+                    ],
+                },
+                runtime_task_id="jm_legacy_1",
+                status="succeeded",
+                runtime_route="jimeng",
+            )
+            new_rec = tasks.create(
+                project_id="proj_s03",
+                idempotency_key="new-jimeng-ref-1",
+                input_digest="sha256:new",
+                request={
+                    "route": "jimeng",
+                    "model": "seedance_2_6",
+                    "prompt": "段誉单图起拍",
+                    "mode": "image_to_video",
+                    "references": {
+                        "images": [{"artifact_id": art.artifact_id, "purpose": "first_frame"}],
+                        "videos": [],
+                        "audios": [],
+                    },
+                    "reference_mapping": [
+                        {
+                            "role": "images",
+                            "artifact_id": art.artifact_id,
+                            "purpose": "first_frame",
+                            "sha256": art.sha256,
+                            "size": art.size,
+                        }
+                    ],
+                },
+                runtime_task_id="jm_new_1",
+                status="succeeded",
+                runtime_route="jimeng",
+            )
+            executor = types.SimpleNamespace(
+                tasks=tasks,
+                artifacts=artifacts,
+                ratings=None,
+                client=None,
+                runtime_version="test",
+            )
+            dash = Dashboard(executor)
+            with mock.patch.object(dash, "_authorize_record_for_caller", return_value=None), \
+                 mock.patch.object(dash, "_public_task", return_value={"video_task_id": "t", "service": "jimeng"}):
+                legacy_detail = dash.detail(legacy_rec.video_task_id)
+                new_detail = dash.detail(new_rec.video_task_id)
+
+            for detail in (legacy_detail, new_detail):
+                self.assertEqual(len(detail["references"]), 1)
+                ref = detail["references"][0]
+                self.assertEqual(ref["kind"], "images")
+                self.assertEqual(ref["purpose"], "first_frame")
+                self.assertEqual(ref["artifact_id"], art.artifact_id)
+                self.assertEqual(ref["filename"], "s03_first_frame.png")
 
 
 if __name__ == "__main__":

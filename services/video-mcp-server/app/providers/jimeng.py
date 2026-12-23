@@ -473,6 +473,13 @@ class JimengAdapter:
                     raise ValueError("invalid_source_sample")
                 params["source_call_id"] = parent.runtime_task_id
 
+            stored_references = {
+                kind: [
+                    {"artifact_id": entry["artifact_id"], "purpose": entry["purpose"]}
+                    for entry in payload_refs.get(kind, [])
+                ]
+                for kind in ("images", "videos", "audios")
+            }
             request_doc = {
                 "route": "jimeng",
                 "model": selected_model,
@@ -484,6 +491,7 @@ class JimengAdapter:
                     "operation": normalized["operation"],
                     **{k: v for k, v in params.items() if k != "prompt"},
                 },
+                "references": stored_references,
                 "reference_mapping": mapping,
                 "budget_limit": budget_limit,
             }
