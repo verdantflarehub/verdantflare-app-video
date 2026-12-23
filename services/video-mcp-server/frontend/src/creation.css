@@ -100,6 +100,7 @@ html[data-embedded=true][data-theme=light] .cr-studio { --panel:#fafbfa }
 .cr-picker{border-radius:14px;width:min(620px,92%);background:var(--panel);border:1px solid var(--cr-line);color:var(--ink);padding:18px}
 .cr-picker::backdrop{background:#07131199;backdrop-filter:blur(6px)}
 .cr-picker .cr-choices {margin-top:15px}
+.cr-transfer{display:block;margin:14px auto;max-width:100%;border-radius:8px}
 .cr-pop {margin:16px 0;min-height:185px;display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;text-align:center;padding:26px;border:1px dashed var(--cr-line);border-radius:10px;background:var(--cr-wash)}
 .cr-pop span {width:100%}
 @media(max-width:840px){.cr-studio{grid-template-columns:1fr;height:auto}.cr-stage{min-height:270px}.cr-form,.cr-right{overflow:visible}.cr-studio footer{position:sticky;bottom:0;border-radius:0 0 12px 12px;z-index:1}}

@@ -901,6 +901,7 @@ watch(active, (tab) => { if (tab === 'mcp') void loadMcpStatus(); void nextTick(
 onMounted(() => {
   if (isWujie && creationRoot.value) {
     creator = mountCreation(creationRoot.value, {
+      backToImage: () => appSDK?.capabilities?.call?.('navigation.openApp',{appId:'image-mcp',path:'/studio'}) ?? Promise.reject(new Error('CAPABILITY_DENIED')),
       call: body => appSDK?.capabilities?.call?.('video.creation',body) ?? Promise.reject(new Error('CAPABILITY_DENIED')),
       blob: id => fetchChunkedMediaBlob('artifact',id,token.value,base,'video/mp4'),
       preview: async id => {

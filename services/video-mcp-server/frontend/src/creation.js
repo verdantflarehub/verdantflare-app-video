@@ -1,6 +1,6 @@
 // Application-local Wujie panel. All authority and task IDs come from the
 // scoped Studio SDK. No URL, account, project or MCP tool is provided by a form.
-export function mountCreation(root, { call, blob, detail, preview }) {
+export function mountCreation(root, { call, blob, detail, preview, backToImage }) {
   const video = true
   // CSS allocates spare height. The handle adds a minimum only; it never pins
   // the rest of the form or prevents a larger viewport from filling the panel.
@@ -405,7 +405,7 @@ export function mountCreation(root, { call, blob, detail, preview }) {
       return
     }
     const row = node('div','','cr-choices')
-    row.append(btn(ref ? (ref.source === 'moss' ? '已选择 MOSS 作品' : '提交时选择本地文件') : '＋ 添加参考图', picker))
+    row.append(btn(ref ? (ref.source === 'moss' ? '已选择 MOSS 作品 · '+ref.taskId.slice(-8) : '提交时选择本地文件') : '＋ 添加参考图', picker))
     if (!ref) {
       const add = row.firstChild
       add.className = 'cr-add'
@@ -414,6 +414,54 @@ export function mountCreation(root, { call, blob, detail, preview }) {
     }
     if (ref) row.append(btn('移除',() => { ref = null; reference(); check() }))
     wrap.append(row)
+  }
+
+  async function receiveImage() {
+    if (!active || loading || !model || !backToImage) return
+    const before = ref, target = model, version = catalogVersion
+    const valid = () => active && version === catalogVersion && target === model && before === ref && !sending
+    const pick = await call({action:'pendingImage'}).catch(()=>null)
+    if (!pick?.id || !valid() || $('dialog[open]')) return
+    const dialog = node('dialog','','cr-picker')
+    const thumb = node('img','','cr-transfer')
+    thumb.src = pick.thumbnail
+    thumb.alt = '图片 · '+pick.taskId.slice(-8)
+    const note = node('p','只带入起始图，不会自动生成视频。')
+    const row = node('div','','cr-choices')
+    let accepted = false, busy = false
+    const cancel = btn('取消', () => dialog.close())
+    const ok = btn(before ? '替换起始图' : '带入视频', async () => {
+      if (!valid() || busy || !dialog.open) return
+      busy = ok.disabled = cancel.disabled = true
+      note.textContent = '正在核验并导入原图…'
+      try {
+        const source = await call({action:'acceptImage',id:pick.id})
+        if (!valid() || !dialog.open || source?.taskId !== pick.taskId) throw Error('REFERENCE_CHANGED')
+        ref = source
+        reference()
+        check()
+        accepted = true
+        dialog.close()
+      } catch {
+        note.textContent = '未带入图片。请返回图片页重新选择，或下载原图后上传。'
+        cancel.disabled = false
+      } finally { busy = false }
+    },true)
+    if (!target.acceptsUpload || target.referenceCount === 0 || target.personalBlockers.length) {
+      ok.disabled = true
+      note.textContent = '当前模型不支持起始图，请返回图片页下载原图后在支持的模型中上传。'
+    }
+    row.append(cancel,ok)
+    dialog.append(node('strong','使用这张图片作为起始图？'),thumb,node('span',thumb.alt),note,row)
+    dialog.oncancel = e => { if (busy) e.preventDefault() }
+    dialog.onclose = async () => {
+      dialog.remove()
+      if (accepted || !active) return
+      await call({action:'dismissImage',id:pick.id}).catch(()=>{})
+      if (active) await backToImage().catch(()=>{ alert.textContent='请手动返回 Image MCP 查看原图。' })
+    }
+    root.append(dialog)
+    dialog.showModal()
   }
 
   function picker() {
@@ -819,7 +867,7 @@ export function mountCreation(root, { call, blob, detail, preview }) {
       active=true
       empty()
       if (!model) providers.replaceChildren(node('span','正在读取生成能力…'))
-      void reload()
+      void reload().then(receiveImage)
     },
     hide() {
       closeModels()
