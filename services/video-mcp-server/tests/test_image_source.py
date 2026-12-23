@@ -69,6 +69,12 @@ class ImageImportTest(unittest.TestCase):
         return httpx.Response(403 if self.deny else 200, json={})
 
     def station(self, request):
+        if request.url.path == "/v2/artifacts/media/resolve":
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(request.headers["x-project-id"], PROJECT)
+            self.assertEqual(json.loads(request.content), {"project_id": PROJECT, "artifact_id": "vfa1_" + REF["version_id"]})
+            self.calls.append("resolve")
+            return httpx.Response(200, json={**self.version, **self.changes})
         self.assertEqual(request.method, "GET")
         self.assertEqual(request.url.host, "store.test")
         self.assertEqual(request.headers["x-organization-id"], ACTOR["organization_id"])
@@ -84,6 +90,45 @@ class ImageImportTest(unittest.TestCase):
 
     def prepare(self, **overrides):
         return server.video_import_prepare(**{**self.args, **overrides}).structured_content
+
+    def test_station_binding_shared_across_slots(self):
+        aid = "vfa1_" + REF["version_id"]
+        request = dict(artifact_id=aid, image_task_id=None, source_content_ref=None)
+        self.version["source"] = dict(kind="user_import", project_id=PROJECT)
+        start = self.prepare(**request, purpose="start_frame")
+        end = self.prepare(**request, purpose="end_frame", filename="renamed.png", idempotency_key="second")
+        self.assertEqual(start["status"], "committed")
+        self.assertEqual(start["artifact_id"], aid)
+        self.assertEqual(start["artifact"]["artifact_id"], end["artifact"]["artifact_id"])
+        self.assertEqual(start["import_id"], end["import_id"])
+        self.assertEqual((start["purpose"], end["purpose"]), ("start_frame", "end_frame"))
+        self.assertNotIn("source_content_ref", end)
+        self.assertNotIn("image_task_id", end)
+        self.assertEqual(self.calls.count("content"), 1)
+        self.assertEqual(self.calls.count("resolve"), 2)
+        with self.executor.imports._transaction(write=False) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM imports").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM station_uses").fetchone()[0], 2)
+        self.assertIn("error", self.prepare(**request, purpose="other"))
+        self.deny = True
+        self.assertIn("error", self.prepare(**request, purpose="start_frame"))
+        self.assertEqual(self.calls.count("content"), 1)
+
+    def test_station_binding_rejects_mismatch_and_spoofed_origin(self):
+        aid = "vfa1_" + REF["version_id"]
+        self.assertIn("error", self.prepare(artifact_id=aid))
+        for change in (dict(version_id=REF["store_id"]), dict(size=42), dict(sha256="0"*64),
+                       dict(source={"project_id": "other"}), dict(organization_id="other")):
+            self.changes = change
+            self.assertIn("error", self.prepare(artifact_id=aid, source_content_ref=None, image_task_id=None))
+        self.changes = dict(source={"project_id": PROJECT, "kind": "user_import"})
+        self.assertIn("error", self.prepare(artifact_id=aid, source_content_ref=None))
+        self.assertNotIn("content", self.calls)
+        self.changes = {}
+        original = self.prepare()
+        by_id = self.prepare(artifact_id=aid, source_content_ref=None)
+        self.assertEqual(original["import_id"], by_id["import_id"])
+        self.assertEqual(self.calls.count("content"), 1)
 
     def test_schema_and_original_provenance_only_path(self):
         schema = next(x for x in server.VIDEO_TOOLS_SCHEMA if x["name"] == "video.import_prepare")

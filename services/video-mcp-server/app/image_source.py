@@ -1,4 +1,4 @@
-"""Import one fixed MOSS version using Station, never a caller-supplied URL."""
+"""Import one fixed media version using Station, never a caller-supplied URL."""
 import hashlib
 import os
 from pathlib import Path
@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import httpx
 
 from .artifact_output import uuid7
-from .artifacts import require_filename, require_project_id
+from .artifacts import MAX_ARTIFACT_BYTES, require_filename, require_project_id
 from .imports import FORMATS, SHA256, UUID7
 
 
@@ -45,16 +45,27 @@ def _download(client, path, query, headers, stream, size, sha256):
     stream.flush()
 
 
-def import_moss(executor, authorize, *, project_id, image_task_id, source_content_ref,
-                filename, size, sha256, purpose, idempotency_key):
+def import_moss(executor, authorize, **kwargs):
+    return import_station(executor, authorize, artifact_id=None, **kwargs)
+
+
+def import_station(executor, authorize, *, project_id, image_task_id, source_content_ref,
+                   artifact_id, filename, size, sha256, purpose, idempotency_key):
     ref = source_content_ref
     mime = FORMATS.get(Path(require_filename(filename)).suffix.lower(), "")
-    if (require_project_id(project_id) != project_id or purpose != "reference"
-            or not re.fullmatch(r"imgtask-[0-9a-f]{16}", image_task_id)
-            or not isinstance(ref, dict) or set(ref) != {"store_id", "artifact_id", "version_id"}
-            or not all(isinstance(s, str) and UUID7.fullmatch(s) for s in ref.values())
-            or not SHA256.fullmatch(sha256) or type(size) is not int or not 0 < size <= 32 * 1024 * 1024
-            or not mime.startswith("image/") or not re.fullmatch(r"[a-zA-Z0-9_.-]+", filename)):
+    moss = image_task_id is not None
+    if (require_project_id(project_id) != project_id or not mime or not SHA256.fullmatch(sha256)
+            or type(size) is not int or not 0 < size <= MAX_ARTIFACT_BYTES):
+        raise ValueError("invalid_image_source")
+    if moss and (purpose != "reference" or not re.fullmatch(r"imgtask-[0-9a-f]{16}", image_task_id)
+                 or size > 32 * 1024 * 1024 or not mime.startswith("image/")
+                 or not re.fullmatch(r"[a-zA-Z0-9_.-]+", filename)):
+        raise ValueError("invalid_image_source")
+    if artifact_id is not None:
+        if ref is not None or not artifact_id.startswith("vfa1_") or not UUID7.fullmatch(artifact_id[5:]):
+            raise ValueError("invalid_image_source")
+    elif (not moss or not isinstance(ref, dict) or set(ref) != {"store_id", "artifact_id", "version_id"}
+          or not all(isinstance(s, str) and UUID7.fullmatch(s) for s in ref.values())):
         raise ValueError("invalid_image_source")
     actor = authorize(executor.client, project_id)
     endpoint = os.getenv("VIDEO_ARTIFACT_SERVICE_URL", "").rstrip("/")
@@ -71,22 +82,40 @@ def import_moss(executor, authorize, *, project_id, image_task_id, source_conten
                 "X-Organization-Id": actor["organization_id"], "X-Request-Id": uuid7(),
                 "Accept-Encoding": "identity"}
 
-    path = endpoint + "/v2/artifacts/" + ref["version_id"]
-    query = dict(store_id=ref["store_id"], artifact_id=ref["artifact_id"])
     with _client() as client:
-        response = client.get(path, params=query, headers=headers())
-        _check(response)
-        version = response.json()
-        source = dict(kind="task_output", service_id="image", project_id=project_id, run_id=image_task_id)
-        expected = dict(ref, source=source, organization_id=actor["organization_id"],
-                        size=size, sha256=sha256, mime=mime)
-        if not isinstance(version, dict) or any(version.get(k) != v for k, v in expected.items()):
+        if artifact_id is not None:
+            response = client.post(endpoint + "/v2/artifacts/media/resolve",
+                                   headers={**headers(), "X-Project-Id": project_id},
+                                   json={"project_id": project_id, "artifact_id": artifact_id})
+            _check(response)
+            version = response.json()
+            if not isinstance(version, dict):
+                raise ValueError("image_source_mismatch")
+            ref = {k: version.get(k) for k in ("store_id", "artifact_id", "version_id")}
+            if (not all(isinstance(v, str) and UUID7.fullmatch(v) for v in ref.values())
+                    or "vfa1_" + ref["version_id"] != artifact_id):
+                raise ValueError("image_source_mismatch")
+        path = endpoint + "/v2/artifacts/" + ref["version_id"]
+        query = dict(store_id=ref["store_id"], artifact_id=ref["artifact_id"])
+        if artifact_id is None:
+            response = client.get(path, params=query, headers=headers())
+            _check(response)
+            version = response.json()
+        expected = dict(ref, organization_id=actor["organization_id"], size=size, sha256=sha256, mime=mime)
+        if moss:
+            expected["source"] = dict(kind="task_output", service_id="image", project_id=project_id, run_id=image_task_id)
+        if (not isinstance(version, dict) or any(version.get(k) != v for k, v in expected.items())
+                or not isinstance(version.get("source"), dict) or version["source"].get("project_id") != project_id):
             raise ValueError("image_source_mismatch")
         recheck()
         store = executor.imports
         record = store.prepare(project_id=project_id, filename=filename, sha256=sha256,
                                idempotency_key=idempotency_key, size=size, purpose=purpose,
-                               source_content_ref=ref, verified_image_task=image_task_id)
+                               source_content_ref=ref, verified_image_task=image_task_id,
+                               station_id=None if moss else artifact_id)
+        options = {}
+        if mime == "video/mp4":
+            options = {"character_swap_source": True} if purpose == "character_swap_source" else {"video_limit": 45}
         if record["status"] != "committed":
             # Reserve the identity before streaming. A failed read leaves no usable
             # local artifact. Retrying re-reads the pinned version under fresh ACLs.
@@ -96,8 +125,15 @@ def import_moss(executor, authorize, *, project_id, image_task_id, source_conten
                 temp_path = Path(staging) / "source.image"
                 with temp_path.open("xb") as tmp:
                     _download(client, path, query, headers(), tmp, size, sha256)
-                media = store.validate_media(temp_path, mime)
+                media = store.validate_media(temp_path, mime, **options)
                 recheck()
                 record = store.commit_image(project_id, record["import_id"], temp_path, media)
+        elif options:
+            asset = store.artifacts.get(record["artifact"]["artifact_id"], project_id)
+            store.validate_media(store.artifacts.content_path(asset), mime, **options)
     recheck()
+    if not moss:
+        record.update(purpose=purpose, filename=filename)
+    elif artifact_id:
+        record["artifact_id"] = artifact_id
     return record

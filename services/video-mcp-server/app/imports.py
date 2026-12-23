@@ -22,6 +22,10 @@ FORMATS = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".w
            ".mp4": "video/mp4", ".wav": "audio/wav", ".mp3": "audio/mpeg"}
 
 
+def _managed(meta):
+    return "image_task_id" in meta or "station_id" in meta
+
+
 class ImportStore:
     def __init__(self, artifacts: ArtifactStore, validate_media):
         self.artifacts = artifacts
@@ -34,6 +38,12 @@ class ImportStore:
                 metadata TEXT NOT NULL, offset INTEGER NOT NULL DEFAULT 0,
                 artifact_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'uploading',
                 media TEXT, UNIQUE(project, idem))""")
+
+            db.execute("""CREATE TABLE IF NOT EXISTS station_uses (
+                project TEXT NOT NULL, idem TEXT NOT NULL, station_id TEXT NOT NULL,
+                import_id TEXT NOT NULL, filename TEXT NOT NULL, purpose TEXT NOT NULL,
+                PRIMARY KEY(project, idem))""")
+            db.execute("CREATE INDEX IF NOT EXISTS station_binding ON station_uses(project, station_id)")
 
     @contextmanager
     def _transaction(self, *, write=True):
@@ -61,13 +71,17 @@ class ImportStore:
 
     def _public(self, row):
         metadata = json.loads(row["metadata"])
-        if "image_task_id" in metadata and row["status"] == "committed":
+        if _managed(metadata) and row["status"] == "committed":
             metadata["source_verification"] = "station_artifact"
+        if "station_id" in metadata:
+            metadata["artifact_id"] = metadata.pop("station_id")
+            metadata.pop("source_content_ref")
+            metadata["project_archive_status"] = "referenced"
         result = {"import_id": row["id"], "project_id": row["project"], "status": row["status"],
                   "offset": row["offset"], "chunk_max_bytes": MAX_CHUNK_BYTES, **metadata}
         if row["status"] == "committed":
             artifact = self.artifacts.get(row["artifact_id"], row["project"])
-            if "image_task_id" in metadata:
+            if _managed(metadata):
                 self._verify_image(row, metadata, artifact)
             result["artifact"] = artifact.model_dump()
             result["media"] = json.loads(row["media"])
@@ -83,7 +97,7 @@ class ImportStore:
                 raise ValueError("image_source_mismatch")
 
     def prepare(self, *, project_id, idempotency_key, filename, size, sha256, purpose, source_content_ref=None,
-                verified_image_task=None):
+                verified_image_task=None, station_id=None):
         project_id = require_project_id(project_id)
         filename = require_filename(filename)
         if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key.strip()) <= 128:
@@ -108,9 +122,30 @@ class ImportStore:
                     "project_archive_status": "not_archived"}
         if verified_image_task is not None:
             metadata.update(image_task_id=verified_image_task, source_verification="pending")
+        if station_id is not None:
+            if not source_content_ref or station_id != "vfa1_" + source_content_ref["version_id"] or verified_image_task:
+                raise ValueError("invalid_image_source")
+            metadata.update(station_id=station_id, source_verification="pending")
         encoded = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
         with self._transaction() as db:
             old = db.execute("SELECT * FROM imports WHERE project=? AND idem=?", (project_id, idempotency_key)).fetchone()
+            use = db.execute("SELECT * FROM station_uses WHERE project=? AND idem=?",
+                             (project_id, idempotency_key)).fetchone()
+            if use and (use["station_id"], use["filename"], use["purpose"]) != (station_id, filename, purpose):
+                raise ValueError("import_idempotency_conflict")
+            if station_id:
+                if old and not use:
+                    raise ValueError("import_idempotency_conflict")
+                binding = db.execute("SELECT import_id FROM station_uses WHERE project=? AND station_id=? LIMIT 1",
+                                     (project_id, station_id)).fetchone()
+                if binding:
+                    row = self._read(db, project_id, binding["import_id"])
+                    saved = json.loads(row["metadata"])
+                    if any(saved.get(k) != v for k, v in metadata.items() if k not in ("purpose", "filename")):
+                        raise ValueError("image_source_mismatch")
+                    if not use:
+                        self._record_use(db, project_id, idempotency_key, station_id, row["id"], filename, purpose)
+                    return self._public(row)
             if old:
                 if old["metadata"] != encoded:
                     raise ValueError("import_idempotency_conflict")
@@ -118,12 +153,19 @@ class ImportStore:
             identity = "imp_" + uuid.uuid4().hex
             db.execute("INSERT INTO imports(id,project,idem,metadata,artifact_id) VALUES (?,?,?,?,?)",
                        (identity, project_id, idempotency_key, encoded, "art_" + uuid.uuid4().hex))
+            if station_id:
+                self._record_use(db, project_id, idempotency_key, station_id, identity, filename, purpose)
             return self._public(self._read(db, project_id, identity))
+
+    @staticmethod
+    def _record_use(db, project, key, station_id, identity, filename, purpose):
+        db.execute("INSERT INTO station_uses(project,idem,station_id,import_id,filename,purpose) VALUES (?,?,?,?,?,?)",
+                   (project, key, station_id, identity, filename, purpose))
 
     def status(self, *, project_id, import_id, authorize_image=None):
         with self._transaction(write=False) as db:
             row = self._read(db, project_id, import_id)
-        if "image_task_id" in json.loads(row["metadata"]):
+        if _managed(json.loads(row["metadata"])):
             if authorize_image is None:
                 raise PermissionError("project access denied")
             authorize_image()
@@ -143,7 +185,7 @@ class ImportStore:
         with self._transaction() as db:
             row = self._read(db, project_id, import_id)
             meta = json.loads(row["metadata"])
-            if "image_task_id" in meta:
+            if _managed(meta):
                 raise ValueError("image_source_managed")
             if offset + len(content) > meta["size"]:
                 raise ValueError("import_chunk_exceeds_size")
@@ -174,7 +216,7 @@ class ImportStore:
         with self._transaction() as db:
             row = self._read(db, project_id, import_id)
             meta = json.loads(row["metadata"])
-            if "image_task_id" in meta:
+            if _managed(meta):
                 raise ValueError("image_source_managed")
             if row["status"] == "committed":
                 return self._public(row)
@@ -200,7 +242,7 @@ class ImportStore:
         with self._transaction() as db:
             row = self._read(db, project_id, import_id)
             meta = json.loads(row["metadata"])
-            if "image_task_id" not in meta or media.get("type") != "image":
+            if not _managed(meta) or media.get("type") != meta["media_type"].split("/")[0]:
                 raise ValueError("invalid_image_source")
             if row["status"] == "committed":
                 return self._public(row)

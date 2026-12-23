@@ -985,10 +985,16 @@ def video_import(project_id: str, filename: str, expected_sha256: str,
 @tool_errors
 def video_import_prepare(project_id: str, idempotency_key: str, filename: str, size: int,
                          sha256: str, purpose: str, source_content_ref: dict[str, str] | None = None,
-                         image_task_id: str | None = None) -> types.CallToolResult:
+                         image_task_id: str | None = None, artifact_id: str | None = None) -> types.CallToolResult:
     """Import an archived MOSS source with image_task_id, source_content_ref and purpose=reference.
+    Set artifact_id for verified Station reuse without client uploads.
     Otherwise prepare a resumable upload. A claimed ContentRef alone never triggers a read.
     """
+    if artifact_id is not None:
+        from .image_source import import_station
+        return _result(import_station(executor, authorize, project_id=project_id, artifact_id=artifact_id,
+            image_task_id=image_task_id, source_content_ref=source_content_ref, filename=filename,
+            idempotency_key=idempotency_key, size=size, sha256=sha256, purpose=purpose))
     if image_task_id is not None:
         from .image_source import import_moss
         return _result(import_moss(executor, authorize, project_id=project_id,
