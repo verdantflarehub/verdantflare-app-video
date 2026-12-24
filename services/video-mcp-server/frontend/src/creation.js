@@ -314,7 +314,113 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     if ($('.vf-menu').matches(':popover-open')) drawRows()
   }
 
+  // Only output specifications can override a default. Never rewrite the prompt.
+  function requestedSpecs(text) {
+    const clauses = text.normalize('NFKC').toLowerCase()
+      .replace(/“[^”]*”|「[^」]*」|"[^"]*"|『[^』]*』|'[^']*'/gu, ' ')
+      .split(/[,。;!?\n]/u)
+      .filter(part => !/或|还是|任选|二选一|\bor\b/u.test(part))
+      .map(part => part.split(/不要|不需要|避免|禁止|不用|而非|不是|无须|无需|写着|写有|字幕|\b(?:not|avoid)\b/u)[0])
+      .map(part => part.replace(/(?:时间|时钟|闹钟|早上|上午|下午|晚上)[^,。;!?\n\d]*\d{1,2}:\d{2}/gu, ' '))
+      .map(part => part.replace(/(?:第\s*|(?:\d+(?:\.\d+)?\s*(?:秒|s)?\s*(?:至|到|[-~—–]))\s*)\d+(?:\.\d+)?\s*(?:秒|s\b)/gu, ' '))
+    const one = pattern => {
+      const values = new Set(clauses.flatMap(part => Array.from(part.matchAll(pattern), m => m[1].replace(/\s/g,''))))
+      if (values.size === 1) return [...values][0]
+    }
+    const ratio = one(/(?<![\d.])(?<!\d:)(\d{1,3}(?:\.\d+)?\s*:\s*\d{1,3}(?:\.\d+)?)(?![\d:]|\s*分)/g)
+    const orientation = one(/([横竖])(?:屏|版|幅)/g)
+    const resolution = one(/(?<![\w.])(\d{1,2}\s*k|\d{3,4}\s*p)(?!\w|色温|灯光)/g)
+    // Prefer a stated running time over timings inside the shot.
+    const time = /(?<![\d.第至到~—–\-])(\d+(?:\.\d+)?|[一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九两])\s*(?:秒钟?|s(?:ec(?:onds?)?)?\b)/g
+    const totals = new Set()
+    const candidates = new Set()
+    for (const part of clauses) {
+      for (const match of part.matchAll(time)) {
+        const before = part.slice(0, match.index).trimEnd()
+        const after = part.slice(match.index + match[0].length).trimStart()
+        if (/(?:第|前|最后|停留|停顿|静止|凝视|保持|延迟|长达约|约|至少|不超过|每隔|倒数|倒计时|等待|持续|闪烁|转场)$/.test(before)) continue
+        if (/^(?:后|前|时|处|内|开始|结束|转场|切|至|到|左右|[-~—–])/.test(after)) continue
+        if (/(?:时长|片长|全长|总长|全片|总共|共|duration)\s*(?:为|是|:)?$/.test(before)) totals.add(match[1])
+        else candidates.add(match[1])
+      }
+    }
+    const durations = totals.size ? totals : candidates
+    const duration = durations.size === 1 ? [...durations][0] : undefined
+    function seconds(value) {
+      if (Number.isFinite(Number(value))) return Number(value)
+      const digit = n => '零一二三四五六七八九'.indexOf(n === '两' ? '二' : n)
+      if (!value.includes('十')) return digit(value)
+      const [tens, units] = value.split('十')
+      return digit(tens || '一') * 10 + digit(units || '零')
+    }
+    return {ratio, orientation, resolution, duration:duration ? seconds(duration) : undefined}
+  }
+
+  // Keep unedited defaults apart from user picks, including during a catalog refresh.
+  let manual = new Set()
+  let defaults = {}
+  const renderOptions = new Map()
+  function syncSpecs(submitting = false) {
+    if (!model || model.personalBlockers.length) return true
+    const wanted = requestedSpecs(prompt.value)
+    const conflicts = []
+    const errors = []
+    function apply(key, label, value, choices, limit) {
+      const choice = choices.find(item => String(item).toLowerCase() === value)
+      if (value && choice === undefined) {
+        const available = choices.length ? '可选 ' + choices.join('、') : '无法指定该项'
+        errors.push(label + '要求 ' + value + '，当前模型' + (limit || available))
+      }
+      if (manual.has(key)) {
+        if (choice !== undefined && draft[key] !== choice) conflicts.push(label + '要求 ' + value + '，已选 ' + draft[key])
+      } else if (key in defaults) {
+        const next = choice ?? defaults[key]
+        if (draft[key] !== next) {
+          draft[key] = next
+          renderOptions.get(key)?.()
+        }
+      }
+    }
+    const ratios = model.aspectRatios
+    let ratio = wanted.ratio
+    if (!ratio && wanted.orientation) {
+      const landscape = wanted.orientation === '横'
+      const matches = value => {
+        const [w,h] = String(value).split(':').map(Number)
+        return landscape ? w > h : w < h
+      }
+      const current = manual.has('aspectRatio') ? draft.aspectRatio : defaults.aspectRatio
+      const standard = landscape ? '16:9' : '9:16'
+      if (matches(current)) ratio = current
+      else if (ratios.includes(standard)) ratio = standard
+      else ratio = ratios.find(matches) || standard
+    }
+    apply('aspectRatio','画幅',ratio,ratios)
+    // Studio omits the resolution field for fixed outputs and local profiles.
+    const configurable = model.channel && !model.fixedResolution
+    const resolutions = configurable || model.resolutions.length === 1 ? model.resolutions : []
+    apply('resolution','分辨率',wanted.resolution,resolutions)
+    if (model.seconds) {
+      const {minimum,maximum} = model.seconds
+      const seconds = wanted.duration
+      const allowed = model.durations || (Number.isInteger(seconds) && seconds >= minimum && seconds <= maximum ? [seconds] : [])
+      const range = model.durations ? '' : '支持 ' + minimum + ' 至 ' + maximum + ' 秒的整数'
+      apply('durationSeconds','时长（秒）',seconds === undefined ? undefined : String(seconds),allowed,range)
+      const slider = $('.cr-options input[type=range]')
+      if (slider) slider.value = draft.durationSeconds
+    }
+    if (!submitting) return true
+    if (errors.length) {
+      prompt.setCustomValidity(errors.join('。') + '。请调整提示词或模型。')
+      prompt.reportValidity()
+      prompt.setCustomValidity('')
+      return false
+    }
+    return !conflicts.length || confirm(conflicts.join('。') + '。确定按手动选择生成？取消可返回修改。')
+  }
+
   function check() {
+    syncSpecs()
     const blocked = !model || model.personalBlockers.length || ((model.referenceCount === 1 || editing) && !ref)
     const tooLong = checkWriting(model?.promptLimit || 2000)
     submit.disabled = !!(blocked || loading || tooLong || sending || !prompt.value.trim() || intent && !current ||
@@ -344,6 +450,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     const wrap = node('div')
     wrap.innerHTML = title(index,label)
     const row = node('div','','cr-choices')
+    let fold
     const ratios = key === 'aspectRatio'
     if (ratios) {
       row.classList.add('cr-ratios')
@@ -353,7 +460,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
         const more = btn('', () => { row.classList.toggle('open'); fold() })
         more.className = 'cr-search'
         wrap.querySelector('.cr-label').append(more)
-        function fold() {
+        fold = () => {
           const open = row.classList.contains('open')
           more.textContent = open ? '收起 ︿' : '更多 〉'
           const selected = values.indexOf(draft[key])
@@ -368,6 +475,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     for (const value of values) {
       const label = ({adaptive:'自适应','fasth3-nvfp4':'FastH3 · NVFP4','du-0':'Singularity · DU-0'})[value] || String(value)
       const b = btn(label + (key === 'durationSeconds' ? ' 秒' : ''), () => {
+        manual.add(key)
         draft[key] = value
         row.querySelectorAll('button').forEach(item => item.setAttribute('aria-pressed', String(item === b)))
         check()
@@ -382,6 +490,10 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
       if (values.length === 1) row.append(node('span', b.textContent,'cr-fixed'))
       else row.append(b)
     }
+    renderOptions.set(key, () => {
+      row.querySelectorAll('button').forEach((button, i) => button.setAttribute('aria-pressed', String(draft[key] === values[i])))
+      fold?.()
+    })
     wrap.append(row)
     return wrap
   }
@@ -672,9 +784,18 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
   }
   function choose(m) {
     const previous = model
-    if (previous) drafts.set(identity(previous), draft)
-    const saved = drafts.get(identity(m))
-    const compatible = draft.aspectRatio
+    if (previous) {
+      const values = {...defaults}
+      for (const key of manual) values[key] = draft[key]
+      if ('budgetLimit' in draft) values.budgetLimit = draft.budgetLimit
+      drafts.set(identity(previous), {values, manual})
+    }
+    const stored = drafts.get(identity(m))
+    const saved = stored?.values
+    const compatible = manual.has('aspectRatio') ? draft.aspectRatio : defaults.aspectRatio
+    const keepRatio = !stored && manual.has('aspectRatio') && m.aspectRatios.includes(compatible)
+    manual = stored?.manual ?? new Set(keepRatio ? ['aspectRatio'] : [])
+    renderOptions.clear()
     draft = {}
     model = m
     checkWriting(m.promptLimit || 2000)
@@ -702,6 +823,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
           Object.assign(input,{type:'range',min,max,step:1,value:draft.durationSeconds})
           input.setAttribute('aria-label','自定义时长（秒）')
           input.oninput = () => {
+            manual.add('durationSeconds')
             draft.durationSeconds = Number(input.value)
             rows.lastChild.previousElementSibling.querySelectorAll('button').forEach(b =>
               b.setAttribute('aria-pressed',String(b.textContent===input.value+' 秒')))
@@ -727,6 +849,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
       editing = false
       reference()
     }
+    defaults = {...draft}
     if (stage.querySelector('[data-start]')) empty()
     alert.textContent = m.personalBlockers.join(' · ') || (m.channel && !m.nativeCandidates ? '使用组织渠道与额度，提交时核验，可能产生费用。' : '')
     check()
@@ -974,7 +1097,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
   }
   $('form').onsubmit=async event=>{
     event.preventDefault()
-    if (sending || submit.disabled || !active) return
+    if (sending || submit.disabled || !active || !syncSpecs(true)) return
     const serial=clear()
     $('.cr-name').textContent = draftTitle()
     intent=crypto.randomUUID()
