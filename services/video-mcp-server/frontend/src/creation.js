@@ -497,6 +497,36 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     wrap.append(row)
     return wrap
   }
+  function chip(item, index, remove, select, selected = false) {
+    const tile = node('div', '', 'cr-chip')
+    const base = editing && index === 0 && !select
+    const name = base ? '底图' : '第 ' + (index + 1) + ' 张图片'
+    const image = node('img')
+    image.alt = name
+    image.src = item.thumb
+    const face = select ? btn('', select, selected) : tile
+    if (select) {
+      face.className = 'cr-candidate'
+      face.setAttribute('aria-label', '选用' + name)
+      tile.append(face)
+    }
+    face.append(image, node('small', base ? '底图' : String(index + 1).padStart(2, '0')))
+    const close = btn('×', remove)
+    close.className = 'cr-remove'
+    close.setAttribute('aria-label', '移除' + name)
+    tile.append(close)
+    return tile
+  }
+
+  function pickButton(label) {
+    const add = btn('', picker)
+    add.className = 'cr-add'
+    add.title = label
+    add.setAttribute('aria-label', label)
+    add.setAttribute('aria-haspopup', 'dialog')
+    add.innerHTML = path('M12 19H3V4h17v8M3 16l5-5 4 4 3-3 3 3M8 8h1M18 15v7m-3.5-3.5h7')
+    return add
+  }
   function reference() {
     const wrap = $('.cr-reference')
     wrap.replaceChildren()
@@ -522,21 +552,17 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
       wrap.append(node('span','该模型当前仅开放文本生成'))
       return
     }
-    const row = node('div','','cr-choices')
-    row.append(btn(ref ? (ref.source === 'moss' ? '已选择 MOSS 作品 · '+ref.taskId.slice(-8) : '更换本地图片') : '＋ 添加参考图', picker))
-    if (!ref) {
-      const add = row.firstChild
-      add.className = 'cr-add'
-      add.setAttribute('aria-label','添加参考图')
-      add.innerHTML = path('M12 19H3V4h17v8M3 16l5-5 4 4 3-3 3 3M8 8h1M18 15v7m-3.5-3.5h7')
+    const row = node('div', '', 'cr-strip')
+    if (ref) {
+      const tile = chip({ thumb: refThumb }, 0, () => {
+        replaceRef(null)
+        reference()
+        check()
+      })
+      if (ref.source === 'moss') tile.title = 'MOSS 作品 · ' + ref.taskId.slice(-8)
+      row.append(tile)
     }
-    if (refThumb) {
-      const img = node('img','','cr-ref-thumb')
-      img.alt = '已选起始图'
-      img.src = refThumb
-      row.prepend(img)
-    }
-    if (ref) row.append(btn('移除',() => { replaceRef(null); reference(); check() }))
+    row.append(pickButton((ref ? '更换' : '添加') + (video ? '起始图' : '参考图')))
     wrap.append(row)
   }
 
@@ -561,7 +587,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
       try {
         const source = await call({action:'acceptImage',id:pick.id})
         if (!valid() || !dialog.open || source?.taskId !== pick.taskId) throw Error('REFERENCE_CHANGED')
-        replaceRef(source)
+        replaceRef(source, pick.thumbnail)
         reference()
         check()
         accepted = true
@@ -619,7 +645,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     dialog.setAttribute('aria-label', title)
     dialog.innerHTML = `
       <div class="cr-header">
-        <div class="cr-top"><span>${max > 1 ? '允许多张图片' : '仅限一张图片'}</span>
+        <div class="cr-top"><span>${max > 1 ? '允许多张图片' : '选用一张图片'}</span>
           <output aria-live="polite"></output>
           <button type="button" aria-label="关闭" data-do="close">${icon('close')}</button>
         </div>
@@ -678,16 +704,16 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
         <span class="cr-glyph">${icon('upload')}</span>
         <strong>将图片拖放到此处</strong><span>或者点击选择文件</span>
         <span class="cr-primary">${icon('folder')}选择文件</span>
-        <span class="cr-types"><span>支持格式</span><code>JPG</code><code>JPEG</code><code>PNG</code><code>WEBP</code><span>最多 ${max} 张</span></span>`
+        <span class="cr-types"><span>支持格式</span><code>JPG</code><code>JPEG</code><code>PNG</code><code>WEBP</code><span>${max === 1 ? '可一次添加多张，选用 1 张' : '最多 ' + max + ' 张'}</span></span>`
       enableDrop(zone, receive)
       panel.append(zone)
     }
-    function count(n, busy) {
+    function count(n, busy, visible = n) {
       get('output').textContent = n + '/' + max
-      if (!n) strip.hidden = true
-      expand.disabled = !n
+      if (!visible) strip.hidden = true
+      expand.disabled = !visible
       expand.setAttribute('aria-expanded', String(!strip.hidden))
-      expand.innerHTML = `已选 <b>${n}</b> 张 ${n ? icon('up') : ''}`
+      expand.innerHTML = `已选 <b>${n}</b> 张 ${visible ? icon('up') : ''}`
       done.disabled = busy || !n
     }
     dialog.ondragover = dialog.ondrop = e => e.preventDefault()
@@ -695,66 +721,113 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     return { dialog, panel, strip, msg, activate, upload, count }
   }
 
+  // One trusted drop ticket per file. Dispose partial results before reporting a failed batch.
+  async function readUploads(tickets) {
+    if (!tickets) {
+      const response = await call({ action: 'pick', multiple: true })
+      return Array.isArray(response) ? response : [response]
+    }
+    const results = await Promise.allSettled(tickets.map(ticket => call({ action: 'drop', ticket })))
+    const items = results.filter(result => result.status === 'fulfilled').map(result => result.value)
+    if (!items.length || items.length !== tickets.length) {
+      for (const item of items) void call({ action: 'release', handle: item.handle }).catch(() => {})
+      throw Error('INVALID_REFERENCE')
+    }
+    return items
+  }
+
   function picker() {
-    let staged = ref, thumb = refThumb, version = 0, busy = false
+    let staged = ref ? { source: ref, thumb: refThumb } : null
+    let candidates = [], version = 0, busy = false
     const { dialog, panel, strip, msg, activate, upload, count } =
       referenceDialog(1, '选择视频起始图', commit, selectTab)
+    const choices = new Map()
+    strip.hidden = !staged
     function commit() {
       if (!staged || busy) return
-      if (staged !== ref) replaceRef(staged, thumb)
+      if (staged.source !== ref) replaceRef(staged.source, staged.thumb)
       editing = !video
       dialog.close()
       reference()
       check()
     }
-    function stage(source, thumbnail = '') {
-      if (staged !== ref) releaseLocal(staged)
-      staged = source
-      thumb = thumbnail
-      strip.hidden = !source
-      msg.textContent = ''
-      update()
+    function discard() {
+      const items = candidates.length ? candidates : staged ? [staged] : []
+      for (const item of items) if (item.source !== ref) releaseLocal(item.source)
+      staged = null
+      candidates = []
     }
-    const choices = new Map()
     function update() {
-      for (const [id, b] of choices) b.setAttribute('aria-pressed',String(id === staged?.taskId))
-      count(staged ? 1 : 0, busy)
-      strip.replaceChildren()
-      if (!staged) return
-      if (thumb) {
-        const img = node('img','','cr-ref-thumb')
-        img.src = thumb
-        img.alt = '起始图预览'
-        strip.append(img)
+      for (const [id, b] of choices) {
+        b.setAttribute('aria-pressed', String(id === staged?.source.taskId))
+        b.disabled = busy
       }
-      const label = staged.source === 'moss' ? 'MOSS 作品 · '+staged.taskId.slice(-8) : '起始图'
-      const remove = btn('移除', () => stage(null))
-      remove.disabled = busy
-      strip.append(node('span',label), remove)
+      const items = candidates.length ? candidates : staged ? [staged] : []
+      count(staged ? 1 : 0, busy, items.length)
+      strip.replaceChildren()
+      items.forEach((item, i) => {
+        function select() {
+          staged = item
+          update()
+          strip.children[i].querySelector('.cr-candidate').focus()
+        }
+        const tile = chip(item, i, () => {
+          if (staged === item) staged = null
+          candidates.splice(i, 1)
+          if (item.source !== ref) releaseLocal(item.source)
+          msg.textContent = ''
+          update()
+        }, candidates.length ? select : null, staged === item)
+        if (busy) tile.querySelectorAll('button').forEach(button => { button.disabled = true })
+        strip.append(tile)
+      })
+    }
+    async function take(page, read) {
+      if (busy) return
+      busy = true
+      msg.textContent = '正在核对原件…'
+      update()
+      try {
+        const items = await read()
+        if (!dialog.open || !active || page !== version) {
+          items.forEach(item => releaseLocal(item.source))
+          return
+        }
+        const hashes = items.map(item => item.sha256).filter(Boolean)
+        if (hashes.length !== new Set(hashes).size) {
+          items.forEach(item => releaseLocal(item.source))
+          msg.textContent = '图片重复，本次未添加。'
+          return
+        }
+        discard()
+        if (items.length === 1) staged = items[0]
+        else candidates = items
+        strip.hidden = false
+        msg.textContent = ''
+      } catch (error) {
+        if (page !== version) return
+        if (error.message === 'REFERENCE_LIMIT') msg.textContent = '暂存空间不足，请减少图片后重试。'
+        else msg.textContent = '未添加图片，请检查图片可读且不超过 20 MiB，或重新选择。'
+      } finally {
+        busy = false
+        if (dialog.open) {
+          update()
+          if (page === version && !strip.hidden) strip.scrollIntoView({ block: 'nearest' })
+        }
+      }
     }
     async function selectTab(index) {
       choices.clear()
       activate(index)
       const page = ++version
       if (index === 0 && model.acceptsUpload) {
-        async function read(args) {
-          if (busy) return
-          busy = true
-          msg.textContent = '正在核对原件…'
-          update()
-          try {
-            const item = await call(args)
-            const source = {source:'picked', handle:item.handle}
-            if (!dialog.open || !active || page !== version) { releaseLocal(source);return }
-            stage(source, item.thumbnail)
-          } catch {
-            if (page === version) msg.textContent='未添加图片，请选择有效的 PNG、JPEG 或 WebP，不超过 20 MiB。'
-          } finally { busy = false; update() }
-        }
-        upload(() => read({action:'pick'}), tickets=>{
-          if (tickets.length !== 1) { msg.textContent='请只拖入一张起始图。';return }
-          read({action:'drop',ticket:tickets[0]})
+        const read = tickets => take(page, async () => {
+          const items = await readUploads(tickets)
+          return items.map(({handle, thumbnail, sha256}) => ({
+            source: { source: 'picked', handle }, thumb: thumbnail, sha256
+          }))
         })
+        upload(() => read(), read)
       } else if (index === 2 && video) {
         const status = node('span','读取个人 MOSS 图片…')
         panel.append(status)
@@ -763,8 +836,12 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
           if (!dialog.open || page !== version) return
           status.textContent = photos.length ? '选择已完成的 MOSS 图片' : '个人空间暂无可用的 MOSS 图片'
           for (const item of photos) {
-            const b = btn('图片 · ' + item.taskId.slice(-8), () =>
-              stage({source:'moss', taskId:item.taskId, sha256:item.sha256}), staged?.taskId === item.taskId)
+            const b = btn('图片 · ' + item.taskId.slice(-8), () => take(page, async () => {
+              const list = await call({action:'references', previewTaskId:item.taskId})
+              const match = list.find(entry => entry.taskId === item.taskId && entry.sha256 === item.sha256)
+              if (!match?.thumbnail) throw Error('REFERENCE_MISMATCH')
+              return [{source:{source:'moss', taskId:item.taskId, sha256:item.sha256}, thumb:match.thumbnail}]
+            }), staged?.source.taskId === item.taskId)
             choices.set(item.taskId, b)
             panel.append(b)
           }
@@ -775,7 +852,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
       }
     }
     dialog.onclose = () => {
-      if (staged !== ref) releaseLocal(staged)
+      discard()
       dialog.remove()
     }
     dialog.showModal()
@@ -792,8 +869,10 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     }
     const stored = drafts.get(identity(m))
     const saved = stored?.values
-    const compatible = manual.has('aspectRatio') ? draft.aspectRatio : defaults.aspectRatio
-    const keepRatio = !stored && manual.has('aspectRatio') && m.aspectRatios.includes(compatible)
+    const preferred = m.aspectRatios.includes('16:9') ? '16:9' : m.aspectRatios[0]
+    const compatible = manual.has('aspectRatio') && m.aspectRatios.includes(draft.aspectRatio)
+      ? draft.aspectRatio : preferred
+    const keepRatio = !stored && manual.has('aspectRatio') && m.aspectRatios.includes(draft.aspectRatio)
     manual = stored?.manual ?? new Set(keepRatio ? ['aspectRatio'] : [])
     renderOptions.clear()
     draft = {}
@@ -805,7 +884,10 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     rows.replaceChildren()
     const option = (n, t, key, values) => {
       const old = saved?.[key] ?? (key === 'aspectRatio' ? compatible : draft[key])
-      if (values.length) draft[key] = values.includes(old) ? old : values[0]
+      if (values.length) {
+        const fallback = key === 'aspectRatio' ? preferred : draft[key]
+        draft[key] = values.includes(old) ? old : values.includes(fallback) ? fallback : values[0]
+      }
       if (values.length) rows.append(choices(n,t,key,values))
     }
     option(5,'宽高比','aspectRatio',m.aspectRatios)
@@ -815,7 +897,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
       if (m.seconds) {
         const { minimum:min,maximum:max } = m.seconds
         const durations = m.durations ? [...m.durations] : [...new Set([min,5,10,15,max].filter(v=>v>=min && v<=max))]
-        if (!draft.durationSeconds && durations.includes(5)) draft.durationSeconds = 5
+        if (durations.includes(10)) draft.durationSeconds = 10
         if (!m.durations && saved?.durationSeconds >= min && saved.durationSeconds <= max && !durations.includes(saved.durationSeconds)) durations.push(saved.durationSeconds)
         option(7,'时长','durationSeconds',durations)
         if (!m.durations && max-min+1 > durations.length) {
@@ -1171,6 +1253,34 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
   }
   let catalogVersion=0
   return {
+    start(trigger, open) {
+      if (!(prompt.value || manual.size || editing || ref)) return open()
+      const dialog = trigger.ownerDocument.createElement('dialog')
+      dialog.className = 'media-draft'
+      dialog.setAttribute('aria-label', '创建视频')
+      dialog.innerHTML = `<form method="dialog">
+        <strong>创建视频</strong><button value="cancel" aria-label="关闭">×</button>
+        <p>新建会替换当前草稿，已有作品会保留。</p>
+        <footer><button value="new">确认新建</button><button value="resume" autofocus>继续草稿</button></footer>
+      </form>`
+      dialog.onclose = () => {
+        dialog.remove()
+        if (dialog.returnValue === 'new') {
+          replaceRef(null)
+          prompt.value = ''
+          checkWriting()
+          editing = false
+          model = undefined
+          draft = {}
+          defaults = {}
+          drafts.clear()
+          manual.clear()
+        } else if (dialog.returnValue !== 'resume') return
+        open()
+      }
+      trigger.after(dialog)
+      dialog.showModal()
+    },
     show() {
       if(active) return
       active=true
@@ -1178,7 +1288,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
       if (!model) providers.replaceChildren(node('span','正在读取生成能力…'))
       void reload().then(receiveImage)
     },
-    hide() {
+    hide(leavingApp = false) {
       closeModels()
       releaseCovers()
       active=false
@@ -1186,6 +1296,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
       ++catalogVersion
       const key=intent
       clear()
+      if (leavingApp && ref?.source === 'picked') replaceRef(null)
       intent=key
       $('dialog')?.close()
       stage.replaceChildren()

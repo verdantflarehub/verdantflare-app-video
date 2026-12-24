@@ -5,4 +5,8 @@ export function mountCreation(root: HTMLElement, adapters: {
   preview(id: string): Promise<{source: string; prompt?: string; cover(): Promise<Blob>; media(): Promise<Blob>}>
   works(): void
   detail(id: string): void
-}): { show(): void; hide(): void }
+}): {
+  start(trigger: HTMLElement, open: () => void): void
+  show(): void
+  hide(leavingApp?: boolean): void
+}

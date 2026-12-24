@@ -966,7 +966,7 @@ onMounted(() => {
 
     const unsubLife = appSDK.lifecycle?.subscribe?.((ev) => {
       const state = typeof ev === 'string' ? ev : ev?.state
-      if (state === 'hidden' || state === 'dispose') creator?.hide()
+      if (state === 'hidden' || state === 'dispose') creator?.hide(true)
       if (state === 'active' && active.value === 'studio') creator?.show()
       if (state === 'hidden') {
         hostPaused = true
@@ -1000,7 +1000,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  creator?.hide()
+  creator?.hide(true)
   document.removeEventListener('click', closeMenu)
   if (pollTimer) clearInterval(pollTimer)
   for (const unsub of unsubscribers) {
@@ -1028,10 +1028,10 @@ onBeforeUnmount(() => {
         <h1>Video MCP</h1>
         <p>视频任务、模型与 MCP 服务工作台</p>
       </div>
-      <header v-else-if="isWujie" class="media-head">
+      <header v-else-if="isWujie" class="media-head" :class="{ creating: active === 'studio' }">
         <div class="media-brand"><strong>Video MCP</strong><small>视频生成与编辑</small></div>
         <nav class="wujie-tab-bar media-tabs" role="tablist" aria-label="业务页签">
-          <button v-for="item in ([['tasks','作品'],['studio','创建与编辑'],['models','模型'],['mcp','MCP']] as const)" :key="item[0]" type="button" role="tab" class="wujie-tab-btn media-tab" :class="{ active: active === item[0] }" :aria-selected="active === item[0] ? 'true' : 'false'" @click="selectTab(item[0])">{{ item[1] }}<span v-if="item[0] === 'tasks'" class="work-count">{{ total }}</span></button>
+          <button v-for="item in ([['tasks','作品'],['models','模型'],['mcp','MCP']] as const)" :key="item[0]" type="button" role="tab" class="wujie-tab-btn media-tab" :class="{ active: active === item[0] }" :aria-selected="active === item[0] ? 'true' : 'false'" @click="selectTab(item[0])">{{ item[1] }}<span v-if="item[0] === 'tasks'" class="work-count">{{ total }}</span></button>
         </nav>
       </header>
       <aside v-else class="workspace-nav" aria-label="业务导航"><p>WORKSPACE</p><button v-for="item in ([['tasks','01 / TASKS'],['models','02 / MODELS'],['mcp','03 / MCP']] as const)" :key="item[0]" class="nav-link" :class="{ selected: active === item[0] }" @click="selectTab(item[0])">{{ item[1] }}</button></aside>
@@ -1163,7 +1163,7 @@ onBeforeUnmount(() => {
               </div>
               <button type="button" class="button" :class="{ 'amber-cleanup': (counts.unknown || 0) > 0 }" :disabled="!canCleanup" @click="openCleanupModal">清理</button>
               <button v-if="isWujie" type="button" class="button" @click="load()">刷新</button>
-              <button v-if="isWujie" type="button" class="media-new" @click="selectTab('studio')">＋ 创建视频</button>
+              <button v-if="isWujie" type="button" class="media-new" @click="creator?.start($event.currentTarget as HTMLElement, () => selectTab('studio'))">＋ 创建视频</button>
             </div>
           </div>
           <div class="work-pills">
