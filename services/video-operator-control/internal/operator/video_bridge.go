@@ -106,6 +106,46 @@ func (s *Server) videoCallback(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, videoReceipt{ID: t.TaskID, Status: 200, Replay: replay})
 }
 
+// videoHistory is only available to the Video service. Resolve each project's
+// ACL once per request, without changing the project-required Studio list.
+func (s *Server) videoHistory(w http.ResponseWriter, r *http.Request) {
+	token := os.Getenv("TELA_CALLBACK_TOKEN")
+	if present, ok := dashboard.BearerMatches(r, token); token == "" || !present || !ok {
+		w.WriteHeader(401)
+		return
+	}
+	p := principal{UserID: strings.TrimSpace(r.Header.Get("X-User-Id")), OrgID: strings.TrimSpace(r.Header.Get("X-Organization-Id")), ProjectID: strings.TrimSpace(r.Header.Get("X-Project-Id"))}
+	if p.UserID == "" || p.OrgID == "" || !s.Profile.ProjectScopedReads {
+		w.WriteHeader(403)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	allowed := map[string]bool{}
+	rows := []Task{}
+	for _, t := range s.Ledger.List(p.OrgID, p.ProjectID) {
+		if t.ProjectID == "" || t.Hidden || t.AppID != "tela" || t.Tool != "tela.render" {
+			continue
+		}
+		if _, ok := allowed[t.ProjectID]; !ok {
+			code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, "")
+			if code == 503 {
+				w.WriteHeader(code)
+				return
+			}
+			allowed[t.ProjectID] = err == nil
+		}
+		if !allowed[t.ProjectID] {
+			continue
+		}
+		params := map[string]any{}
+		for _, k := range []string{"prompt", "width", "height", "seconds", "mode"} {
+			params[k] = t.Params[k]
+		}
+		rows = append(rows, Task{TaskID: t.TaskID, AppID: t.AppID, Tool: t.Tool, ProjectID: t.ProjectID, OrganizationID: t.OrganizationID, UserID: t.UserID, Status: t.Status, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, OutputArtifact: t.OutputArtifact, Params: params})
+	}
+	writeJSON(w, 200, map[string]any{"items": rows})
+}
+
 func (s *Server) removeTasks(w http.ResponseWriter, r *http.Request, p principal) {
 	crossProject := s.Profile.StatusTool == "videoh3.status" && p.ProjectID == ""
 	project := p.ProjectID

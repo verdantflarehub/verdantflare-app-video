@@ -240,6 +240,15 @@ func Registration(r Release) []byte {
 	rules := Rules()
 	if r.AppID == "tela" {
 		rules = append(rules, same("GET", "/api/v1/projects", 0, 15, false), same("POST", "/api/v1/tasks/remove", 65536, 30, false), same("GET", "/api/v1/tasks/:taskId/inputs/:role/:part", 0, 30, false), same("GET", "/api/v1/tasks/:taskId/content/:part", 0, 30, false), same("GET", "/api/v1/materials", 0, 15, false), same("POST", "/api/v1/materials", 600<<10, 30, false))
+		// Studio app.request only accepts paths, never query strings.
+		for _, rule := range rules {
+			suffix := strings.TrimPrefix(rule.Path, "/api/v1/")
+			if suffix == "materials" || suffix == "tasks" || strings.HasPrefix(suffix, "tasks/") {
+				rule.Path = "/api/v1/projects/:projectId/" + suffix
+				rule.UpstreamPath = rule.Path
+				rules = append(rules, rule)
+			}
+		}
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)

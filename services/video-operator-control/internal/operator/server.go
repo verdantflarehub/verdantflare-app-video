@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -381,6 +382,9 @@ func (s *Server) telaProjectScope(r *http.Request, p principal) (string, int, er
 		return p.ProjectID, 0, nil
 	}
 	requested := strings.TrimSpace(r.URL.Query().Get("project_id"))
+	if scope := r.PathValue("telaProject"); scope != "" {
+		requested = scope
+	}
 	if p.ProjectID != "" {
 		if requested != "" && requested != p.ProjectID {
 			return "", http.StatusForbidden, errors.New("PERMISSION_DENIED: project mismatch")
@@ -407,8 +411,21 @@ func (s *Server) stopped(ctx context.Context) bool {
 	return false
 }
 
+var telaScopedPath = regexp.MustCompile(`^/api/v1/projects/([a-zA-Z0-9_-]{1,128})/(materials|tasks(?:/[a-zA-Z0-9_-]+(?:/cancel|/content/[0-9]+|/inputs/[a-zA-Z0-9_-]+/[0-9]+)?)?)$`)
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
+	if s.Profile.AppID == "tela" && strings.HasPrefix(path, "/api/v1/projects/") {
+		match := telaScopedPath.FindStringSubmatch(path)
+		if match == nil || r.URL.RawQuery != "" || r.URL.RawPath != "" {
+			writeErr(w, 400, "INVALID_ARGUMENT", "invalid project route")
+			return
+		}
+		r = r.Clone(r.Context())
+		r.SetPathValue("telaProject", match[1])
+		path = "/api/v1/" + match[2]
+		r.URL.Path = path
+	}
 	switch {
 	case strings.HasPrefix(path, "/studio/"):
 		if s.Studio == nil {
@@ -470,6 +487,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleProfile(w, r)
 	case strings.HasPrefix(path, "/api/v1/engine/"):
 		s.handleEngine(w, r)
+	case s.Profile.AppID == "tela" && path == "/internal/video/history" && r.Method == http.MethodGet:
+		s.videoHistory(w, r)
 	case s.Profile.AppID == "tela" && path == "/internal/video/render" && r.Method == "POST":
 		s.videoCallback(w, r)
 	case path == "/api/v1/tasks" || strings.HasPrefix(path, "/api/v1/tasks/"):

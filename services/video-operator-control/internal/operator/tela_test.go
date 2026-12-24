@@ -124,6 +124,24 @@ func TestTelaAdmission(t *testing.T) {
 	if got := do(s, "GET", "/api/v1/tasks?project_id=other", "", hdr); got.Code != 200 || strings.Contains(got.Body.String(), original.TaskID) {
 		t.Fatalf("other project leaked original task: %d %s", got.Code, got.Body.String())
 	}
+	bridge := map[string]string{"X-User-Id": "u1", "X-Organization-Id": "org-1", "Authorization": "Bearer " + os.Getenv("TELA_CALLBACK_TOKEN")}
+	for _, url := range []string{"/api/v1/projects/prj/tasks", "/api/v1/projects/prj/tasks/" + original.TaskID, "/internal/video/history"} {
+		identity := hdr
+		if url == "/internal/video/history" {
+			identity = bridge
+		}
+		if got := do(s, "GET", url, "", identity); got.Code != 200 || !strings.Contains(got.Body.String(), original.TaskID) {
+			t.Fatal(url, got.Code)
+		}
+		s.ProjectACL = denyTelaProject{}
+		if got := do(s, "GET", url, "", identity); strings.Contains(got.Body.String(), original.TaskID) {
+			t.Fatal("ACL bypass", url)
+		}
+		s.ProjectACL = allowProject{}
+	}
+	if do(s, "GET", "/internal/video/history", "", hdr).Code != 401 || do(s, "GET", "/api/v1/projects/other/tasks/"+original.TaskID, "", hdr).Code != 404 || do(s, "GET", "/api/v1/projects/prj/tasks?project_id=x", "", hdr).Code != 400 {
+		t.Fatal("scope mismatch")
+	}
 	// Direct detail without X-Project-Id succeeds for authorized caller and rejects wrong project_id.
 	if got := do(s, "GET", "/api/v1/tasks/"+original.TaskID, "", hdr); got.Code != 200 || !strings.Contains(got.Body.String(), original.TaskID) {
 		t.Fatalf("direct detail failed: %d %s", got.Code, got.Body.String())
@@ -208,6 +226,9 @@ func TestTelaAdmission(t *testing.T) {
 	}
 	if remove("failed") != 200 || len(s.Ledger.List("org-1", "prj")) != beforeCount-1 {
 		t.Fatal("list removal")
+	}
+	if do(s, "GET", "/api/v1/projects/other/tasks", "", hdr).Code != 403 || strings.Contains(do(s, "GET", "/internal/video/history", "", bridge).Body.String(), id) {
+		t.Fatal("hidden or cross-project leak")
 	}
 	// Hidden task is excluded from detail and media endpoints while retained in ledger for audit.
 	if got := do(s, "GET", "/api/v1/tasks/"+id, "", hdr); got.Code != 404 {

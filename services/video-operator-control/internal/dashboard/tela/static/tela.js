@@ -10,12 +10,13 @@ try {
   selectedProject = sessionStorage.getItem("tela.projectId") || "";
 } catch {}
 function taskIdFromHash() {
-  const m = (location.hash || "").match(/(?:^|#\/?)(?:apps\/tela\/)?tasks\/([^/?#]+)/);
-  return m ? decodeURIComponent(m[1]) : "";
+  const path = sdk?.navigation?.get?.()?.path ?? location.hash;
+  return /^(?:#?\/?)(?:apps\/tela\/)?tasks\/([\w-]+)(?:[?#].*)?$/.exec(path)?.[1] || "";
 }
 function withProject(path, skipProject = false) {
   if (skipProject || boundProjectId || !selectedProject) return path;
-  if (path === "projects" || path.startsWith("engine/")) return path;
+  if (!/^(?:tasks|materials)(?:\/|$)/.test(path)) return path;
+  if (sdk?.app?.request) return "projects/" + encodeURIComponent(selectedProject) + "/" + path;
   if (/(?:^|[?&])project_id=/.test(path)) return path;
   return path + (path.includes("?") ? "&" : "?") + "project_id=" + encodeURIComponent(selectedProject);
 }
@@ -986,6 +987,9 @@ async function refresh() {
     }
   } catch (e) {
     if (seq !== serial) return;
+    tasks = [];
+    gallery();
+    if (page === "task") go("works");
     recentState = "error";
     warn(e, "tasks");
   } finally {
@@ -1215,7 +1219,7 @@ function go(p) {
     for (const [node] of worksScroll) node.scrollTop = 0;
   }
   if (p === "works" && page === "task") {
-    if (taskIdFromHash()) {
+    if (!sdk?.navigation && taskIdFromHash()) {
       try {
         history.replaceState(null, "", returnHash && !returnHash.includes("/tasks/") ? returnHash : "#/apps/tela/works");
       } catch {}
@@ -1320,7 +1324,7 @@ let viewed;
 function openTask(t) {
   viewed = t;
   const targetHash = "#/apps/tela/tasks/" + encodeURIComponent(t.taskId);
-  if (location.hash !== targetHash) {
+  if (!sdk?.navigation && location.hash !== targetHash) {
     if (!taskIdFromHash()) returnHash = location.hash;
     try {
       history.replaceState(null, "", targetHash);
@@ -1463,52 +1467,67 @@ async function loadProjects() {
     if (boundProjectId) selectedProject = boundProjectId;
     syncProjectSelect();
     profile.projectRequired = !(boundProjectId || selectedProject);
-  } catch {
+  } catch (error) {
+    warn(error, "projects");
     boundProjectId = profile.boundProjectId || "";
     if (boundProjectId) selectedProject = boundProjectId;
     syncProjectSelect();
   }
 }
-$("projectFilter").onchange = () => {
-  if (boundProjectId) return;
-  selectedProject = $("projectFilter").value;
+let routeEpoch = 0;
+function selectProject(id) {
+  ++serial;
+  selectedProject = id;
+  tasks = [];
+  viewed = null;
+  profile.projectRequired = !id;
+  load(null, false);
+  clearFilters();
+  renderRecent();
   try {
-    if (selectedProject) sessionStorage.setItem("tela.projectId", selectedProject);
+    if (id) sessionStorage.setItem("tela.projectId", id);
     else sessionStorage.removeItem("tela.projectId");
   } catch {}
-  profile.projectRequired = !selectedProject;
-  check();
-  if (page === "task" && viewed && viewed.projectId !== selectedProject) go("works");
-  else refresh();
+  syncProjectSelect();
+}
+$("projectFilter").onchange = () => {
+  if (boundProjectId) return;
+  ++routeEpoch;
+  selectProject($("projectFilter").value);
+  go("works");
 };
+async function followRoute() {
+  const epoch = ++routeEpoch;
+  const directId = taskIdFromHash();
+  if (!directId) return go("works");
+  ++serial;
+  try {
+    // The caller's last selection must not override an authorized deep link.
+    const t = await api("tasks/" + encodeURIComponent(directId), undefined, "GET", true);
+    if (epoch !== routeEpoch) return;
+    if (!t?.projectId || t.taskId !== directId || (boundProjectId && boundProjectId !== t.projectId))
+      throw Error("任务不可用");
+    if (!availableProjects.some(p => p.projectId === t.projectId))
+      availableProjects.push({ projectId: t.projectId, name: t.projectId });
+    selectProject(t.projectId);
+    openTask(t);
+    refresh();
+  } catch (error) {
+    if (epoch !== routeEpoch) return;
+    go("works");
+    warn(error, "detail");
+  }
+}
 $("submit").disabled = true;
 (async () => {
   try {
     profile = await api("profile");
-    await loadProjects();
     load(null, false);
-    const directId = taskIdFromHash();
-    if (directId) {
-      try {
-        const directTask = await api("tasks/" + encodeURIComponent(directId), undefined, "GET", !boundProjectId);
-        if (!boundProjectId && directTask?.projectId) {
-          selectedProject = directTask.projectId;
-          if (!availableProjects.some((p) => p.projectId === selectedProject))
-            availableProjects.push({ projectId: selectedProject, name: selectedProject });
-          try { sessionStorage.setItem("tela.projectId", selectedProject); } catch {}
-          syncProjectSelect();
-          profile.projectRequired = false;
-          check();
-        }
-        openTask(directTask);
-        refresh();
-      } catch (e) {
-        go("works");
-        warn(e, "tasks");
-      }
-    } else {
-      go("works");
-    }
+    await loadProjects();
+    check();
+    const unsubscribe = sdk?.navigation?.subscribe?.(followRoute);
+    if (unsubscribe) window.addEventListener("pagehide", unsubscribe, {once:true});
+    await followRoute();
     if (!profile.capabilities?.available)
       warn("环境清单不可用，请检查引擎配置");
   } catch (e) {
