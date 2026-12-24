@@ -9,6 +9,12 @@ from .tasks import TaskConflict, TaskNotFound
 
 
 MESSAGES = {
+    "candidate_requires_review": "This project already has production records. Check the original shot before attaching a candidate.",
+    "candidate_source_mismatch": "The original task, project or media digest does not match the requested candidate.",
+    "candidate_digest_mismatch": "The archived file does not match the requested digest.",
+    "candidate_receipt_mismatch": "Check project.commit_status with the original operation ID before retrying.",
+    "candidate_media_unavailable": "The original video could not be verified. No candidate was selected.",
+    "project_revision_conflict": "Check the original commit status and reopen the current project revision.",
     "authorization_required": "Channel membership authorization has expired or is missing.",
     "workspace_binding_mismatch": "The authorized workspace does not match the channel binding.",
     "limits_unavailable": "The channel limit configuration is unavailable.",

@@ -1,0 +1,188 @@
+"""Exercise Studio's actual task, raw video and artifact chunk handlers offline."""
+import base64
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import httpx
+import pytest
+from starlette.applications import Starlette
+from starlette.testclient import TestClient
+
+from app import h3_history, operator_forward, server, video_candidate
+from app.artifact_output import uuid7
+from app.artifacts import ArtifactStore
+from app.dashboard import Dashboard
+from app.delivery import CALLER
+from app.executor import VideoExecutor
+from app.tasks import TaskStore, TaskNotFound
+
+
+@pytest.fixture
+def shared(tmp_path, monkeypatch):
+    actor = dict(user_id=uuid7(), organization_id=uuid7())
+    pid, rev, task = uuid7(), uuid7(), "vec-20261224060000-0001"
+    files = ArtifactStore(tmp_path)
+    asset = files.create_from_chunks(project_id=pid, operation="videoh3.generation",
+                                     filename="clip.mp4", media_type="video/mp4", chunks=[b"original"])
+    row = dict(userId=uuid7(), organizationId=actor["organization_id"], projectId=pid, taskId=task,
+               appId="video-engine-cluster", tool="videoh3.generate", status="succeeded",
+               route="h3-fasth3", outputArtifactId=asset.artifact_id, paramsDigest="private",
+               createdAt="2026-12-24T06:00:00Z", updatedAt="2026-12-24T06:01:00Z",
+               params={"prompt": "private", "references": {"images": [{"artifact_id": "private"}]}},
+               stageOutputs={"media": {"width": 1344, "prompt": "private"}})
+    manifest = dict(project_id=pid, category="creative_video", files=[], selections=[], domain_documents=[],
+                    run_refs=[dict(service_id="video", run_id=task)])
+    head = dict(project_id=pid, revision_id=rev, head_revision_id=rev, manifest=manifest, can_write=True)
+    env = dict(VIDEO_PROJECT_SERVICE_URL="https://projects.invalid", VIDEO_PROJECT_SERVICE_TOKEN="test",
+               VIDEO_ENGINE_CLUSTER_MCP_URL="https://engine.invalid/mcp", VIDEO_MCP_BEARER_TOKEN="unit")
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    state = SimpleNamespace(row=row, actor=actor, head=head, project=pid, task=task, allowed=True, asset=asset,
+                            commit=Mock(), revision=rev)
+    def dispatch(req):
+        assert req.headers["X-User-Id"] == actor["user_id"]
+        assert req.headers["X-Organization-Id"] == actor["organization_id"]
+        if req.url.host == "engine.invalid":
+            assert req.method == "GET"
+            return httpx.Response(200, json=row if req.url.path.endswith(task) else {"items": [row]})
+        if req.url.path.endswith("/video_candidate"):
+            return state.commit(json.loads(req.content))
+        assert req.url.path == "/internal/v1/project/open"
+        assert json.loads(req.content)["project_id"] == pid
+        return httpx.Response(200 if state.allowed else 403, json=head)
+
+    token = CALLER.set(actor)
+    try:
+        with httpx.Client(transport=httpx.MockTransport(dispatch)) as client:
+            monkeypatch.setattr(operator_forward, "_client", client)
+            executor = VideoExecutor(files, TaskStore(tmp_path), client)
+            state.executor = executor
+            state.api = Dashboard(executor)
+            monkeypatch.setattr(server, "executor", executor)
+            monkeypatch.setattr(server, "_active_tasks", lambda: executor.tasks)
+            state.get = lambda: h3_history.get(executor.tasks, task, read_client=client)
+            yield state
+    finally:
+        CALLER.reset(token)
+
+
+def test_read_original_and_recheck_each_chunk(shared):
+    s = shared
+    record = s.get()
+    assert record.authority["user_id"] == s.row["userId"]
+    assert "private" not in record.model_dump_json()
+    assert server.video_list(project_id=s.project).structured_content["total"] == 1
+    assert server.video_list().structured_content["total"] == 0
+    assert not h3_history.records(task_id=s.task)
+    paths = [f"/api/tasks/{s.task}", f"/api/tasks/{s.task}/video-chunk/0",
+             f"/api/artifacts/{s.asset.artifact_id}/chunk/0"]
+    app = Starlette(routes=s.api.routes())
+    app.add_middleware(server.BearerAuthMiddleware)
+    headers = {"Authorization": "Bearer unit", "X-Organization-Id": s.actor["organization_id"],
+               "X-User-Id": s.actor["user_id"]}
+    with TestClient(app, headers=headers) as client:
+        detail = client.get(paths[0])
+        assert detail.status_code == 200 and detail.json()["references"] == []
+        assert detail.json()["prompt"] == "" and "private" not in detail.text
+        assert not detail.json()["can_mark_rating"]
+        for path in paths[1:]:
+            chunk = client.get(path)
+            assert "no-store" in chunk.headers["cache-control"]
+            assert base64.b64decode(chunk.json()["data_b64"]) == b"original"
+        cache = s.executor.artifacts.root / "previews"
+        cache.mkdir(exist_ok=True)
+        (cache / (s.asset.sha256 + ".jpg")).write_bytes(bytes.fromhex("ffd8ffe00001ffd9"))
+        preview = f"/api/tasks/{s.task}/thumbnail-json"
+        assert "no-store" in client.get(preview).headers["cache-control"]
+        paths.append(preview)
+        s.allowed = False
+        for path in paths:
+            assert client.get(path).status_code in (403, 404)
+    with pytest.raises(TaskNotFound):
+        h3_history.get(s.executor.tasks, s.task)
+
+
+@pytest.mark.parametrize("change", [
+    {"organizationId": "different"}, {"hidden": True}, {"userId": ""}, {"status": "failed"},
+    {"tool": "videoh3.depth"}, {"taskId": "vec-20261224060000-0002"}, {"outputArtifactId": ""},
+])
+def test_wrong_source_hidden_or_incomplete(shared, change):
+    shared.row.update(change)
+    with pytest.raises(TaskNotFound):
+        shared.get()
+
+
+def test_must_be_current_link_and_project(shared, monkeypatch):
+    s = shared
+    for field, value in [("category", "personal"), ("project_id", uuid7()), ("run_refs", []),
+                         ("run_refs", [{"run_id": s.task, "service_id": "image"}])]:
+        original = s.head["manifest"][field]
+        s.head["manifest"][field] = value
+        with pytest.raises(TaskNotFound):
+            s.get()
+        s.head["manifest"][field] = original
+    s.head["head_revision_id"] = uuid7()
+    with pytest.raises(TaskNotFound):
+        s.get()
+    s.head["head_revision_id"] = s.revision
+    monkeypatch.delenv("VIDEO_PROJECT_SERVICE_TOKEN")
+    with pytest.raises(TaskNotFound):
+        s.get()
+
+
+def test_collect_fixed_output_only(shared, monkeypatch):
+    s = shared
+    sha = s.asset.sha256
+    ref = {key: uuid7() for key in ("store_id", "artifact_id", "version_id")}
+    operation = uuid7()
+    result = dict(task_id=s.task, project_id=s.project, status="succeeded", route="h3-fasth3",
+                  output_sha256=sha, artifact_id=s.asset.artifact_id, output_artifact_id=s.asset.artifact_id,
+                  media={"sha256": sha, "frames": 243, "width": 1344, "height": 768})
+    monkeypatch.setattr(operator_forward, "status", Mock(return_value=result))
+    archive = Mock(return_value={"media": ref, "sha256": sha})
+    monkeypatch.setattr(video_candidate.film_archive, "archive", archive)
+    def collect():
+        return video_candidate.collect(s.executor, s.project, s.revision, operation, s.task,
+                                       sha, "advertisement", lambda _: False)
+    def commit(data):
+        assert data["expected_revision_id"] == s.revision and data["operation_id"] == operation
+        assert data["sha256"] == sha and data["frames"] == 243
+        doc = dict(s.head["manifest"], domain_documents=[{"document_type": "project-content"}],
+                   files=[dict(file_id=uuid7(), role="video", path=f"Candidates/{s.task}.mp4", content_ref=ref)])
+        return httpx.Response(200, json={"revision_id": uuid7(), "manifest": doc, "project_id": s.project})
+    s.commit.side_effect = commit
+    s.head["can_write"] = False
+    with pytest.raises(PermissionError):
+        collect()
+    s.head["can_write"] = True
+    result["output_sha256"] = "a"*64
+    with pytest.raises(ValueError):
+        collect()
+    archive.assert_not_called()
+    s.commit.assert_not_called()
+    result["output_sha256"] = sha
+    assert collect()["status"] == "candidate"
+    assert archive.call_args.args[2]["write_id"] == operation
+    s.head["revision_id"] = s.head["head_revision_id"] = uuid7()
+    with pytest.raises(ValueError):
+        collect()
+    archive.assert_called_once()
+    s.commit.assert_called_once()
+    assert any(t["name"] == "video.archive_candidate" for t in server.registry.tools)
+
+
+def test_archive_rejects_changed_bytes_before_upload(shared, monkeypatch):
+    s = shared
+    archive = video_candidate.film_archive
+    upload = Mock()
+    monkeypatch.setattr(archive, "upload", upload)
+    job = {"project": s.project, "task": s.task, "write_id": uuid7(), "expected_sha256": "0" * 64}
+    result = {"artifact_id": s.asset.artifact_id, "output_artifact_id": s.asset.artifact_id}
+    with pytest.raises(ValueError, match="film_media_mismatch"):
+        archive.archive(s.executor.artifacts, s.actor, job, result)
+    job["expected_sha256"] = s.asset.sha256
+    s.executor.artifacts.content_path(s.asset).write_bytes(b"modified")
+    with pytest.raises(ValueError, match="film_media_hash"):
+        archive.archive(s.executor.artifacts, s.actor, job, result)
+    upload.assert_not_called()

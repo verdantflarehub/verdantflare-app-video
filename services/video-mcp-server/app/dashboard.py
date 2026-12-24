@@ -416,6 +416,11 @@ def public_admission_reconciliation(record):
     return {k: raw[k] for k in allowed if k in raw}
 
 
+def _shared_result(record: TaskRecord | None) -> bool:
+    return bool(record and record.video_task_id.startswith("vec-") and record.authority
+                and record.authority.get("user_id") != (CALLER.get() or {}).get("user_id"))
+
+
 def public_task(record, store=None, ratings_store=None, catalog=None, *, naming=None, ui_fields=None):
     record = TaskStore.with_timing(record)
     model = record.request.get("model")
@@ -434,6 +439,8 @@ def public_task(record, store=None, ratings_store=None, catalog=None, *, naming=
         naming = titles.project(store, record) if store is not None else {'title': titles.fallback(record), 'title_source': 'fallback', 'title_revision': 0, 'title_updated_at': None}
     if ui_fields is None:
         ui_fields = store.record_ui_fields(record, ratings_store, can_write=True) if store is not None else {"content_rating": "unrated", "can_clear_rating": False, "can_mark_rating": True}
+    if _shared_result(record):
+        ui_fields = {"content_rating": ui_fields.get("content_rating"), "can_clear_rating": False, "can_mark_rating": False}
     sanitized_delivery = (
         {k: v for k, v in record.delivery.items() if not str(k).startswith("_")}
         if isinstance(record.delivery, dict)
@@ -932,7 +939,9 @@ class Dashboard:
         query = params_override if params_override is not None else request.query_params
         page = max(1, int(query.get("page", "1")))
         size = max(1, min(100, int(query.get("page_size", "24"))))
-        records = h3_history.merge(self.records(tasks_store), best_effort=True)
+        scope = query.get("project_id")
+        records = h3_history.merge(self.records(tasks_store), "" if scope == "all" else scope or "",
+                                   best_effort=True, read_client=self.executor.client)
 
         # Single bulk SQLite read for all content ratings instead of N*K per-record queries.
         by_version, by_task = ratings_store.load_all_ratings()
@@ -1065,7 +1074,7 @@ class Dashboard:
         caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
         if caller_org:
             all_records = self._filter_authorized_records(
-                h3_history.merge(self.records(tasks_store), project_id, best_effort=True))
+                h3_history.merge(self.records(tasks_store), project_id, best_effort=True, read_client=self.executor.client))
             by_version, by_task = ratings_store.load_all_ratings()
             filtered_recs: list[TaskRecord] = []
             for rec in all_records:
@@ -1126,7 +1135,7 @@ class Dashboard:
         caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
         if caller_org:
             authorized = self._filter_authorized_records(
-                h3_history.merge(self.records(tasks_store), project_id, best_effort=True))
+                h3_history.merge(self.records(tasks_store), project_id, best_effort=True, read_client=self.executor.client))
             by_version, by_task = ratings_store.load_all_ratings()
             by_status: dict[str, int] = {}
             total_count = 0
@@ -1163,7 +1172,7 @@ class Dashboard:
     def detail(self, task_id, request=None):
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers) if request is not None else False
-        record = h3_history.get(tasks_store, task_id)
+        record = h3_history.get(tasks_store, task_id, read_client=self.executor.client)
         if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)
@@ -1172,7 +1181,8 @@ class Dashboard:
         if order_payload is not None:
             value["order"] = order_payload
         value["task_id"] = record.video_task_id
-        value.update(tasks_store.record_ui_fields(record, ratings_store, can_write=True))
+        if not _shared_result(record):
+            value.update(tasks_store.record_ui_fields(record, ratings_store, can_write=True))
         value["runtime_version"] = record.runtime_version or self.executor.runtime_version
         value["references"] = []
         references = record.request.get("references") or {}
@@ -1229,7 +1239,7 @@ class Dashboard:
     ) -> tuple[Path | None, str, dict[str, str], JSONResponse | None]:
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers) if request is not None else False
-        record = h3_history.get(tasks_store, task_id)
+        record = h3_history.get(tasks_store, task_id, read_client=self.executor.client)
         if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)
@@ -1284,7 +1294,7 @@ class Dashboard:
         output = directory / f"{digest}.jpg"
         etag = f'"{digest}-v1"'
         cache_headers = {
-            "Cache-Control": "private, max-age=2592000, immutable",
+            "Cache-Control": "private, no-store" if _shared_result(record) else "private, max-age=2592000, immutable",
             "ETag": etag,
         }
         if _is_valid_jpeg(output):
@@ -1335,7 +1345,7 @@ class Dashboard:
         return FileResponse(output, media_type="image/jpeg", headers=cache_headers)
 
     def thumbnail_json(self, task_id: str, request: Request) -> JSONResponse:
-        output, etag, _, err = self._resolve_thumbnail_file(
+        output, etag, cache_headers, err = self._resolve_thumbnail_file(
             task_id, request, always_include_code=True
         )
         if err is not None:
@@ -1350,7 +1360,7 @@ class Dashboard:
                 "size": len(raw),
                 "data_b64": base64.b64encode(raw).decode("ascii"),
             },
-            headers={"Cache-Control": "private, max-age=300"},
+            headers={"Cache-Control": "private, no-store" if "no-store" in cache_headers["Cache-Control"] else "private, max-age=300"},
         )
 
     @staticmethod
@@ -1368,7 +1378,7 @@ class Dashboard:
     def video_chunk_json(self, task_id: str, chunk_index: int, request: Request) -> JSONResponse:
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers)
-        record = h3_history.get(tasks_store, task_id)
+        record = h3_history.get(tasks_store, task_id, read_client=self.executor.client)
         if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)
@@ -1410,14 +1420,15 @@ class Dashboard:
                 "total_chunks": total_chunks,
                 "data_b64": base64.b64encode(chunk_bytes).decode("ascii"),
             },
-            headers={"Cache-Control": "private, max-age=300"},
+            headers={"Cache-Control": "private, no-store" if _shared_result(record) else "private, max-age=300"},
         )
 
     def _find_owning_task_for_artifact(self, tasks_store: TaskStore, artifact_id: str) -> TaskRecord | None:
         direct = tasks_store.find_by_artifact_or_task(artifact_id)
         if direct is not None:
             return direct
-        for rec in h3_history.merge(self.records(tasks_store), best_effort=True):
+        for rec in h3_history.merge(self.records(tasks_store), best_effort=True,
+                                    read_client=self.executor.client, output_id=artifact_id):
             if artifact_id == rec.artifact_id:
                 return rec
             req = rec.request or {}
@@ -1478,7 +1489,7 @@ class Dashboard:
                 "total_chunks": total_chunks,
                 "data_b64": base64.b64encode(chunk_bytes).decode("ascii"),
             },
-            headers={"Cache-Control": "private, max-age=300"},
+            headers={"Cache-Control": "private, no-store" if _shared_result(owner) else "private, max-age=300"},
         )
 
     def prewarm_thumbnail(self, task_id: str, request: Request | None = None) -> None:

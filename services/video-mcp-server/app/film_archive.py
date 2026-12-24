@@ -57,7 +57,8 @@ def archive(store, actor, job, result):
         raise ValueError("film_result_identity")
     asset = store.get(aid, job["project"])
     path = store.content_path(asset)
-    if (asset.project_id != job["project"] or asset.artifact_id != aid or asset.media_type != "video/mp4"
+    if (asset.sha256 != job.get("expected_sha256", asset.sha256)
+            or asset.project_id != job["project"] or asset.artifact_id != aid or asset.media_type != "video/mp4"
             or asset.operation != "videoh3.generation" or not path.is_file() or path.is_symlink()
             or not 0 < asset.size == path.stat().st_size <= 1024**3):
         raise ValueError("film_media_mismatch")

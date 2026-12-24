@@ -1332,6 +1332,19 @@ def artifact_import(project_id: str, source_url: str, filename: str, expected_sh
                     "download_path": artifacts.download_path(record.artifact_id)})
 
 
+@mcp.tool(name="video.archive_candidate")
+@tool_errors
+def video_archive_candidate(project_id: str, expected_revision_id: str, operation_id: str, task_id: str,
+                            expected_sha256: str,
+                            direction: Literal["promo", "advertisement", "brand_film", "music_video"]) -> types.CallToolResult:
+    """Explicitly archive one verified H3 result in its original, unstructured creative video project.
+    Requires write access, UUIDv7 operation_id and confirmed direction. Never selects, approves or regenerates.
+    If the response is lost use project.commit_status with operation_id as commit_id before retrying."""
+    from .video_candidate import collect
+    return _result(collect(executor, project_id, expected_revision_id, operation_id, task_id,
+                           expected_sha256, direction, _is_task_nsfw))
+
+
 @mcp.tool(name="video.production_shoot")
 @tool_errors
 def video_production_shoot(project_id: str, attempt: str, input_digest: str, action: str,
@@ -1716,7 +1729,7 @@ def video_list(
         status=status, limit=None, offset=0, include_nsfw=False, ratings_store=r_store)
     if (view == "tasks" and service in {None, "h3-fasth3", "h3-singularity"}
             and route in {None, "h3-fasth3", "h3-singularity"}):
-        candidates = h3_history.merge(candidates, project_id)
+        candidates = h3_history.merge(candidates, project_id, read_client=executor.client)
         candidates = [item for item in candidates if not item.video_task_id.startswith("vec-") or (
             (not status or status == item.status) and (not service or service == item.service)
             and (not route or route == item.runtime_route) and not t_store.is_record_nsfw(item, r_store))]
@@ -1898,7 +1911,7 @@ def video_title_update(video_task_id: str, title: str, expected_title_revision: 
         return types.CallToolResult(isError=True, content=[types.TextContent(type='text', text='title_conflict: read the latest task before editing')])
 
 
-for _name in ('video.production_shoot', 'video.shot_preview', 'video.shot_generate', 'video.title_update', 'video.list', 'video.rate_content', 'video.cancel'):
+for _name in ('video.archive_candidate', 'video.production_shoot', 'video.shot_preview', 'video.shot_generate', 'video.title_update', 'video.list', 'video.rate_content', 'video.cancel'):
     _registered_tool = mcp._tool_manager.get_tool(_name)
     VIDEO_TOOLS_SCHEMA.append({'name': _name, 'description': _registered_tool.description,
                                'inputSchema': _registered_tool.parameters})

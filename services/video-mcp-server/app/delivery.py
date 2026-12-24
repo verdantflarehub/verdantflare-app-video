@@ -83,6 +83,25 @@ def normalize_regenerate_postprocess(value):
 
 
 def authorize(client, project_id, authority=None, *, require_write=True):
+    actor, _ = _open_project(client, project_id, authority, require_write=require_write)
+    return actor
+
+
+def project_head(client, project_id, *, require_write=False):
+    """Resolve current membership and the exact manifest in a single Project read."""
+    actor, response = _open_project(client, project_id, None, require_write=require_write)
+    data = response.json()
+    manifest = data.get("manifest") if isinstance(data, dict) else None
+    if (not isinstance(manifest, dict) or data.get("project_id") != project_id
+            or manifest.get("project_id") != project_id or manifest.get("category") != "creative_video"
+            or not data.get("revision_id") or data["revision_id"] != data.get("head_revision_id")
+            or not isinstance(manifest.get("run_refs"), list)
+            or (require_write and data.get("can_write") is not True)):
+        raise PermissionError("project head unavailable")
+    return actor, data
+
+
+def _open_project(client, project_id, authority, *, require_write):
     actor = authority if authority is not None else CALLER.get()
     if not actor or not all(actor.get(k) for k in ('user_id', 'organization_id')):
         raise ValueError('verified Studio identity required')
@@ -107,7 +126,7 @@ def authorize(client, project_id, authority=None, *, require_write=True):
         response.raise_for_status()
     except httpx.HTTPError as exc:
         raise ExecutionError('project authorization temporarily unavailable') from exc
-    return dict(actor)
+    return dict(actor), response
 
 
 def _to_epoch(value) -> float | None:
