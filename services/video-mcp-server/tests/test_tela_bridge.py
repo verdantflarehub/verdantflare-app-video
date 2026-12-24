@@ -92,13 +92,13 @@ def test_tela_status_and_list_forwarding(monkeypatch, tmp_path):
     operator_forward.set_client(mock_client)
     token = server.CALLER.set({"user_id": "u1", "organization_id": "org-1"})
     try:
-        st = server.video_status(task_id="tela-20261223134529-0029").structuredContent
+        st = server.video_status(task_id="tela-20261223134529-0029").structured_content
         assert st["task_id"] == "tela-20261223134529-0029"
         assert st["project_id"] == "prj-dance"
         assert st["operator_app_id"] == "tela"
         assert st["tela_task_path"] == "#/apps/tela/tasks/tela-20261223134529-0029"
 
-        listed = server.video_list(project_id="prj-dance", view="tasks").structuredContent
+        listed = server.video_list(project_id="prj-dance", view="tasks").structured_content
         tela_rows = [row for row in listed["tasks"] if row["task_id"] == "tela-20261223134529-0029"]
         assert len(tela_rows) == 1
         assert tela_rows[0]["service"] == "tela"
@@ -107,7 +107,7 @@ def test_tela_status_and_list_forwarding(monkeypatch, tmp_path):
         assert all(row["task_id"] != "tela-hidden" for row in listed["tasks"])
 
         # Orders view stays separate and does not fabricate duplicate orders for Tela samples.
-        orders = server.video_list(project_id="prj-dance", view="orders").structuredContent
+        orders = server.video_list(project_id="prj-dance", view="orders").structured_content
         assert all(o.get("task_id") != "tela-20261223134529-0029" for o in orders["orders"])
     finally:
         server.CALLER.reset(token)

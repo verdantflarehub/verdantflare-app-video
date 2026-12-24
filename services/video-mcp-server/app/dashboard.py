@@ -32,7 +32,7 @@ from .executor import ExecutionError
 from .resources import Resources
 from .tasks import TaskConflict, TaskNotFound, TaskRecord, TaskStore, is_generation_order_retained
 from .collection import public_collection
-from . import __version__, h3_history, titles
+from . import __version__, h3_history, tela_history, titles
 from .project_labels import project_options
 
 _PACKAGE_FRONTEND = Path(__file__).parent.parent / "frontend"
@@ -304,7 +304,7 @@ def _is_cleanup_unknown_record(
 
 def task_channel(record):
     route = record.request.get("route") or record.runtime_route or record.service
-    local = {"h3", "h3-sol", "h3-vdn", "h3-fasth3", "h3-singularity", "minimax-h3-sol-ref2va",
+    local = {"tela", "h3", "h3-sol", "h3-vdn", "h3-fasth3", "h3-singularity", "minimax-h3-sol-ref2va",
              "h3-character-swap", "h3-regenerate-2k", "h3-latent-upscale", "sr", "interpolate", "regenerate_2k", "character_swap", "lipsync", "depth", "world_reconstruct", "route_a_worldmirror2", "comfyui", "local"}
     return "local" if route in local else route or "unknown"
 
@@ -316,6 +316,10 @@ def channel_label(channel):
 
 def task_presentation(record, catalog=None):
     """UI labels only: keep provider identifiers and stored requests unchanged."""
+    if record.service == "tela":
+        return {"is_generation": True, "channel_id": "local", "channel_label": "本地",
+                "channel_icon": "local", "model_label": "MiniMax H3 · Tela",
+                "generation_code": record.request.get("mode"), "generation_label": "Tela 视频"}
     if record.service == "world_reconstruct":
         return {"is_generation": True, "channel_id": "local", "channel_label": "本地",
                 "channel_icon": "local", "model_label": "WorldMirror 2.0",
@@ -353,7 +357,7 @@ def task_presentation(record, catalog=None):
             "generation_code": "VSR2VA",
             "generation_label": "超分音视频：潜空间超分与音视频同步重生成（Video Super-Resolution to Video-Audio）",
         }
-    local = {"h3", "h3-sol", "h3-vdn", "h3-fasth3", "h3-singularity"}
+    local = {"tela", "h3", "h3-sol", "h3-vdn", "h3-fasth3", "h3-singularity"}
     generating = record.service in local | {"comfyui", "fal", "grok", "google", "google-flow", "higgsfield", "apimart", "jimeng"}
     route = record.request.get("route") or record.runtime_route or record.service
     channel = task_channel(record)
@@ -417,6 +421,8 @@ def public_admission_reconciliation(record):
 
 
 def _shared_result(record: TaskRecord | None) -> bool:
+    if record and record.service == "tela":
+        return True
     return bool(record and record.video_task_id.startswith("vec-") and record.authority
                 and record.authority.get("user_id") != (CALLER.get() or {}).get("user_id"))
 
@@ -940,8 +946,8 @@ class Dashboard:
         page = max(1, int(query.get("page", "1")))
         size = max(1, min(100, int(query.get("page_size", "24"))))
         scope = query.get("project_id")
-        records = h3_history.merge(self.records(tasks_store), "" if scope == "all" else scope or "",
-                                   best_effort=True, read_client=self.executor.client)
+        records = tela_history.merge(self.records(tasks_store), "" if scope == "all" else scope or "",
+                                     read_client=self.executor.client)
 
         # Single bulk SQLite read for all content ratings instead of N*K per-record queries.
         by_version, by_task = ratings_store.load_all_ratings()
@@ -996,7 +1002,7 @@ class Dashboard:
         for r in filtered:
             if r.status in counts:
                 counts[r.status] += 1
-            if r.status == "failed" and not is_generation_order_retained(r):
+            if r.status == "failed" and r.service != "tela" and not is_generation_order_retained(r):
                 counts["cleanable_failed"] += 1
             if _is_cleanup_unknown_record(r, now=now):
                 counts["unknown"] += 1
@@ -1074,7 +1080,7 @@ class Dashboard:
         caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
         if caller_org:
             all_records = self._filter_authorized_records(
-                h3_history.merge(self.records(tasks_store), project_id, best_effort=True, read_client=self.executor.client))
+                tela_history.merge(self.records(tasks_store), project_id, read_client=self.executor.client))
             by_version, by_task = ratings_store.load_all_ratings()
             filtered_recs: list[TaskRecord] = []
             for rec in all_records:
@@ -1135,7 +1141,7 @@ class Dashboard:
         caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
         if caller_org:
             authorized = self._filter_authorized_records(
-                h3_history.merge(self.records(tasks_store), project_id, best_effort=True, read_client=self.executor.client))
+                tela_history.merge(self.records(tasks_store), project_id, read_client=self.executor.client))
             by_version, by_task = ratings_store.load_all_ratings()
             by_status: dict[str, int] = {}
             total_count = 0
@@ -1172,7 +1178,7 @@ class Dashboard:
     def detail(self, task_id, request=None):
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers) if request is not None else False
-        record = h3_history.get(tasks_store, task_id, read_client=self.executor.client)
+        record = tela_history.get(tasks_store, task_id, read_client=self.executor.client)
         if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)
@@ -1239,7 +1245,7 @@ class Dashboard:
     ) -> tuple[Path | None, str, dict[str, str], JSONResponse | None]:
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers) if request is not None else False
-        record = h3_history.get(tasks_store, task_id, read_client=self.executor.client)
+        record = tela_history.get(tasks_store, task_id, read_client=self.executor.client)
         if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)
@@ -1378,7 +1384,7 @@ class Dashboard:
     def video_chunk_json(self, task_id: str, chunk_index: int, request: Request) -> JSONResponse:
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers)
-        record = h3_history.get(tasks_store, task_id, read_client=self.executor.client)
+        record = tela_history.get(tasks_store, task_id, read_client=self.executor.client)
         if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)

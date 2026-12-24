@@ -1,0 +1,88 @@
+"""Read-only projection of authorized Tela tasks for the Video dashboard."""
+import os
+import re
+
+import httpx
+
+from . import h3_history, operator_forward as op
+from .delivery import CALLER
+from .tasks import TaskNotFound, TaskRecord
+
+_ID = re.compile(r"tela-[0-9]{14}-[0-9]{4,}")
+
+
+def _project(row, org, project, task_id):
+    if not isinstance(row, dict) or row.get("organizationId") != org or row.get("hidden"):
+        return None
+    tid, pid = row.get("taskId"), row.get("projectId")
+    if not isinstance(tid, str) or not _ID.fullmatch(tid) or (task_id and tid != task_id):
+        return None
+    if not isinstance(pid, str) or not pid or (project and project != pid):
+        return None
+    if row.get("appId") != "tela" or row.get("tool") != "tela.render":
+        return None
+    params = row.get("params") or {}
+    status = row["status"]
+    artifact = row.get("outputArtifactId") if status == "succeeded" else None
+    if status == "succeeded" and (not isinstance(artifact, str) or not re.fullmatch(r"art_[0-9a-f]{32}", artifact)):
+        return None
+    request = {"model": "MiniMax H3 · Tela", "route": "tela", "mode": params.get("mode"),
+               "prompt": params.get("prompt"), "duration_seconds": params.get("seconds"), "seed": None}
+    media = {key: params[key] for key in ("width", "height") if params.get(key)}
+    return TaskRecord(
+        service="tela", video_task_id=tid, runtime_task_id=tid, runtime_route="tela",
+        project_id=pid, status=status, request=request, media=media, artifact_id=artifact,
+        authority={"organization_id": org, "user_id": row["userId"]},
+        idempotency_key="", input_digest="", created_at=row["createdAt"], updated_at=row["updatedAt"],
+        completed_at=row["updatedAt"] if status in ("succeeded", "failed", "cancelled") else None,
+    )
+
+
+def _read(project="", task_id=""):
+    caller = CALLER.get() or {}
+    user, org = caller.get("user_id"), caller.get("organization_id")
+    token = os.environ.get("TELA_CALLBACK_TOKEN")
+    if not user or not org or not token or (task_id and not _ID.fullmatch(task_id)):
+        return []
+    headers = {"X-User-Id": user, "X-Organization-Id": org, "X-Project-Id": project or ""}
+    if task_id:
+        path = "/api/v1/tasks/" + task_id
+    else:
+        path = "/internal/video/history"
+        headers["Authorization"] = "Bearer " + token
+    client = op._client or httpx.Client(timeout=6, trust_env=False)
+    try:
+        response = client.get(op._tela_api_url(path), headers=headers, follow_redirects=False)
+        if response.status_code in (403, 404):
+            return []
+        response.raise_for_status()
+        data = response.json()
+        items = [data] if task_id else data["items"]
+        return [r for item in items if (r := _project(item, org, project, task_id))]
+    except (httpx.HTTPError, KeyError, TypeError, AttributeError, ValueError) as exc:
+        raise RuntimeError("tela_history_unavailable") from exc
+    finally:
+        if op._client is None:
+            client.close()
+
+
+def get(store, task_id, *, read_client):
+    if not task_id.startswith("tela-"):
+        return h3_history.get(store, task_id, read_client=read_client)
+    rows = _read(task_id=task_id)
+    if not rows:
+        raise TaskNotFound("not_found")
+    return rows[0]
+
+
+def merge(local, project="", *, read_client):
+    records = h3_history.merge(local, project, best_effort=True, read_client=read_client)
+    try:
+        remote = _read(project)
+    except RuntimeError:
+        # A stopped operator must not hide other providers' tasks.
+        return records
+    if not remote:
+        return records
+    unique = {r.video_task_id: r for r in [*records, *remote]}
+    return sorted(unique.values(), key=lambda r: (r.created_at, r.video_task_id), reverse=True)

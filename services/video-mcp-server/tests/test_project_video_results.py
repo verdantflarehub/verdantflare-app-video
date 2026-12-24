@@ -48,6 +48,8 @@ def shared(tmp_path, monkeypatch):
             return httpx.Response(200, json=row if req.url.path.endswith(task) else {"items": [row]})
         if req.url.path.endswith("/video_candidate"):
             return state.commit(json.loads(req.content))
+        if req.url.path == "/internal/v1/project/list":
+            return httpx.Response(200, json={"items": [{"project_id": pid, "name": "Dance"}]})
         assert req.url.path == "/internal/v1/project/open"
         assert json.loads(req.content)["project_id"] == pid
         return httpx.Response(200 if state.allowed else 403, json=head)
@@ -186,3 +188,53 @@ def test_archive_rejects_changed_bytes_before_upload(shared, monkeypatch):
     with pytest.raises(ValueError, match="film_media_hash"):
         archive.archive(s.executor.artifacts, s.actor, job, result)
     upload.assert_not_called()
+
+
+def test_tela_dashboard_search_detail_and_media(shared, monkeypatch):
+    s = shared
+    tid = "tela-20261223134529-0029"
+    row = {**s.row, "taskId": tid, "appId": "tela", "tool": "tela.render",
+           "params": {"mode": "T2VA", "prompt": "dance", "source": "private"}}
+    monkeypatch.setenv("TELA_CALLBACK_TOKEN", "bridge")
+    monkeypatch.setenv("TELA_OPERATOR_MCP_URL", "https://tela.invalid/mcp")
+    original = operator_forward._client
+
+    def dispatch(req):
+        if req.url.host != "tela.invalid":
+            return original.send(req)
+        assert req.headers["X-Organization-Id"] == s.actor["organization_id"]
+        assert req.headers["X-User-Id"] == s.actor["user_id"]
+        if req.url.path == "/internal/video/history":
+            assert req.headers["Authorization"] == "Bearer bridge"
+            return httpx.Response(200, json={"items": [row, row]})
+        assert req.url.path == "/api/v1/tasks/" + tid
+        return httpx.Response(200 if s.allowed else 403, json=row)
+
+    app = Starlette(routes=s.api.routes())
+    app.add_middleware(server.BearerAuthMiddleware)
+    headers = {"Authorization": "Bearer unit", "X-Organization-Id": s.actor["organization_id"],
+               "X-User-Id": s.actor["user_id"]}
+    with httpx.Client(transport=httpx.MockTransport(dispatch)) as remote, TestClient(app, headers=headers) as client:
+        monkeypatch.setattr(operator_forward, "_client", remote)
+        query = "/api/dashboard/query"
+        for scope in ("all", s.project):
+            page = client.post(query, json={"q": tid, "project_id": scope}).json()
+            assert "total" in page, page
+            assert page["total"] == 1 and page["tasks"][0]["task_id"] == tid
+            assert "order" not in page["tasks"][0]
+        assert client.post(query, json={"q": tid, "status": "orders"}).json()["total"] == 0
+        path = "/api/tasks/" + tid
+        detail = client.get(path)
+        assert detail.status_code == 200 and "private" not in detail.text
+        assert not detail.json()["can_mark_rating"]
+        assert detail.json()["artifact"]["sha256"] == s.asset.sha256
+        chunk = client.get(path + "/video-chunk/0")
+        assert "no-store" in chunk.headers["cache-control"]
+        assert base64.b64decode(chunk.json()["data_b64"]) == b"original"
+        for change in [{"hidden": True}, {"organizationId": "wrong"}, {"taskId": tid+"1"}]:
+            with monkeypatch.context() as patch:
+                for key, value in change.items():
+                    patch.setitem(row, key, value)
+                assert client.get(path).status_code == 404
+        s.allowed = False
+        assert client.get(path + "/video-chunk/0").status_code in (403, 404)
