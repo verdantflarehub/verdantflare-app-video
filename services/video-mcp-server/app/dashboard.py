@@ -947,7 +947,7 @@ class Dashboard:
         size = max(1, min(100, int(query.get("page_size", "24"))))
         scope = query.get("project_id")
         records = tela_history.merge(self.records(tasks_store), "" if scope == "all" else scope or "",
-                                     read_client=self.executor.client)
+                                     read_client=self.executor.client, search=query.get("q"))
 
         # Single bulk SQLite read for all content ratings instead of N*K per-record queries.
         by_version, by_task = ratings_store.load_all_ratings()

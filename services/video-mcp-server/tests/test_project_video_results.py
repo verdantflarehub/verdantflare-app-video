@@ -207,6 +207,9 @@ def test_tela_dashboard_search_detail_and_media(shared, monkeypatch):
         if req.url.path == "/internal/video/history":
             assert req.headers["Authorization"] == "Bearer bridge"
             return httpx.Response(200, json={"items": [row, row]})
+        if req.url.path == "/api/v1/tasks":
+            assert req.headers["X-Project-Id"] == s.project
+            return httpx.Response(200, json={"items": [row]})
         assert req.url.path == "/api/v1/tasks/" + tid
         return httpx.Response(200 if s.allowed else 403, json=row)
 
@@ -217,6 +220,11 @@ def test_tela_dashboard_search_detail_and_media(shared, monkeypatch):
     with httpx.Client(transport=httpx.MockTransport(dispatch)) as remote, TestClient(app, headers=headers) as client:
         monkeypatch.setattr(operator_forward, "_client", remote)
         query = "/api/dashboard/query"
+        for scope in ("all", s.project):
+            search = client.post(query, json={"q": "dance", "project_id": scope}).json()
+            assert [task["task_id"] for task in search["tasks"]] == [tid]
+        monkeypatch.setattr(operator_forward, "_tela_api_url", lambda path: "https://tela.invalid" + path
+                            if path != "/internal/video/history" else pytest.fail("unexpected global scan"))
         for scope in ("all", s.project):
             page = client.post(query, json={"q": tid, "project_id": scope}).json()
             assert "total" in page, page

@@ -47,6 +47,8 @@ def _read(project="", task_id=""):
     headers = {"X-User-Id": user, "X-Organization-Id": org, "X-Project-Id": project or ""}
     if task_id:
         path = "/api/v1/tasks/" + task_id
+    elif project:
+        path = "/api/v1/tasks"
     else:
         path = "/internal/video/history"
         headers["Authorization"] = "Bearer " + token
@@ -75,10 +77,12 @@ def get(store, task_id, *, read_client):
     return rows[0]
 
 
-def merge(local, project="", *, read_client):
+def merge(local, project="", *, read_client, search=""):
     records = h3_history.merge(local, project, best_effort=True, read_client=read_client)
     try:
-        remote = _read(project)
+        # Exact IDs and scoped views also work against older Tela releases.
+        exact = str(search or "").strip().lower()
+        remote = _read(project, exact if _ID.fullmatch(exact) else "")
     except RuntimeError:
         # A stopped operator must not hide other providers' tasks.
         return records
