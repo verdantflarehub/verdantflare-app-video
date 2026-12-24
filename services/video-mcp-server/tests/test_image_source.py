@@ -26,6 +26,27 @@ ACTOR = dict(user_id="019ac000-1111-7000-8000-000000000003",
 PROJECT = "019ac000-1111-7000-8000-000000000001"
 
 
+class SourceErrorTest(unittest.TestCase):
+    def test_station_errors_are_not_project_denials(self):
+        from app.channel_errors import tool_errors
+
+        @tool_errors
+        def invoke(status):
+            if status is None:
+                raise PermissionError("project access denied")
+            image_source._check(httpx.Response(status, text="private detail"))
+
+        for status, expected in [(401, "artifact_access_denied"), (403, "artifact_access_denied"),
+                                 (404, "image_source_unavailable"), (503, "image_source_unavailable"),
+                                 (None, "project_access_denied")]:
+            with self.subTest(status=status):
+                result = invoke(status)
+                self.assertTrue(result.is_error)
+                self.assertEqual(result.structured_content["error"]["code"], expected)
+                self.assertEqual(json.loads(result.content[0].text), result.structured_content)
+                self.assertNotIn("private detail", result.content[0].text)
+
+
 class ImageImportTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

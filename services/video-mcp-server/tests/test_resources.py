@@ -21,7 +21,7 @@ class ResourcesTest(unittest.TestCase):
                 self.assertEqual(client.get(path).status_code, 401)
                 response = client.get(path, headers={'Authorization': 'Bearer test-only'})
                 self.assertEqual(response.status_code, 410)
-                self.assertEqual(response.json(), {'error': 'runtime_resources_retired'})
+                self.assertEqual(response.json(), {'code': 'RUNTIME_RESOURCES_RETIRED', 'error': 'runtime_resources_retired'})
                 self.assertEqual(response.headers['cache-control'], 'no-store')
             response = client.get('/api/mcp/status', headers={'Authorization': 'Bearer test-only'})
             self.assertEqual(response.status_code, 200)

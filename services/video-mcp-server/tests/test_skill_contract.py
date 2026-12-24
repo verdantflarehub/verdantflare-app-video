@@ -21,7 +21,7 @@ class SkillContractTest(unittest.TestCase):
         names = [tool["name"] for tool in server.registry.tools]
         self.assertEqual(len(names), len(set(names)))
         for tool in server.registry.tools:
-            self.assertRegex(tool["name"], r"^video\.[a-z][a-z0-9_]*$")
+            self.assertRegex(tool["name"], r"^video(?:\.[a-z][a-z0-9_]*)+$")
             self.assertTrue(tool["description"])
             self.assertEqual(tool["inputSchema"]["type"], "object")
 

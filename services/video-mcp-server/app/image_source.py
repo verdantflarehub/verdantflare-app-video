@@ -21,7 +21,7 @@ def _client():
 
 
 def _check(response):
-    if response.status_code in (401, 403, 404):
+    if response.status_code in (401, 403):
         raise PermissionError("artifact_access_denied")
     if response.status_code != 200:
         raise ValueError("image_source_unavailable")

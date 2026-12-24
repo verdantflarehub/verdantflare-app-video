@@ -25,6 +25,7 @@ ENV = {
     "H3_MOTION_TRANSFER_OPERATOR_MCP_URL": "http://h3-motion-control:8080/mcp",
     "VIDEO_ENGINE_CLUSTER_MCP_URL": "http://video-engine-cluster-control:8080/mcp",
     "VIDEO_LIPSYNC_OPERATOR_MCP_URL": "http://video-lipsync-control:8080/mcp",
+    "TELA_OPERATOR_MCP_URL": "http://tela-control:8080/mcp",
     "H3_CHARSWAP_OPERATOR_MCP_URL": "http://h3-charswap-control:8080/mcp",
 }
 CALLER_ID = {"user_id": "user-1", "organization_id": "org-1"}
