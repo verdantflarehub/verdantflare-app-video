@@ -100,14 +100,20 @@ const creationRoot = ref<HTMLElement>()
 let creator: ReturnType<typeof mountCreation> | undefined
 let worksScrollY: number | null = null
 watch(active, (tab, previous) => {
-  if (tab === 'studio' && previous === 'tasks' && !detailTaskId.value) worksScrollY = window.scrollY
+  if (tab === 'studio' && previous === 'tasks' && !detailTaskId.value) {
+    worksScrollY = dashboardHost?.getScroll?.() ?? window.scrollY
+  }
   if (tab === 'studio') creator?.show()
   else creator?.hide()
   if (tab === 'tasks' && !detailTaskId.value) {
     const top = worksScrollY
     worksScrollY = null
     if (top) {
-      void nextTick(() => { if (active.value === 'tasks') window.scrollTo(0, top) })
+      void nextTick(() => {
+        if (active.value !== 'tasks' || detailTaskId.value) return
+        if (dashboardHost?.restoreScroll) dashboardHost.restoreScroll(top)
+        else window.scrollTo(0, top)
+      })
     } else {
       void load(true)
     }

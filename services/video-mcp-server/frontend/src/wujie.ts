@@ -46,8 +46,8 @@ export interface StudioDashboardHost {
   resize?: (height: number) => void
   setDirty?: (dirty: boolean) => void
   reportError?: (err: { code: string; message: string }) => void
-  getScroll?: () => { x: number; y: number }
-  restoreScroll?: (pos: { x?: number; y?: number }) => void
+  getScroll?: () => number
+  restoreScroll?: (top: number) => void
 }
 
 export interface WujieBridge {
