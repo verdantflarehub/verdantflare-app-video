@@ -118,6 +118,47 @@ class ImageImportTest(unittest.TestCase):
     def prepare(self, **overrides):
         return server.video_import_prepare(**{**self.args, **overrides}).structured_content
 
+    def test_single_fixed_start_frame_preserves_seedance_mode(self):
+        import asyncio
+        from types import SimpleNamespace
+        from app.frame_inputs import MODE
+        first = dict(artifact_id="vfa1_" + REF["version_id"], purpose="first_frame")
+        args = dict(project_id=PROJECT, model="seedance_2_6", prompt="move", route="jimeng",
+                    aspect_ratio="16:9", duration_seconds=8, references=dict(images=[first]))
+        adapter = self.executor.jimeng
+        published = []
+
+        def normalize(kw):
+            request = adapter.normalize(**{k: kw[k] for k in
+                ("model", "prompt", "duration_seconds", "aspect_ratio", "mode", "references")})
+            self.assertEqual(request["parameters"]["mode"], args["mode"])
+            images = request["references"]["images"]
+            self.assertEqual([i["purpose"] for i in images], ["first_frame"])
+            self.assertTrue(images[0]["artifact_id"].startswith("art_"))
+            published.append(images)
+            return request
+
+        def submit(executor, **kw):
+            request = normalize(kw)
+            return SimpleNamespace(service="fixture", video_task_id="video-test", request=request,
+                                   created_at="now", status="queued", error=None, delivery=None), {}
+
+        def preflight(**kw):
+            normalize(kw)
+            return dict(can_submit=True)
+
+        with (patch.object(self.executor, "require_channel"), patch.object(adapter, "preflight", side_effect=preflight),
+              patch.object(server.titles, "create", side_effect=submit)):
+            for mode in (MODE, "image_to_video"):
+                args["mode"] = mode
+                for name, extra in (("video.preflight", {}), ("video.create", dict(idempotency_key=mode))):
+                    reply = asyncio.run(server.mcp.call_tool(name, dict(args, **extra)))
+                    self.assertFalse(reply.is_error, reply.structured_content)
+                    self.assertEqual(reply.structured_content["reference_mapping"]["images"], [first])
+        self.assertEqual(len(published), 4)
+        self.assertTrue(all(images == published[0] for images in published))
+        self.assertEqual(self.calls.count("content"), 1)
+
     def test_fixed_pair_preflight_and_create_reverse_order(self):
         import asyncio
         from types import SimpleNamespace
