@@ -42,7 +42,7 @@ class FilmTests(unittest.TestCase):
         self.patch(film, "project_call", side_effect=self.callback)
         self.forward = self.patch(film.operator_forward, "forward", return_value=self.result)
         self.patch(film.operator_forward, "status", return_value=self.result)
-        self.upload = self.patch(film.film_archive, "archive", return_value={"media":{"version_id":uuid7()}, "sha256":"b"*64})
+        self.upload = self.patch(film.film_archive, "archive", return_value={"media":{k: uuid7() for k in ("store_id", "artifact_id", "version_id")}, "sha256":"b"*64})
 
     def test_duration_and_beats_follow_approved_shot(self):
         def resolve():
@@ -98,7 +98,13 @@ class FilmTests(unittest.TestCase):
         restarted = Mock(artifacts=SimpleNamespace(root=self.executor.artifacts.root))
         film.sync(restarted)
         self.assertEqual(self.state["phase"], "archived")
-        self.assertEqual(self.submit()["status"], "archived")
+        received = self.submit()
+        self.assertEqual(received["status"], "archived")
+        self.assertEqual(received["artifact_id"], "vfa1_" + self.state["media"]["version_id"])
+        self.assertNotIn("media", received)
+        self.state["task_id"] = "vec-other"
+        with self.assertRaisesRegex(ValueError, "film_readback_failed"):
+            self.submit(action="status")
         self.forward.assert_called_once()
         self.upload.assert_called_once()
         self.assertEqual([e["phase"] for e in self.events], ["submitted","archived"])

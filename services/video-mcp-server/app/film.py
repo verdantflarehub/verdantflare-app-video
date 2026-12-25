@@ -121,6 +121,16 @@ def start(executor, preflight, project, attempt, digest, action, native=""):
         if (prior["owner"], prior["org"], prior["project"], prior["digest"]) != (
                 actor["user_id"], actor["organization_id"], project, digest):
             raise PermissionError("project_access_denied")
+    if state["phase"] == "archived":
+        ref = state.get("media")
+        if (not isinstance(ref, dict) or not state.get("task_id") or not state.get("file_id")
+                or not all(isinstance(ref.get(k), str) and UUID7.fullmatch(ref[k])
+                           for k in ("store_id", "artifact_id", "version_id"))
+                or prior and prior["task"] != state["task_id"]):
+            raise ValueError("film_readback_failed")
+        return dict(status="archived", task_id=state["task_id"], project_phase="archived",
+                    attempt=attempt, artifact_id="vfa1_" + ref["version_id"], file_id=state["file_id"])
+    if prior:
         return dict(status=prior["phase"], task_id=prior["task"], project_phase=state["phase"],
                     detail=prior["detail"], attempt=attempt)
     if action == "status":
@@ -184,6 +194,7 @@ def collect(executor, job, actor):
     if result.get("status") != "succeeded":
         return "submitted"
     media = film_archive.archive(executor.artifacts, actor, job, result)
+    authorize(executor.client, project, actor)
     saved = event("archived", job["finish_id"], **media)
     if not saved.get("file_id") or saved.get("media") != media["media"]:
         raise ValueError("film_readback_failed")

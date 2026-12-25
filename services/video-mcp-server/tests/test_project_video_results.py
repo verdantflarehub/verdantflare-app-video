@@ -164,7 +164,10 @@ def test_collect_fixed_output_only(shared, monkeypatch):
     archive.assert_not_called()
     s.commit.assert_not_called()
     result["output_sha256"] = sha
-    assert collect()["status"] == "candidate"
+    candidate = collect()
+    assert candidate["status"] == "candidate"
+    assert candidate["artifact_id"] == "vfa1_" + ref["version_id"]
+    assert "content_ref" not in candidate
     assert archive.call_args.args[2]["write_id"] == operation
     s.head["revision_id"] = s.head["head_revision_id"] = uuid7()
     with pytest.raises(ValueError):
@@ -188,6 +191,71 @@ def test_archive_rejects_changed_bytes_before_upload(shared, monkeypatch):
     with pytest.raises(ValueError, match="film_media_hash"):
         archive.archive(s.executor.artifacts, s.actor, job, result)
     upload.assert_not_called()
+
+
+@pytest.mark.parametrize("lost", ["put", "commit"])
+def test_film_row_and_candidate_recover_the_same_original(shared, monkeypatch, lost):
+    from app import film, film_archive
+
+    s = shared
+    ref = {key: uuid7() for key in ("store_id", "artifact_id", "version_id")}
+    write, upload = uuid7(), uuid7()
+    puts, prepares = [], []
+    state = {"ready": False, "committed": False}
+    monkeypatch.setenv("VIDEO_ARTIFACT_SERVICE_URL", "https://station.invalid")
+    monkeypatch.setenv("VIDEO_ARTIFACT_SERVICE_TOKEN", "test")
+    monkeypatch.setattr(film_archive.subprocess, "run", Mock())
+
+    def dispatch(req):
+        path = req.url.path
+        if path.endswith("/generation-originals"):
+            body = json.loads(req.content)
+            prepares.append(body)
+            assert body["output_id"] == "0" and body["upload"]["write_id"] == write
+            assert body["upload"]["source"] == dict(kind="task_output", service_id="video",
+                                                    project_id=s.project, run_id=s.task)
+            return httpx.Response(200, json=dict(ref, upload_id=upload,
+                state="committed" if state["committed"] else "prepared"))
+        if req.method == "PUT":
+            assert path.endswith("/uploads/" + upload + "/content")
+            puts.append(req.read())
+            state["ready"] = True
+            if lost == "put":
+                raise httpx.ReadError("PUT response lost")
+            return httpx.Response(204)
+        if path.endswith("/commit"):
+            if not state["ready"]:
+                return httpx.Response(409, json={"code": "CONTENT_NOT_READY"})
+            if not state["committed"] and lost == "commit":
+                state["committed"] = True
+                raise httpx.ReadError("commit response lost")
+            state["committed"] = True
+            return httpx.Response(200, json={**prepares[-1]["upload"], **ref,
+                "organization_id": s.actor["organization_id"], "created_by": s.actor["user_id"]})
+        assert path.endswith("/media/vfa1_" + ref["version_id"] + "/content")
+        assert req.headers["X-Project-Id"] == s.project and not req.url.query
+        return httpx.Response(200, content=b"original", headers={"Content-Type": "video/mp4"})
+
+    monkeypatch.setattr(film_archive, "_client", lambda: httpx.Client(transport=httpx.MockTransport(dispatch)))
+    with film.ledger(s.executor.artifacts) as db:
+        job = db.execute("SELECT ? AS project, ? AS task, ? AS write_id", (s.project, s.task, write)).fetchone()
+    result = dict(task_id=s.task, project_id=s.project, output_sha256=s.asset.sha256,
+                  artifact_id=s.asset.artifact_id, output_artifact_id=s.asset.artifact_id)
+    with pytest.raises(httpx.ReadError):
+        film_archive.archive(s.executor.artifacts, s.actor, job, result)
+    recovered = ArtifactStore(s.executor.artifacts.root)
+    monkeypatch.setattr(recovered, "get", Mock(side_effect=AssertionError("unexpected cache access")))
+    receipt = film_archive.archive(recovered, s.actor, job, result)
+    assert receipt == dict(media=ref, sha256=s.asset.sha256)
+    candidate = dict(job, write_id=uuid7(), expected_sha256=s.asset.sha256)
+    assert film_archive.archive(recovered, s.actor, candidate, result) == receipt
+    assert len(prepares) == 3 and prepares[0] == prepares[1] == prepares[2]
+    assert puts == [b"original"]
+    with pytest.raises(PermissionError):
+        film_archive.archive(recovered, dict(s.actor, user_id=uuid7()), job, result)
+    with pytest.raises(ValueError):
+        film_archive.archive(recovered, s.actor, job, dict(result, output_sha256="0"*64))
+    assert len(prepares) == 3
 
 
 def test_tela_dashboard_search_detail_and_media(shared, monkeypatch):

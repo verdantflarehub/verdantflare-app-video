@@ -50,6 +50,11 @@ def collect(executor, project, revision, operation, task, digest, direction, res
         raise RuntimeError("candidate_media_unavailable") from exc
     if receipt.get("sha256") != digest:
         raise ValueError("candidate_digest_mismatch")
+    current, head = project_head(executor.client, project, require_write=True)
+    if current != actor:
+        raise PermissionError("project_access_denied")
+    if head["revision_id"] != revision:
+        raise ValueError("project_revision_conflict")
     endpoint = os.environ["VIDEO_PROJECT_SERVICE_URL"].rstrip("/") + "/internal/v1/project/video_candidate"
     headers = {"Authorization": "Bearer " + os.environ["VIDEO_PROJECT_SERVICE_TOKEN"],
                "X-User-Id": actor["user_id"], "X-Organization-Id": actor["organization_id"], "X-Request-Id": uuid7()}
@@ -68,4 +73,4 @@ def collect(executor, project, revision, operation, task, digest, direction, res
         raise RuntimeError("candidate_receipt_mismatch")
     return {"project_id": project, "revision_id": saved["revision_id"], "task_id": task,
             "file_id": matches[0]["file_id"], "status": "candidate", "sha256": digest,
-            "content_ref": receipt["media"], "commit_id": operation}
+            "artifact_id": "vfa1_" + receipt["media"]["version_id"], "commit_id": operation}
