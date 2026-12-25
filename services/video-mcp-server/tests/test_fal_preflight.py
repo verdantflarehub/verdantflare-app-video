@@ -54,7 +54,8 @@ class FalPreflightTest(unittest.TestCase):
         first, second = [json.loads(r.content) for r in seen]
         self.assertEqual(first['payload'], second['payload'])
         self.assertEqual(first['model_id'], second['model_id'])
-        self.assertEqual(first['budget_limit'], second['budget_limit'])
+        self.assertNotIn('budget_limit', first)
+        self.assertNotIn('budget_limit', second)
 
     def test_historical_lock_returns_specific_error_without_create(self):
         executor = self.executor(lambda request: self.quote(request, allowed=False, reason='historical_cost_unknown'))

@@ -212,7 +212,6 @@ class Submission(BaseModel):
     resolution: str | None = None
     postprocess: dict[str, object] | None = None
     channel_account_id: str | None = Field(default=None, max_length=36)
-    budget_limit: str | None = Field(default=None, max_length=32)
     workflow_params: dict[str, object] | None = None
     references: References
 

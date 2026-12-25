@@ -174,11 +174,6 @@ class GoogleVideoAdapter:
         except PermissionError:
             raise ChannelError("project_access_denied", source="google", accepted=False) from None
 
-    @staticmethod
-    def _ceiling(value):
-        # A configured default remains a reservation ceiling, never a provider quote.
-        return str(value if value is not None else os.getenv("VIDEO_GOOGLE_DEFAULT_BUDGET_LIMIT", "2"))
-
     def payload(self, request):
         value = {key: request[key] for key in ("prompt", "duration_seconds", "resolution", "aspect_ratio", "mode")}
         if request["mode"] == "image_to_video":
@@ -188,7 +183,7 @@ class GoogleVideoAdapter:
             value["image"] = {"mime_type": info["mime"], "data": base64.b64encode(data).decode()}
         return value
 
-    def preflight(self, request, channel_account_id=None, budget_limit=None):
+    def preflight(self, request, channel_account_id=None):
         if not self.configured():
             raise ChannelError("channel_unavailable", source="google", accepted=False)
         actor = self._resolve_actor(request["project_id"])
@@ -196,7 +191,7 @@ class GoogleVideoAdapter:
             headers={"Authorization": "Bearer " + self.channel_token,
                      "X-Organization-Id": actor["organization_id"], "X-Caller-Id": "video-mcp"},
             json={"model_id": request["model"], "payload": self.payload(request),
-                  "account_id": channel_account_id, "budget_limit": self._ceiling(budget_limit)}, timeout=30)
+                  "account_id": channel_account_id}, timeout=30)
         check_response(response, "google", accepted=False)
         result = response.json()
         if (not isinstance(result, dict) or result.get("schema_version") != 1 or result.get("channel_id") != "google"
@@ -204,9 +199,9 @@ class GoogleVideoAdapter:
             raise ChannelError("provider_protocol_error", source="google", accepted=False)
         return result
 
-    def generate(self, *, idempotency_key, channel_account_id=None, budget_limit=None, **kwargs):
+    def generate(self, *, idempotency_key, channel_account_id=None, **kwargs):
         request, digest = self.normalize(**kwargs)
-        provider_state = {"budget_limit": self._ceiling(budget_limit)}
+        provider_state = {}
         if channel_account_id is not None:
             provider_state["channel_account_id"] = str(channel_account_id)
         with self.locked():
@@ -218,8 +213,7 @@ class GoogleVideoAdapter:
                 if not old.authority or any(old.authority.get(k) != actor.get(k) for k in ("user_id", "organization_id")):
                     raise TaskConflict("idempotency_conflict")
                 old_state = old.provider_state or {}
-                if (old_state.get("channel_account_id") != provider_state.get("channel_account_id")
-                        or old_state.get("budget_limit") != provider_state["budget_limit"]):
+                if (old_state.get("channel_account_id") != provider_state.get("channel_account_id")):
                     raise TaskConflict("idempotency_conflict")
                 return old
             if request["model"] in RETIRED_MODELS or request["model"] in LEGACY_OMNI_MODELS:
@@ -290,6 +284,8 @@ class GoogleVideoAdapter:
         }
 
     def submit(self, rec):
+        if (rec.provider_state or {}).get("budget_limit") is not None:
+            return self.error(rec, "unsupported_parameter", terminal=True)
         p = rec.request
         if not self.enabled:
             return rec
@@ -309,7 +305,6 @@ class GoogleVideoAdapter:
                     "capability": "video",
                     "payload": payload,
                     "account_id": state.get("channel_account_id"),
-                    "budget_limit": state.get("budget_limit"),
                 },
                 timeout=60,
             )

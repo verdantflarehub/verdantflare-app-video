@@ -121,7 +121,7 @@ class GoogleFlowTests(unittest.TestCase):
 
     def create(self, **changes):
         args = dict(route="google-flow",project_id=self.project,idempotency_key="scene",model="veo-lite",
-                    prompt="paper boat",duration_seconds=4,aspect_ratio="16:9",references={},budget_limit="6")
+                    prompt="paper boat",duration_seconds=4,aspect_ratio="16:9",references={})
         return self.exe.generate(**(args | changes))
 
     def poll(self, record):
@@ -146,7 +146,7 @@ class GoogleFlowTests(unittest.TestCase):
         self.assertFalse(self.uploads)
         self.assertEqual(self.poll(rec).status,"succeeded")
         self.assertEqual(self.payloads,[dict(request_id=rec.video_task_id,capability="video",model="veo-lite",
-            parameters=dict(prompt="paper boat",duration=4,aspect="16:9",reference_images=self.uploads),budget_limit=6)])
+            parameters=dict(prompt="paper boat",duration=4,aspect="16:9",reference_images=self.uploads))])
         self.assertEqual(self.uploads,[asset.sha256])
         self.assertEqual(channel_label(task_channel(rec)),"Google Flow")
 
@@ -155,7 +155,7 @@ class GoogleFlowTests(unittest.TestCase):
         rec=self.create()
         self.assertEqual(self.create().video_task_id,rec.video_task_id)
         with self.assertRaises(TaskConflict):
-            self.create(budget_limit="7")
+            self.create(prompt="changed intent")
         self.assertEqual(self.poll(rec).runtime_stage,"submission_unknown")
         self.assertEqual(self.poll(rec).runtime_stage,"submission_unknown")
         self.assertEqual(self.posts,1)

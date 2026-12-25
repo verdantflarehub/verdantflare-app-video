@@ -16,8 +16,7 @@ CALL = "12345678-1234-1234-1234-123456789012"
 
 def request():
     return dict(model=PIX, project_id="project", channel_account_id="account", mode="text_to_video",
-                prompt="ocean", duration_seconds=5, aspect_ratio="16:9", references={},
-                budget_limit="1", price_ceiling=1)
+                prompt="ocean", duration_seconds=5, aspect_ratio="16:9", references={})
 
 
 class APIMartAdapterTests(unittest.TestCase):

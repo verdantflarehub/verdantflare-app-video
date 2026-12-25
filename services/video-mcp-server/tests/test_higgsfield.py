@@ -147,7 +147,7 @@ class HiggsfieldTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
         args = dict(project_id=PROJECT, idempotency_key="attempt", route="higgsfield",
                     model="grok_video_v15_lite", prompt="paper boat", duration_seconds=2,
-                    aspect_ratio="16:9", references={}, price_ceiling=5)
+                    aspect_ratio="16:9", references={})
         with patch.object(server, "executor", self.executor):
             first = server.video_create(**args).structured_content
             self.assertTrue(first["order_id"].startswith("video_order_"))
@@ -160,7 +160,7 @@ class HiggsfieldTest(unittest.TestCase):
             duplicate = server.video_generate(**args).structured_content
             self.assertEqual(duplicate["order_id"], first["order_id"])
             self.assertEqual(duplicate["task_id"], first["task_id"])
-            for change in (dict(prompt="another"), dict(price_ceiling=6), dict(price_ceiling=None)):
+            for change in (dict(prompt="another"), dict(duration_seconds=3)):
                 self.assertTrue(server.video_generate(**{**args, **change}).is_error)
             self.poll(self.executor.tasks.get(first["task_id"]))
             self.assertEqual([r.method for r in self.calls if r.url.host == "gateway.internal"], ["POST", "GET"])
@@ -506,9 +506,9 @@ class HiggsfieldTest(unittest.TestCase):
 
     def test_mcp_mismatch_list_result_cancel_and_proof(self):
         from app import server
-        self.enterContext(patch.object(server.app.state, "tasks", self.executor.tasks))
+        self.enterContext(patch.object(server.app.state, "tasks", self.executor.tasks, create=True))
         self.enterContext(patch.object(server.app.state, "ratings",
-                                       server.ContentRatingStore(self.executor.tasks.db_path, domain="video")))
+                                       server.ContentRatingStore(self.executor.tasks.db_path, domain="video"), create=True))
         from app.generation_orders import list_orders
         record, media, observed, upload = self.artifact_case()
         media.update(integrity="passed", validation="mismatch", width=1916, height=1080,
@@ -561,9 +561,9 @@ class HiggsfieldTest(unittest.TestCase):
 
     def test_cancel_unsupported_keeps_inflight_job_then_finish_wins(self):
         from app import server
-        self.enterContext(patch.object(server.app.state, "tasks", self.executor.tasks))
+        self.enterContext(patch.object(server.app.state, "tasks", self.executor.tasks, create=True))
         self.enterContext(patch.object(server.app.state, "ratings",
-                                       server.ContentRatingStore(self.executor.tasks.db_path, domain="video")))
+                                       server.ContentRatingStore(self.executor.tasks.db_path, domain="video"), create=True))
         record = self.poll(self.create())
         with patch.object(server, "executor", self.executor):
             for _ in range(2):
