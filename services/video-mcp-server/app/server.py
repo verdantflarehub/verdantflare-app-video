@@ -1712,6 +1712,8 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
         record = existing
     if _is_task_nsfw(record):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
+    if record.service == 'comfyui':
+        return _result({**executor.comfyui.public_result(record), **titles.project(t_store, record)})
     if record.service == 'google-flow':
         return _result({**executor.google_flow.public_result(record), **titles.project(t_store, record)})
     if record.service == 'higgsfield':

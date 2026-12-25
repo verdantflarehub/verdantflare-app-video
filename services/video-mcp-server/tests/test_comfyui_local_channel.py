@@ -105,6 +105,12 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
         self.upload_commits: list[str] = []
         self.video_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomsynthetic-comfyui-video"
         self.video_sha256 = hashlib.sha256(self.video_bytes).hexdigest()
+        self.out_version = dict(store_id=INSTANCE_ID, artifact_id=STUDIO_OUT_ART,
+                                version_id="0196ed00-0000-7000-8000-000000000334", organization_id=ORG_A,
+                                source=dict(project_id=PROJ_A, kind="task_output", service_id="comfyui",
+                                            run_id=REMOTE_TASK_ID, task_id=REMOTE_TASK_ID),
+                                sha256=self.video_sha256, size=len(self.video_bytes), mime="video/mp4")
+        self.fixed_output = "vfa1_" + self.out_version["version_id"]
 
         self.env = mock.patch.dict(
             os.environ,
@@ -169,6 +175,8 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                 )
             if path == "/v2/artifacts/media/resolve":
                 self.assertEqual(req.headers["X-Project-Id"], PROJ_A)
+                if json.loads(req.content) == {"project_id": PROJ_A, "artifact_id": self.fixed_output}:
+                    return httpx.Response(self.resolve_status, json=self.out_version)
                 self.assertEqual(json.loads(req.content), {"project_id": PROJ_A, "artifact_id": self.media_id})
                 return httpx.Response(self.resolve_status, json=self.version)
             if path == "/v2/artifacts/uploads" and req.method == "POST":
@@ -178,7 +186,9 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
             if path == "/v2/artifacts/uploads/upl-001/commit" and req.method == "POST":
                 self.upload_commits.append(STUDIO_IN_ART)
                 return httpx.Response(200, json={"artifact_id": STUDIO_IN_ART})
-            if path == f"/v2/artifacts/{STUDIO_OUT_ART}/content" and req.method == "GET":
+            if path == f"/v2/artifacts/media/{self.fixed_output}/content" and req.method == "GET":
+                self.assertEqual(req.headers["X-Project-Id"], PROJ_A)
+                self.assertFalse(req.url.query)
                 return httpx.Response(200, content=self.video_bytes, headers={"content-type": "video/mp4"})
             if path == "/internal/apps/comfyui-api/call" and req.method == "POST":
                 payload = json.loads(req.content.decode("utf-8"))
@@ -200,6 +210,7 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                         [
                             {
                                 "artifact_id": STUDIO_OUT_ART,
+                                "store_id": INSTANCE_ID, "media_id": self.fixed_output,
                                 "version_id": "0196ed00-0000-7000-8000-000000000334",
                                 "node_id": "20",
                                 "filename": "wan_out.mp4",
@@ -429,6 +440,11 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                 )
             self.assertEqual(ctx.exception.code, "channel_unavailable")
 
+            current = self.executor.tasks.get(task_id)
+            invalid = self.executor.comfyui._collect_output(
+                current, [{"node_id": "21", "mime_type": "video/mp4"}], dict(current.provider_state))
+            self.assertEqual(invalid.error["code"], "provider_protocol_error")
+            self.executor.tasks.update(invalid, status=current.status, runtime_stage=current.runtime_stage, error=None)
             self.remote_state = "succeeded"
             status_res = server.video_status(video_task_id=task_id).structured_content
             self.assertEqual(status_res["status"], "succeeded")
@@ -436,7 +452,19 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
             result_res = server.video_result(video_task_id=task_id).structured_content
             self.assertEqual(result_res["status"], "succeeded")
             self.assertEqual(result_res["media"]["sha256"], self.video_sha256)
-            saved_art = self.executor.artifacts.get(result_res["artifact_id"], PROJ_A)
+            self.assertEqual(result_res["artifact_id"], self.fixed_output)
+            self.assertNotIn("download_path", result_res)
+            self.assertNotIn("studio_artifact_id", result_res["media"])
+            record = self.executor.tasks.get(task_id)
+            saved_art = self.executor.artifacts.get(record.artifact_id, PROJ_A)
+            with mock.patch.dict(self.out_version["source"], run_id=USER_A), self.assertRaises(ValueError):
+                self.executor.comfyui.public_result(record)
+            self.resolve_status = 403
+            with self.assertRaises(PermissionError):
+                self.executor.comfyui.public_result(record)
+            self.resolve_status = 200
+            self.assertEqual(server.video_result(video_task_id=task_id).structured_content["artifact_id"], self.fixed_output)
+            self.assertEqual(self.upload_commits, [])
             self.assertEqual(self.executor.artifacts.content_path(saved_art).read_bytes(), self.video_bytes)
 
             # Presentation keeps Chinese `本地` label and saved display_name even after unpublish

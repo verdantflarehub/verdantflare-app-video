@@ -16,7 +16,7 @@ import subprocess
 import threading
 import time
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 import uuid
 
 import httpx
@@ -670,7 +670,7 @@ class ComfyUIVideoAdapter:
         else:
             yield self.executor.client
 
-    def _resolve_media(self, project_id, actor, value, prefix):
+    def _resolve_media(self, project_id, actor, value, prefix, *, receipt=None, run_id=None):
         if (not UUID7.fullmatch(project_id) or actor.get("caller_verified") != "true"
                 or not all(UUID7.fullmatch(actor[k]) for k in ("organization_id", "user_id"))):
             raise PermissionError("project_access_denied")
@@ -711,11 +711,34 @@ class ComfyUIVideoAdapter:
                 or fixed != "vfa1_" + ver["version_id"] or ver.get("organization_id") != actor["organization_id"]
                 or not isinstance(source, dict) or source.get("project_id") != project_id
                 or mime not in ("image/png", "image/jpeg", "image/webp", "video/mp4", "video/webm")
-                or not mime.startswith(prefix) or type(size) is not int or not 0 < size <= min(MAX_ARTIFACT_BYTES, 256 << 20)
+                or not mime.startswith(prefix) or type(size) is not int or not 0 < size <= (MAX_ARTIFACT_BYTES if receipt else min(MAX_ARTIFACT_BYTES, 256 << 20))
                 or not isinstance(ver.get("sha256"), str) or not SHA256.fullmatch(ver["sha256"])
                 or any(ver.get(k) != v for k, v in expected.items())):
             raise ValueError("invalid_reference")
+        if receipt is not None:
+            if (not run_id or source.get("service_id") != "comfyui" or source.get("kind") != "task_output"
+                    or source.get("run_id") != run_id or source.get("task_id", run_id) != run_id
+                    or any(ver.get(k) != v for k, v in receipt.items())):
+                raise ValueError("invalid_comfyui_output")
         return fixed
+
+    def public_result(self, rec):
+        caller = CALLER.get()
+        if not isinstance(caller, dict) or not caller.get("user_id") or not caller.get("organization_id"):
+            raise PermissionError("project_access_denied")
+        actor = dict(self.authorize_record(rec, require_write=False), caller_verified="true")
+        state = rec.provider_state or {}
+        ref = state.get("content_ref")
+        media = rec.media or {}
+        if not isinstance(ref, dict) or set(ref) != {"artifact_id", "version_id", "store_id"}:
+            raise ValueError("unverified_comfyui_output")
+        fixed = "vfa1_" + ref["version_id"]
+        receipt = dict(ref, sha256=media.get("sha256"), size=media.get("size"), mime=media.get("mime"))
+        self._resolve_media(rec.project_id, actor, fixed, "video/", receipt=receipt, run_id=rec.runtime_task_id)
+        return {"task_id": rec.video_task_id, "video_task_id": rec.video_task_id,
+                "status": rec.status, "project_id": rec.project_id, "service": rec.service,
+                "artifact_id": fixed, "media": {k: v for k, v in media.items() if k in
+                ("sha256", "size", "mime", "width", "height", "duration_ms", "frame_rate", "video_codec")}}
 
     def _invoke_params(self, rec, actor):
         spec = rec.provider_state["_comfyui_entry"]["spec"]
@@ -987,23 +1010,33 @@ class ComfyUIVideoAdapter:
         result_items: list[dict[str, Any]],
         state: dict[str, Any],
     ) -> TaskRecord:
-        if not result_items or not isinstance(result_items[0], dict):
+        spec = (state.get("_comfyui_entry") or {}).get("spec") or {}
+        nodes = spec.get("output_node_ids") or [o["node_id"] for o in spec.get("outputs", [])
+                                              if isinstance(o, dict) and o.get("output_kind") == "video"]
+        candidates = [item for item in result_items if isinstance(item, dict)
+                      and item.get("node_id") in nodes and item.get("mime_type") in ("video/mp4", "video/webm")]
+        if len(candidates) != 1:
             return self.executor.tasks.update(
                 rec,
                 status="failed",
                 runtime_stage="failed",
-                error={"code": "provider_protocol_error", "message": "ComfyUI succeeded without output artifact"},
+                error={"code": "provider_protocol_error", "message": "Expected one declared ComfyUI video output"},
                 provider_state=state,
             )
-        primary = result_items[0]
+        primary = candidates[0]
         studio_artifact_id = str(primary.get("artifact_id") or "").strip().lower()
         studio_store_id = str(primary.get("store_id") or "").strip().lower()
         studio_version_id = str(primary.get("version_id") or "").strip().lower()
         expected_sha256 = str(primary.get("sha256") or "").strip().lower()
-        expected_size = int(primary.get("size_bytes") or 0)
-        media_type = str(primary.get("mime_type") or "video/mp4").strip() or "video/mp4"
+        expected_size = primary.get("size_bytes")
+        media_type = primary["mime_type"]
         filename = str(primary.get("filename") or f"{rec.video_task_id}.mp4").strip() or f"{rec.video_task_id}.mp4"
-        if not _is_uuid(studio_artifact_id) or len(expected_sha256) != 64:
+        ref = dict(store_id=studio_store_id, artifact_id=studio_artifact_id, version_id=studio_version_id)
+        fixed = "vfa1_" + studio_version_id
+        if (not all(UUID7.fullmatch(v) for v in ref.values()) or primary.get("media_id", fixed) != fixed
+                or not SHA256.fullmatch(expected_sha256) or type(expected_size) is not int
+                or not 0 < expected_size <= MAX_ARTIFACT_BYTES or not media_type.startswith("video/")
+                or state.get("content_ref", ref) != ref):
             return self.executor.tasks.update(
                 rec,
                 status="failed",
@@ -1012,38 +1045,45 @@ class ComfyUIVideoAdapter:
                 provider_state=state,
             )
         actor = self._resolve_actor(rec.project_id, saved_authority=rec.authority)
-        studio_project_id = self._effective_comfy_project_id(rec, state)
         output = self._output_path(rec)
         try:
-            if not output.exists() or state.get("result_sha256") != expected_sha256:
+            authorize(self.executor.client, rec.project_id, actor, require_write=True)
+            receipt = dict(ref, size=expected_size, mime=media_type, sha256=expected_sha256)
+            self._resolve_media(rec.project_id, actor, fixed, "video/", receipt=receipt, run_id=rec.runtime_task_id)
+            if not state.get("content_ref"):
+                state["content_ref"] = ref
+                rec = self.executor.tasks.update(rec, provider_state=state)
+            cached = False
+            if output.is_file() and not output.is_symlink() and output.stat().st_size == expected_size:
+                with output.open("rb") as stream:
+                    cached = hashlib.file_digest(stream, "sha256").hexdigest() == expected_sha256
+            if not cached:
                 if not self.artifact_service_url or not self.artifact_service_token:
                     raise ValueError("artifact_service_not_configured")
                 pending = output.with_suffix(".part")
                 digest = hashlib.sha256()
                 size = 0
-                if _is_uuid(studio_store_id) and _is_uuid(studio_version_id):
-                    target_path_id = studio_version_id
-                    target_params = {"store_id": studio_store_id, "artifact_id": studio_artifact_id}
-                else:
-                    target_path_id = studio_artifact_id
-                    target_params = {"project_id": studio_project_id, "artifact_id": studio_artifact_id}
                 with self._artifact_http_client() as art_client, art_client.stream(
-                    "GET",
-                    f"{self.artifact_service_url}/v2/artifacts/{quote(target_path_id, safe='')}/content",
-                    params=target_params,
+                    "GET", f"{self.artifact_service_url}/v2/artifacts/media/{fixed}/content",
+                    follow_redirects=False,
                     headers={
                         "Authorization": f"Bearer {self.artifact_service_token}",
                         "X-Organization-Id": actor["organization_id"],
                         "X-User-Id": actor["user_id"],
                         "X-Request-Id": request_id(),
+                        "X-Project-Id": rec.project_id,
+                        "Accept-Encoding": "identity",
                     },
                     timeout=180.0,
                 ) as resp:
                     resp.raise_for_status()
+                    if (resp.status_code != 200 or resp.headers.get("content-type", "").split(";")[0] != media_type
+                            or resp.headers.get("content-encoding", "identity") != "identity"):
+                        raise ValueError("result_integrity_failed")
                     with pending.open("wb") as handle:
                         for chunk in resp.iter_bytes():
                             size += len(chunk)
-                            if size > 1024**3:
+                            if size > expected_size:
                                 raise ValueError("result_size_exceeded")
                             digest.update(chunk)
                             handle.write(chunk)
@@ -1065,11 +1105,13 @@ class ComfyUIVideoAdapter:
 
             media = self.probe(output)
             media["sha256"] = expected_sha256
-            media["studio_artifact_id"] = studio_artifact_id
+            media.update(size=expected_size, mime=media_type)
             local_art_id = "art_" + hashlib.sha256(rec.video_task_id.encode("utf-8")).hexdigest()[:32]
             try:
                 asset = self.executor.artifacts.get(local_art_id, rec.project_id)
-                if asset.sha256 != expected_sha256:
+                with self.executor.artifacts.content_path(asset).open("rb") as stream:
+                    verified = hashlib.file_digest(stream, "sha256").hexdigest() == expected_sha256
+                if not verified or asset.sha256 != expected_sha256:
                     raise ValueError("result_integrity_failed")
             except ArtifactNotFound:
                 with output.open("rb") as stream:
@@ -1093,7 +1135,7 @@ class ComfyUIVideoAdapter:
                 provider_state=state,
                 error=None,
             )
-        except (httpx.HTTPError, OSError, ValueError, subprocess.SubprocessError, StopIteration, KeyError):
+        except (httpx.HTTPError, OSError, ValueError, ChannelError, subprocess.SubprocessError, StopIteration, KeyError):
             return self.executor.tasks.update(
                 rec,
                 status="running",
