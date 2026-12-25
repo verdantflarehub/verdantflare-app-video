@@ -152,7 +152,18 @@ class GrokVideoAdapter:
         from ..delivery import authorize
         return authorize(self.executor.client, project_id)
 
-    def preflight(self, request, channel_account_id=None, budget_limit=None):
+    def budget(self, request):
+        if not self.channel_mode or not self.configured():
+            return {}
+        actor = self._resolve_actor(request["project_id"])
+        response = self.executor.client.post(self.channel_url + "/v1/budget",
+            headers={"Authorization": "Bearer " + self.channel_token,
+                     "X-Organization-Id": actor["organization_id"], "X-Caller-Id": "video-mcp"},
+            json={"model_id": request["model"], "capability": "video"}, timeout=3)
+        check_response(response, "grok", accepted=False)
+        return response.json()
+
+    def preflight(self, request, channel_account_id=None):
         actor = self._resolve_actor(request['project_id'])
         if not self.channel_mode:
             raise ChannelError('provider_not_configured', source='grok', accepted=False)
@@ -163,7 +174,7 @@ class GrokVideoAdapter:
         check_response(response, 'grok', accepted=False)
         return response.json()
 
-    def generate(self, *, idempotency_key, channel_account_id=None, budget_limit=None, **kwargs):
+    def generate(self, *, idempotency_key, channel_account_id=None, **kwargs):
         request, digest = self.normalize(**kwargs)
         actor = None
         provider_state = {}
@@ -172,14 +183,13 @@ class GrokVideoAdapter:
             provider_state["organization_id"] = actor["organization_id"]
             if channel_account_id is not None:
                 provider_state["channel_account_id"] = str(channel_account_id)
-            provider_state["budget_limit"] = str(budget_limit or os.getenv("VIDEO_GROK_DEFAULT_BUDGET_LIMIT", "2"))
         with self.locked():
             old = self.executor.tasks.find_idempotency(request["project_id"], idempotency_key)
             if old:
                 if old.input_digest != digest:
                     raise TaskConflict("idempotency_conflict")
                 old_state = old.provider_state or {}
-                if (any(old_state.get(k) != provider_state.get(k) for k in ("channel_account_id", "budget_limit"))
+                if (old_state.get("channel_account_id") != provider_state.get("channel_account_id")
                         or any((old.authority or {}).get(k) != (actor or {}).get(k) for k in ("user_id", "organization_id"))):
                     raise TaskConflict("idempotency_conflict")
                 return old
@@ -216,6 +226,8 @@ class GrokVideoAdapter:
                 "X-Organization-Id": str(org), "X-Caller-Id": "video-mcp"}
 
     def submit(self, rec):
+        if (rec.provider_state or {}).get("budget_limit") is not None:
+            raise ValueError("unsupported_parameter")
         p = rec.request
         if not self.enabled:
             return rec  # Disabling the channel stops undispatched work only.
@@ -244,7 +256,6 @@ class GrokVideoAdapter:
                         "capability": "video",
                         "payload": payload,
                         "account_id": state.get("channel_account_id"),
-                        "budget_limit": state.get("budget_limit") or "2",
                     }, timeout=60)
                 if not r.is_success:
                     check_response(r, 'grok', accepted=False if r.status_code in {400,401,403,404,409,422,429} else None)

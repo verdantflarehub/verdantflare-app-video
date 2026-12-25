@@ -36,6 +36,7 @@ test('restored Draft stays unavailable through quote and upload callbacks, and W
     mode:'reference_to_video',resolution:'480p',ratio:'16:9',duration:4});
   assert.equal(node('model').value, 'seedance_2_5_draft');
   assert.equal(node('quote').disabled, true);
+  assert.equal(node('submit').disabled, true);
   assert.match(root.innerHTML, /Seedance 2.5 Draft：供应商暂不可用/);
   assert.match(root.innerHTML, /参考生成可自行选择 Wan 3.0/);
   assert.match(root.innerHTML, /value="seedance_2_5_draft" disabled/);
@@ -50,6 +51,7 @@ test('restored Draft stays unavailable through quote and upload callbacks, and W
   node('mode').value = 'text_to_video';
   assert.equal(node('quote').disabled, false);
   assert.equal(node('price').textContent, '待报价');
+  assert.equal(node('submit').disabled, false);
   await node('quote').onclick();
   assert.equal(calls.filter(path => path.endsWith('/preflight')).length, 1);
   assert.equal(node('submit').disabled, false);

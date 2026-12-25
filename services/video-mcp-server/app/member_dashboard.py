@@ -1,10 +1,6 @@
 """Higgsfield member pages: project-authorized operations, no management proxy."""
-from datetime import UTC, datetime
-from contextlib import contextmanager
-import hashlib
 import json
 import os
-import sqlite3
 import threading
 
 import httpx
@@ -33,25 +29,10 @@ class MemberDashboard:
         self.adapter = self.executor.higgsfield
         self.lock = threading.RLock()
 
-    @contextmanager
-    def quotes(self):
-        root = self.executor.tasks.root
-        root.mkdir(parents=True, exist_ok=True)
-        path = root / 'higgsfield-web-quotes.sqlite3'
-        db = sqlite3.connect(path, timeout=30)
-        os.chmod(path, 0o600)
-        try:
-            db.execute('CREATE TABLE IF NOT EXISTS quotes (identity TEXT PRIMARY KEY, value TEXT NOT NULL)')
-            with db:
-                yield db
-        finally:
-            db.close()
-
     def identity(self, project, attempt):
-        actor = self.adapter.authorize(project)
+        self.adapter.authorize(project)
         if not isinstance(attempt, str) or not 1 <= len(attempt) <= 128:
             raise ValueError('invalid_attempt')
-        return hashlib.sha256(json.dumps([actor, project, attempt], sort_keys=True).encode()).hexdigest()
 
     def record(self, task):
         record = self.executor.tasks.get(task)
@@ -69,13 +50,13 @@ class MemberDashboard:
         # This rejected supplier combination remains unavailable in the webpage.
         if inputs.model == 'grok_video_v15_lite' and inputs.references.images:
             raise MemberError('image_to_video_not_verified')
-        values = inputs.model_dump(exclude={'title', 'idempotency_key', 'route', 'quality_profile', 'postprocess', 'channel_account_id', 'budget_limit', 'workflow_params'})
+        values = inputs.model_dump(exclude={'title', 'idempotency_key', 'route', 'quality_profile', 'postprocess', 'channel_account_id', 'workflow_params'})
         request, digest = self.adapter.normalize(**values)
         return inputs, request, digest
 
     def preflight(self, body):
         # Authorize before resolving any referenced content.
-        identity = self.identity(body.get('project_id'), body.get('idempotency_key'))
+        self.identity(body.get('project_id'), body.get('idempotency_key'))
         inputs, request, digest = self.normalize(body)
         self.executor.require_channel('higgsfield', inputs.model)
         if not self.adapter.enabled or not self.adapter.configured():
@@ -85,13 +66,10 @@ class MemberDashboard:
             raise MemberError('quote_admission_unavailable', 503)
         value = {'input_digest': digest, 'quoted_credits': quote['credits'],
                  **{k:quote[k] for k in ('can_submit','blocked_reason','observed_at','expires_at')}}
-        with self.lock, self.quotes() as db:
-            db.execute('INSERT OR REPLACE INTO quotes VALUES (?,?)',
-                       (identity, json.dumps({'quote': value})))
         return value
 
     def create(self, body):
-        identity = self.identity(body.get('project_id'), body.get('idempotency_key'))
+        self.identity(body.get('project_id'), body.get('idempotency_key'))
         inputs, request, digest = self.normalize(body)
         with self.lock, self.executor.tasks.exclusive():
             old = self.executor.tasks.find_idempotency(inputs.project_id, inputs.idempotency_key)
@@ -102,27 +80,11 @@ class MemberDashboard:
                 record = old
             else:
                 self.executor.require_channel('higgsfield', inputs.model)
-                with self.quotes() as db:
-                    row = db.execute('SELECT value FROM quotes WHERE identity=?', (identity,)).fetchone()
-                if not row:
-                    raise MemberError('quote_required')
-                saved = json.loads(row[0])['quote']
-                if saved['input_digest'] != digest:
-                    raise MemberError('quote_changed')
-                if datetime.fromisoformat(saved['expires_at']) <= datetime.now(UTC):
-                    raise MemberError('quote_expired')
-                if not saved['can_submit']:
-                    raise MemberError(saved['blocked_reason'] or 'quote_blocked')
-                current = self.adapter.quote(request)
-                if not current.get('can_submit'):
-                    raise MemberError(current.get('blocked_reason') or 'quote_blocked')
-                if current['credits'] != saved['quoted_credits']:
-                    raise MemberError('quote_changed')
                 title = titles.validate_title(inputs.title) if inputs.title else None
                 marker = titles.PROVIDED_TITLE.set(title)
                 try:
                     record = self.adapter.generate(idempotency_key=inputs.idempotency_key,
-                        price_ceiling=current['credits'], **inputs.model_dump(exclude={'title','idempotency_key','route','quality_profile','postprocess','channel_account_id','budget_limit','workflow_params'}))
+                        **inputs.model_dump(exclude={'title','idempotency_key','route','quality_profile','postprocess','channel_account_id','workflow_params'}))
                 finally:
                     titles.PROVIDED_TITLE.reset(marker)
         # Rating projection may initialize WAL on a second connection. Commit

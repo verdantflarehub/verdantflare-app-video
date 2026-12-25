@@ -81,7 +81,6 @@ class FalRouteTest(unittest.TestCase):
                 "audios": [],
             },
             "route": "fal",
-            "budget_limit": "1.00",
         }
         value.update(updates)
         return value
@@ -155,7 +154,7 @@ class FalRouteTest(unittest.TestCase):
         client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False)
         executor = VideoExecutor(self.artifacts, self.tasks, client)
         legacy_inputs = self.inputs()
-        for key in ('route', 'idempotency_key', 'budget_limit'):
+        for key in ('route', 'idempotency_key'):
             legacy_inputs.pop(key)
         normalized, digest = executor.fal.normalize(**legacy_inputs)
         submitted = self.tasks.create(project_id='demo', idempotency_key='historical', input_digest=digest,
@@ -210,7 +209,7 @@ class FalRouteTest(unittest.TestCase):
                 self.assertEqual(request.headers["X-Organization-Id"], "org-one")
                 self.assertEqual(request.headers["Authorization"], "Bearer " + "g" * 40)
                 self.assertEqual(json.loads(request.content)["model_id"], "minimax/h3/reference-to-video")
-                self.assertEqual(json.loads(request.content)['budget_limit'], '1.00')
+                self.assertNotIn('budget_limit', json.loads(request.content))
                 self.assertEqual(request.headers['X-Caller-Id'], 'video-mcp')
                 return httpx.Response(200, json={"call_id": gateway_id, "state": "queued", "accepted": True})
             if request.url.path.endswith("/result"):
@@ -392,7 +391,7 @@ class FalRouteTest(unittest.TestCase):
             executor.generate(**self.inputs(idempotency_key='budget'))
             from app.tasks import TaskConflict
             with self.assertRaises(TaskConflict):
-                executor.generate(**self.inputs(idempotency_key='budget', budget_limit='2.00'))
+                executor.generate(**self.inputs(idempotency_key='budget', prompt='changed intent'))
 
     def test_result_corrupt_range_is_rejected(self):
         def corrupt(request):

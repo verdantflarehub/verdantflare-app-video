@@ -1902,8 +1902,8 @@ class VideoExecutor:
                  references: dict[str, list[dict[str, str]]], route: str | None = None,
                  quality_profile: str | None = None, mode: str | None = None,
                  resolution: str | None = None, postprocess: dict | None = None,
-                 channel_account_id: str | None = None, budget_limit: str | None = None,
-                 price_ceiling: float | None = None, audio_guidance: str | None = None,
+                 channel_account_id: str | None = None,
+                 audio_guidance: str | None = None,
                  image_guidance: str | None = None,
                  image_guides=None,
                  workflow_params: dict[str, object] | None = None,
@@ -1923,8 +1923,8 @@ class VideoExecutor:
                 return self.apimart.create(project_id=project_id, idempotency_key=idempotency_key,
                     model=model, prompt=prompt, mode=mode, duration_seconds=duration_seconds,
                     aspect_ratio=aspect_ratio, resolution=resolution, references=references,
-                    channel_account_id=channel_account_id, budget_limit=budget_limit,
-                    price_ceiling=price_ceiling, workflow_params=workflow_params,
+                    channel_account_id=channel_account_id,
+                    workflow_params=workflow_params,
                     quality_profile=quality_profile, postprocess=postprocess, audio_guidance=audio_guidance,
                     image_guidance=image_guidance, image_guides=image_guides, upscale=upscale)
             from .singularity import check_audio_guidance, check_image_guidance
@@ -1932,10 +1932,8 @@ class VideoExecutor:
             check_image_guidance(image_guidance, service)
             from .image_guides import check_route as check_image_guides
             check_image_guides(image_guides, service, image_guidance)
-            if route != "higgsfield" and price_ceiling is not None:
-                raise ValueError("price_ceiling_not_supported")
-            if route not in {'fal', 'grok', 'google', 'google-flow', 'jimeng'} and (channel_account_id is not None or budget_limit is not None):
-                raise ValueError('channel_budget_not_supported')
+            if route not in {'fal', 'grok', 'google', 'google-flow', 'jimeng'} and channel_account_id is not None:
+                raise ValueError('channel_account_not_supported')
             if route not in {"comfyui", "jimeng"} and workflow_params is not None:
                 raise ValueError("unsupported_parameter")
             if route != "google-flow" and upscale is not None:
@@ -1955,7 +1953,6 @@ class VideoExecutor:
                     mode=mode,
                     resolution=resolution,
                     workflow_params=workflow_params,
-                    budget_limit=budget_limit,
                 )
             if route == "comfyui":
                 with self.tasks.exclusive():
@@ -1977,25 +1974,24 @@ class VideoExecutor:
                     return self.google_flow.generate(project_id=project_id, idempotency_key=idempotency_key,
                         model=model, prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
                         references=references, quality_profile=quality_profile, mode=mode, resolution=resolution,
-                        budget_limit=budget_limit, channel_account_id=channel_account_id, upscale=upscale)
+                        channel_account_id=channel_account_id, upscale=upscale)
             if route == "higgsfield":
                 with self.tasks.exclusive():
                     return self.higgsfield.generate(project_id=project_id, idempotency_key=idempotency_key,
                         model=model, prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
-                        references=references, quality_profile=quality_profile, mode=mode, resolution=resolution,
-                        price_ceiling=price_ceiling)
+                        references=references, quality_profile=quality_profile, mode=mode, resolution=resolution)
             if route == "grok":
                 with self.tasks.exclusive():
                     return self.grok.generate(project_id=project_id, idempotency_key=idempotency_key,
                         model=model, prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
                         references=references, quality_profile=quality_profile, mode=mode, resolution=resolution,
-                        channel_account_id=channel_account_id, budget_limit=budget_limit)
+                        channel_account_id=channel_account_id)
             if route == "google":
                 with self.tasks.exclusive():
                     return self.google.generate(project_id=project_id, idempotency_key=idempotency_key,
                         model=model, prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
                         references=references, quality_profile=quality_profile, mode=mode, resolution=resolution,
-                        channel_account_id=channel_account_id, budget_limit=budget_limit)
+                        channel_account_id=channel_account_id)
             model = model or "minimax-h3-ref2va"
             aspect_ratio = aspect_ratio or "16:9"
             if route == "fal":
@@ -2008,7 +2004,7 @@ class VideoExecutor:
                     return self.fal.generate(project_id=project_id, idempotency_key=idempotency_key,
                                              model=model, prompt=prompt, duration_seconds=duration_seconds,
                                              aspect_ratio=aspect_ratio, references=references,
-                                             channel_account_id=channel_account_id, budget_limit=budget_limit,
+                                             channel_account_id=channel_account_id,
                                              resolution=resolution)
             allowed_modes = {None, "reference_to_video"} if service in MODERN_H3_SERVICES else {None}
             if mode not in allowed_modes or resolution is not None:

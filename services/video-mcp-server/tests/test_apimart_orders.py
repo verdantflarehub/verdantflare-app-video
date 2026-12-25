@@ -42,6 +42,8 @@ def test_video_order(tmp_path, monkeypatch, model, fail_first):
     def channel(req):
         seen.append((req.method, req.url.path))
         assert req.headers["X-Project-Id"] == "project"
+        if req.url.path.endswith("/preflight") or req.url.path == "/v1/calls":
+            assert not {"budget_limit", "price_ceiling"} & json.loads(req.content).keys()
         if req.url.path.endswith("/preflight"):
             return httpx.Response(200, json={"model": model, "reserved": False, "estimate_usd": "1"})
         if req.url.path == "/v1/calls":
@@ -86,7 +88,7 @@ def test_video_order(tmp_path, monkeypatch, model, fail_first):
         executor.apimart.client = connection
         req = dict(project_id="project", idempotency_key="once", prompt="sky", model=model, route="apimart",
                    references={}, duration_seconds=5, aspect_ratio="16:9", mode="text_to_video",
-                   channel_account_id="account", price_ceiling=1, budget_limit="2",
+                   channel_account_id="account",
                    workflow_params={"generate_audio": False})
         preflight = server.video_preflight(**{k: v for k, v in req.items() if k != "idempotency_key"})
         assert not preflight.is_error, preflight.content

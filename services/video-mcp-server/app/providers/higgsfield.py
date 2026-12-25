@@ -186,7 +186,7 @@ class HiggsfieldAdapter(MembershipAccess):
         digest = "sha256:" + hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         return value, digest
 
-    def generate(self, *, idempotency_key, price_ceiling=None, **kwargs):
+    def generate(self, *, idempotency_key, **kwargs):
         actor = self.authorize(kwargs["project_id"])
         old = self.executor.tasks.find_idempotency(kwargs["project_id"], idempotency_key)
         if old and (old.service != "higgsfield" or not old.authority or
@@ -194,14 +194,9 @@ class HiggsfieldAdapter(MembershipAccess):
                     old.authority.get("user_id") != actor["user_id"]):
             raise TaskConflict("idempotency_conflict")
         request, digest = self.normalize(**kwargs)
-        if price_ceiling is not None:
-            import math
-            if type(price_ceiling) not in (int, float) or not math.isfinite(price_ceiling) or price_ceiling < 0:
-                raise ValueError("invalid_price_ceiling")
-            request["price_ceiling"] = price_ceiling
         if old:
             # A changed default binding cannot silently redirect a replay.
-            if old.input_digest != digest or old.request.get("price_ceiling") != price_ceiling:
+            if old.input_digest != digest:
                 raise TaskConflict("idempotency_conflict")
             return old
         if not self.enabled or not self.configured():
@@ -261,17 +256,20 @@ class HiggsfieldAdapter(MembershipAccess):
         check_response(response, "higgsfield", accepted=False)
         data = response.json()
         value = data.get("credits")
+        if "credits" in data and value is None:
+            return data
         import math
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError("invalid_cost")
         return data
 
     def payload(self, record):
+        if record.request.get("price_ceiling") is not None:
+            raise ValueError("unsupported_parameter")
         p = record.request
         generation = self.generation_payload(p)
         return {"request_id": record.video_task_id, "binding_id": p["binding_id"], "project_id": record.project_id,
                 "organization_id": record.authority["organization_id"], "user_id": record.authority["user_id"],
-                **({"price_ceiling": p["price_ceiling"]} if "price_ceiling" in p else {}),
                 "generation": generation}
 
     def headers(self):

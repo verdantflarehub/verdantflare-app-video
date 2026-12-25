@@ -127,8 +127,7 @@ class APIMartAdapter:
     def submit(self, org, task, request, resolve=None):
         project = request["project_id"]
         body = dict(task_id=identifier(task), operation_id=task, model=request["model"],
-                    account_id=identifier(request["channel_account_id"]), parameters=self.prepare(request, resolve),
-                    price_ceiling=request["price_ceiling"], budget_limit=request["budget_limit"])
+                    account_id=identifier(request["channel_account_id"]), parameters=self.prepare(request, resolve))
         try:
             result = self.exchange(org, project, "", body)
         except httpx.TransportError:

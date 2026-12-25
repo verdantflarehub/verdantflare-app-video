@@ -1,5 +1,4 @@
 """Video member adapter for the Google Flow jobs mapping."""
-from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import os
@@ -114,8 +113,8 @@ class GoogleFlowAdapter(MembershipAccess):
             ))
         return result
 
-    def normalize(self, project_id, prompt, model, duration_seconds, aspect_ratio, references,
-                  mode=None, resolution=None, quality_profile=None, budget_limit=None, channel_account_id=None,
+    def _spec(self, project_id, prompt, model, duration_seconds, aspect_ratio, references,
+                  mode=None, resolution=None, quality_profile=None, channel_account_id=None,
                   upscale=None):
         if model not in MODEL_SPECS or quality_profile is not None or resolution is not None:
             raise ValueError("unsupported_parameter")
@@ -146,15 +145,11 @@ class GoogleFlowAdapter(MembershipAccess):
                     or not isinstance(ref["purpose"], str) or not ref["purpose"].strip()
                     or ref["purpose"] in {"first_frame", "last_frame"}):
                 raise ValueError("invalid_reference")
-            _, info = self.reference_source(project_id, ref["artifact_id"], "image")
-            sources.append(info)
         video_sources = []
         for ref in videos:
             if (not isinstance(ref, dict) or set(ref) != {"artifact_id", "purpose"}
                     or not isinstance(ref["purpose"], str) or not ref["purpose"].strip()):
                 raise ValueError("invalid_reference")
-            _, info = self.reference_source(project_id, ref["artifact_id"], "video")
-            video_sources.append(info)
         if videos:
             allowed_modes = {"video_editing", "reference_to_video"}
             resolved_mode = mode if mode in allowed_modes else "video_editing"
@@ -164,23 +159,33 @@ class GoogleFlowAdapter(MembershipAccess):
             resolved_mode = "text_to_video"
         if resolved_mode not in spec["modes"] or (mode is not None and mode != resolved_mode):
             raise ValueError("mode_reference_mismatch")
-        budget = None
-        if budget_limit is not None:
-            try:
-                value = Decimal(str(budget_limit))
-            except InvalidOperation:
-                raise ValueError("invalid_budget_limit") from None
-            if not value.is_finite() or not 0 < value <= 2**31-1 or value != value.to_integral_value():
-                raise ValueError("invalid_budget_limit")
-            budget = int(value)
         request = dict(route=ROUTE, model=model, gateway_profile=self.profile, project_id=project_id,
                        duration_seconds=duration_seconds, aspect_ratio=aspect_ratio or "16:9", mode=resolved_mode,
                        prompt=prompt, references={"images":images, "videos":videos, "audios":[]}, sources=sources,
-                       video_sources=video_sources, budget_limit=budget)
+                       video_sources=video_sources)
         if upscale is not None:
             request["upscale"] = upscale
         if channel_account_id is not None:
             request["channel_account_id"] = channel_account_id
+        return request
+
+    def budget_spec(self, **params):
+        from ..artifacts import ARTIFACT_ID_PATTERN
+        request = self._spec(**params)
+        for kind in ("images", "videos"):
+            for ref in request["references"][kind]:
+                fixed = ref["artifact_id"]
+                if not isinstance(fixed, str) or not ARTIFACT_ID_PATTERN.fullmatch(fixed):
+                    raise ValueError("invalid_reference")
+        # The gateway prices by model. Do not resolve, upload or transmit project media.
+        return dict(request, prompt="budget")
+
+    def normalize(self, *args, **kwargs):
+        request = self._spec(*args, **kwargs)
+        for kind, field in (("image", "sources"), ("video", "video_sources")):
+            for ref in request["references"][kind + "s"]:
+                _, info = self.reference_source(request["project_id"], ref["artifact_id"], kind)
+                request[field].append(info)
         return request, "sha256:" + hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
 
     def headers(self, project, actor):
@@ -205,8 +210,6 @@ class GoogleFlowAdapter(MembershipAccess):
         if request.get("upscale"):
             args["upscale"] = request["upscale"]
         result = dict(model=request["model"], capability="video", parameters=args)
-        if request["budget_limit"] is not None:
-            result["budget_limit"] = request["budget_limit"]
         if request.get("channel_account_id"):
             result["channel_account_id"] = request["channel_account_id"]
         return result
@@ -223,9 +226,11 @@ class GoogleFlowAdapter(MembershipAccess):
         if account.get("authorized") is not True:
             raise ChannelError("authorization_required", source=ROUTE, accepted=False)
         quote = self.response(self.client.post(self.url+"/v1/cost",headers=headers,json=self.payload(request))).get("credits")
+        if quote is None:
+            return None
         if type(quote) is not int or quote < 0 or type(account.get("credits")) is not int:
             raise ValueError("invalid_cost")
-        if quote > account["credits"] or (request["budget_limit"] is not None and quote > request["budget_limit"]):
+        if quote > account["credits"]:
             raise ChannelError("quota_exhausted", source=ROUTE, accepted=False)
         return quote
 
@@ -246,7 +251,9 @@ class GoogleFlowAdapter(MembershipAccess):
         tasks = self.executor.tasks
         old = tasks.find_idempotency(request["project_id"],idempotency_key)
         if old:
-            if old.input_digest != digest or old.authority != actor:
+            legacy = {**request, "budget_limit": old.request.get("budget_limit")}
+            original = "sha256:" + hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()
+            if old.input_digest not in {digest, original} or old.authority != actor:
                 raise TaskConflict("idempotency_conflict")
             return old
         quote = self.check(request,actor)
@@ -266,6 +273,8 @@ class GoogleFlowAdapter(MembershipAccess):
                 actor = self.authorize(record.project_id, record.authority)
                 headers = self.headers(record.project_id,actor)
                 if not (record.provider_state or {}).get("submission_intent"):
+                    if record.request.get("budget_limit") is not None:
+                        raise ValueError("unsupported_parameter")
                     self.check(record.request,actor)
                     for ref, expected in zip(record.request["references"]["images"],record.request["sources"],strict=True):
                         path, info = self.reference_source(record.project_id, ref["artifact_id"],"image")

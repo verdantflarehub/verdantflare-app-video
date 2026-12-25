@@ -121,12 +121,29 @@ class GoogleFlowTests(unittest.TestCase):
 
     def create(self, **changes):
         args = dict(route="google-flow",project_id=self.project,idempotency_key="scene",model="veo-lite",
-                    prompt="paper boat",duration_seconds=4,aspect_ratio="16:9",references={},budget_limit="6")
+                    prompt="paper boat",duration_seconds=4,aspect_ratio="16:9",references={})
         return self.exe.generate(**(args | changes))
 
     def poll(self, record):
         with patch("app.artifact_output.httpx.Client",side_effect=lambda **kw:self.client_type(transport=self.transport,**kw)):
             return self.exe.status(record.video_task_id)
+
+    def test_price_with_reference_never_reads_or_uploads_it(self):
+        from app.budget import price
+        actor = dict(organization_id=self.org, user_id=self.user)
+        args = dict(project_id=self.project, model="veo-lite", prompt="secret",
+                    references={"images": [dict(artifact_id="art_" + secrets.token_hex(16), purpose="subject")]})
+        basis = dict(reference_count=1, duration_seconds=4)
+        with patch.object(self.adapter, "reference_source", side_effect=AssertionError), \
+                patch.object(self.client, "post", wraps=self.client.post) as post:
+            self.assertEqual(price(self.exe, actor, "google-flow", args, basis), 3)
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(post.call_args.kwargs["json"]["parameters"],
+                             dict(prompt="budget", duration=4, aspect="16:9"))
+            with self.assertRaises(PermissionError):
+                price(self.exe, dict(actor, organization_id="other"), "google-flow", args, basis)
+            self.assertEqual(post.call_count, 1)
+        self.assertEqual((self.posts, self.uploads), (0, []))
 
     def test_mismatch_is_preserved_without_another_fetch(self):
         from app.generation_orders import snapshot
@@ -146,7 +163,7 @@ class GoogleFlowTests(unittest.TestCase):
         self.assertFalse(self.uploads)
         self.assertEqual(self.poll(rec).status,"succeeded")
         self.assertEqual(self.payloads,[dict(request_id=rec.video_task_id,capability="video",model="veo-lite",
-            parameters=dict(prompt="paper boat",duration=4,aspect="16:9",reference_images=self.uploads),budget_limit=6)])
+            parameters=dict(prompt="paper boat",duration=4,aspect="16:9",reference_images=self.uploads))])
         self.assertEqual(self.uploads,[asset.sha256])
         self.assertEqual(channel_label(task_channel(rec)),"Google Flow")
 
@@ -155,7 +172,7 @@ class GoogleFlowTests(unittest.TestCase):
         rec=self.create()
         self.assertEqual(self.create().video_task_id,rec.video_task_id)
         with self.assertRaises(TaskConflict):
-            self.create(budget_limit="7")
+            self.create(prompt="changed intent")
         self.assertEqual(self.poll(rec).runtime_stage,"submission_unknown")
         self.assertEqual(self.poll(rec).runtime_stage,"submission_unknown")
         self.assertEqual(self.posts,1)

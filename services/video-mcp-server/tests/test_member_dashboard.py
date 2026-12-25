@@ -39,14 +39,13 @@ class MemberDashboardTest(unittest.TestCase):
     def post(self, path, body=None):
         return self.http.post('/api/higgsfield/'+path, json=self.body if body is None else body)
 
-    def test_quote_creates_no_task_and_changed_input_requires_new_quote(self):
+    def test_quote_creates_no_task_and_does_not_lock_later_input(self):
         self.assertEqual(self.post('preflight').status_code,200)
         self.assertEqual(self.member.dashboard.records(),[])
         self.body['prompt']='different boat'
         response=self.post('tasks')
-        self.assertEqual(response.status_code,409)
-        self.assertEqual(response.json()['error'],'quote_changed')
-        self.assertEqual(self.member.dashboard.records(),[])
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(len(self.member.dashboard.records()),1)
 
     def test_disabled_model_rejects_quote_and_new_submit_before_supplier_call(self):
         asset = self.executor.artifacts.create_from_chunks(project_id=fixture.PROJECT, operation='import',
@@ -101,16 +100,16 @@ class MemberDashboardTest(unittest.TestCase):
         second=self.post('tasks')
         self.assertEqual(second.json()['video_task_id'],first.json()['video_task_id'])
         record=self.executor.tasks.get(first.json()['video_task_id'])
-        self.assertEqual(record.request['price_ceiling'],2)
-        self.assertEqual(self.executor.higgsfield.payload(record)['price_ceiling'],2)
+        self.assertNotIn('price_ceiling', record.request)
+        self.assertNotIn('price_ceiling', self.executor.higgsfield.payload(record))
         self.assertEqual(len(self.member.dashboard.records()),1)
         self.assertEqual(self.post('attempt', {k:self.body[k] for k in ('project_id','idempotency_key')}).json()['state'],'found')
 
-    def test_quote_price_increase_does_not_submit(self):
+    def test_quote_price_increase_does_not_set_execution_ceiling(self):
         self.post('preflight')
         self.price=3
-        self.assertEqual(self.post('tasks').json()['error'],'quote_changed')
-        self.assertEqual(self.member.dashboard.records(),[])
+        self.assertEqual(self.post('tasks').status_code,200)
+        self.assertEqual(len(self.member.dashboard.records()),1)
 
     def test_pending_result_returns_original_task_without_creating_again(self):
         self.post('preflight')
@@ -146,13 +145,7 @@ class MemberDashboardTest(unittest.TestCase):
         self.assertEqual(self.http.get('/api/higgsfield/tasks/'+record.video_task_id).status_code,404)
         self.assertEqual(self.http.get('/api/higgsfield/tasks').json(),{'tasks':[]})
 
-    def test_expired_quote_and_wrong_method_are_rejected(self):
-        self.post('preflight')
-        with self.member.quotes() as db:
-            identity=self.member.identity(fixture.PROJECT,'member/one')
-            value=json.loads(db.execute('SELECT value FROM quotes WHERE identity=?',(identity,)).fetchone()[0])
-            value['quote']['expires_at']='2000-01-01T00:00:00+00:00'
-            db.execute('UPDATE quotes SET value=? WHERE identity=?',(json.dumps(value),identity))
-        self.assertEqual(self.post('tasks').json()['error'],'quote_expired')
+    def test_submit_without_quote_and_reject_wrong_method(self):
+        self.assertEqual(self.post('tasks').status_code,200)
         self.assertEqual(self.http.get('/api/higgsfield/preflight').status_code,405)
         self.assertEqual(self.http.get('/api/higgsfield/account').status_code,404)

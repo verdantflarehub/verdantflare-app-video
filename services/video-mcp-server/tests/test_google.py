@@ -87,7 +87,7 @@ class GoogleVideoTest(unittest.TestCase):
         self.assertEqual(posted['model_id'], DEFAULT_MODEL)
         self.assertEqual(posted['payload']['duration_seconds'], 5)
         self.assertEqual(posted['payload']['resolution'], '720p')
-        self.assertEqual(posted['budget_limit'], '2')
+        self.assertNotIn('budget_limit', posted)
         self.assertIsNone(task.provider_state['pricing']['amount'])
         complete = self.poll(task)
         self.assertEqual(complete.status, 'succeeded')
@@ -156,11 +156,11 @@ class GoogleVideoTest(unittest.TestCase):
 
     def test_preflight_uses_same_payload_and_does_not_create_task(self):
         request, _ = self.adapter.normalize(**self.inputs())
-        result = self.adapter.preflight(request, budget_limit='0')
+        result = self.adapter.preflight(request)
         self.assertIsNone(result['quote']['amount'])
         self.assertEqual(result['quote']['known_amount'], '0.34752')
         posted = json.loads(self.requests[-1].content)
-        self.assertEqual(posted['budget_limit'], '0')
+        self.assertNotIn('budget_limit', posted)
         self.assertEqual(posted['payload']['duration_seconds'], 5)
         self.assertIsNone(self.executor.tasks.find_idempotency('demo', 'one'))
         self.assertFalse(any(r.url.path == '/v1/calls' for r in self.requests))
@@ -202,7 +202,7 @@ class GoogleVideoTest(unittest.TestCase):
             self.adapter.generate(idempotency_key='two', **self.inputs())
         self.assertEqual(len(self.requests), count)
         with self.assertRaises(TaskConflict):
-            self.adapter.generate(idempotency_key='one', budget_limit='3', **self.inputs())
+            self.adapter.generate(idempotency_key='one', **(self.inputs() | {'prompt':'changed intent'}))
 
     def test_missing_verified_actor_never_fabricates_identity(self):
         caller = CALLER.set(None)

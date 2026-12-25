@@ -66,7 +66,7 @@ class LipSyncTest(unittest.TestCase):
         self.assertEqual(first.request["prompt_usage"], "task_description_only")
         payload = json.loads(next(r.content for r in self.sent if r.method == "POST"))
         self.assertEqual(payload["model_id"], FAL_LIP_MODEL_ID)
-        self.assertEqual(payload["budget_limit"], "1.00")
+        self.assertNotIn("budget_limit", payload)
         self.assertEqual(set(payload["payload"]), {"image_url", "audio_url", "resolution",
             "enable_transcription", "enable_safety_checker"})
         self.assertEqual(payload["payload"]["resolution"], "480P")

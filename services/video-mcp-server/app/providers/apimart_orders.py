@@ -50,8 +50,7 @@ class APIMartOrders:
         adapter = self.executor.apimart
         params = adapter.prepare(request, lambda *args: resolve_input(self.executor.artifacts, *args))
         return adapter.exchange(actor["organization_id"], project, "/preflight", {
-            "model": request["model"], "parameters": params, "account_id": identifier(request["channel_account_id"]),
-            "price_ceiling": request["price_ceiling"], "budget_limit": request["budget_limit"]})
+            "model": request["model"], "parameters": params, "account_id": identifier(request["channel_account_id"])})
 
     def create(self, adapter, *, project_id, idempotency_key, **request):
         actor = authorize(self.executor.client, project_id)
@@ -60,8 +59,6 @@ class APIMartOrders:
         identifier(request["channel_account_id"])
         if request.get("workflow_params") is not None and not isinstance(request["workflow_params"], dict):
             raise ValueError("unsupported_parameter")
-        if not request["budget_limit"] or not request["price_ceiling"]:
-            raise ValueError("cost_unknown")
         request.update(route="apimart", project_id=project_id, endpoint_profile_id=adapter.profile,
                        workflow_params=request.get("workflow_params") or {}, resolution=request.get("resolution") or "720p")
         if request["model"] == MUSE and request["mode"] == "text_to_video" and request["aspect_ratio"] == "auto":
@@ -70,7 +67,11 @@ class APIMartOrders:
         with self.tasks.exclusive():
             old = self.tasks.find_idempotency(project_id, idempotency_key)
             if old:
-                if old.input_digest != digest or not old.authority or any(old.authority.get(k) != actor[k] for k in ("user_id", "organization_id")):
+                # Old receipts hashed both limits. Rebuild only from the persisted order.
+                historical = {k: old.request[k] for k in ("price_ceiling", "budget_limit") if k in old.request}
+                original = hashlib.sha256(json.dumps({**request, **historical}, sort_keys=True,
+                                                     allow_nan=False).encode()).hexdigest()
+                if old.input_digest not in {digest, original} or not old.authority or any(old.authority.get(k) != actor[k] for k in ("user_id", "organization_id")):
                     raise TaskConflict("idempotency_conflict")
                 return old
             self.executor.require_channel("apimart", request["model"])

@@ -13,7 +13,6 @@ from pathlib import Path
 import time
 import uuid
 from contextlib import nullcontext
-from decimal import Decimal, InvalidOperation
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
@@ -269,16 +268,8 @@ class FalAdapter:
         duration = self._reference_duration(content, os.path.splitext(artifact.filename)[1]) if timed else None
         return self._data_uri(artifact.media_type, content, maximum), duration
 
-    def normalize(
-        self,
-        *,
-        project_id: str,
-        model: str,
-        prompt: str,
-        duration_seconds: int,
-        aspect_ratio: str,
-        references: dict[str, list[dict[str, str]]],
-    ) -> tuple[dict[str, object], str]:
+    @staticmethod
+    def _check_spec(model, prompt, duration_seconds, aspect_ratio, references):
         if model not in {FAL_PUBLIC_MODEL, FAL_SD2_PUBLIC_MODEL, FAL_LIP_PUBLIC_MODEL}:
             raise ValueError("model is not enabled for route fal")
         if not prompt.strip() or not (4 if model == FAL_SD2_PUBLIC_MODEL else 5) <= duration_seconds <= 15:
@@ -305,6 +296,63 @@ class FalAdapter:
             if aspect_ratio != "adaptive":
                 raise ValueError("lip sync derives its aspect ratio from the input image; use adaptive")
 
+    def budget(self, actor, args, basis):
+        from ..artifacts import ARTIFACT_ID_PATTERN
+        model = args.get("model") or FAL_PUBLIC_MODEL
+        lip = model == FAL_LIP_PUBLIC_MODEL
+        refs = args.get("references") or {}
+        aspect = args.get("aspect_ratio") or ("adaptive" if lip else "16:9")
+        mode = "lip_sync" if lip else "reference_to_video"
+        if args.get("mode") not in (None, mode) or args.get("quality_profile") not in (None, "du-0"):
+            raise ValueError("unsupported_parameter")
+        if set(refs) - {"images", "videos", "audios"}:
+            raise ValueError("invalid_references")
+        self._check_spec(model, args["prompt"], basis["duration_seconds"], aspect, refs)
+        for values in refs.values():
+            for ref in values:
+                if not isinstance(ref, dict) or set(ref) != {"artifact_id", "purpose"}:
+                    raise ValueError("invalid_reference")
+                fixed = ref["artifact_id"]
+                if (not isinstance(fixed, str) or not ARTIFACT_ID_PATTERN.fullmatch(fixed)
+                        or not isinstance(ref["purpose"], str) or not ref["purpose"].strip()):
+                    raise ValueError("invalid_reference")
+        resolution = args.get("resolution")
+        supported = {FAL_PUBLIC_MODEL: (None,), FAL_SD2_PUBLIC_MODEL: (None, "480p", "720p"),
+                     FAL_LIP_PUBLIC_MODEL: (None, "480p", "768p")}
+        if resolution not in supported[model]:
+            raise ValueError("invalid_resolution")
+        resolution = resolution or ("768p" if lip else "720p" if model == FAL_SD2_PUBLIC_MODEL else self.resolution)
+        basis.update(model=model, mode=mode, aspect_ratio=aspect, resolution=resolution)
+        if lip:
+            # The billable duration comes from the WAV, never the requested video length.
+            return dict(unit="USD", amount=None, reason_code="audio_duration_unknown")
+        if not self.connected():
+            return None
+        provider = FAL_SD2_MODEL_ID if model == FAL_SD2_PUBLIC_MODEL else self.model_id
+        spec = {key: len(refs.get(key, [])) for key in ("images", "videos", "audios")}
+        spec.update(duration=basis["duration_seconds"], resolution=resolution)
+        response = self.executor.client.post(self.gateway_url + "/v1/cost",
+            headers=self._gateway_headers(actor["organization_id"]), json=dict(model_id=provider, spec=spec), timeout=3)
+        check_response(response, "fal", accepted=False)
+        value = response.json()
+        digest = hashlib.sha256(json.dumps([provider, spec], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if (not isinstance(value, dict) or value.get("model_id") != provider or value.get("input_digest") != digest
+                or not isinstance(value.get("estimate"), dict)):
+            return None
+        return dict(value["estimate"], reason_code=value.get("reason_code"))
+
+    def normalize(
+        self,
+        *,
+        project_id: str,
+        model: str,
+        prompt: str,
+        duration_seconds: int,
+        aspect_ratio: str,
+        references: dict[str, list[dict[str, str]]],
+    ) -> tuple[dict[str, object], str]:
+        self._check_spec(model, prompt, duration_seconds, aspect_ratio, references)
+        images, videos, audios = (references.get(key, []) for key in ("images", "videos", "audios"))
         normalized: dict[str, list[dict[str, str]]] = {"images": [], "videos": [], "audios": []}
         for kind, items, prefix in (
             ("images", images, "image/"),
@@ -421,7 +469,6 @@ class FalAdapter:
         aspect_ratio: str,
         references: dict[str, list[dict[str, str]]],
         channel_account_id: str | None = None,
-        budget_limit: str | None = None,
         resolution: str | None = None,
         identity=None,
     ) -> tuple[dict, str]:
@@ -448,16 +495,6 @@ class FalAdapter:
                 request['channel_account_id'] = str(uuid.UUID(channel_account_id))
             except (ValueError, TypeError, AttributeError):
                 raise ValueError('invalid_channel_account') from None
-        if budget_limit is not None:
-            try:
-                if not isinstance(budget_limit, str) or not 1 <= len(budget_limit) <= 32:
-                    raise ValueError('invalid_budget_limit')
-                ceiling = Decimal(budget_limit)
-                if not ceiling.is_finite() or not 0 < ceiling <= Decimal('1e15') or ceiling.as_tuple().exponent < -8:
-                    raise ValueError('invalid_budget_limit')
-                request['budget_limit'] = format(ceiling, 'f')
-            except InvalidOperation:
-                raise ValueError('invalid_budget_limit') from None
         if self.gateway_url and self.gateway_token:
             from ..delivery import authorize
             actor = authorize(self.executor.client, project_id)
@@ -470,7 +507,7 @@ class FalAdapter:
 
     def preflight(self, *, project_id, prompt, model=None, duration_seconds=5, aspect_ratio=None,
                   references, mode=None, resolution=None, quality_profile=None,
-                  channel_account_id=None, budget_limit=None):
+                  channel_account_id=None):
         selected_model = model or FAL_PUBLIC_MODEL
         expected_mode = 'lip_sync' if selected_model == FAL_LIP_PUBLIC_MODEL else 'reference_to_video'
         if mode not in {None, expected_mode} or quality_profile not in {None, 'du-0'}:
@@ -480,8 +517,7 @@ class FalAdapter:
         request, digest = self._normalize_request(project_id=project_id, model=selected_model,
             prompt=prompt, duration_seconds=duration_seconds,
             aspect_ratio=aspect_ratio or ('adaptive' if selected_model == FAL_LIP_PUBLIC_MODEL else '16:9'),
-            references=references, resolution=resolution, channel_account_id=channel_account_id,
-            budget_limit=budget_limit)
+            references=references, resolution=resolution, channel_account_id=channel_account_id)
         self.executor.require_channel('fal', request['model'])
         if selected_model == FAL_LIP_PUBLIC_MODEL and not self.lip_sync_declared():
             raise ChannelError('capability_not_supported', source='fal', accepted=False)
@@ -495,7 +531,7 @@ class FalAdapter:
             response = self.executor.client.post(self.gateway_url + '/v1/video-preflight',
                 headers=self._gateway_headers(request['organization_id']),
                 json={'model_id': provider_model, 'payload': payload,
-                      'account_id': request.get('channel_account_id'), 'budget_limit': request.get('budget_limit')}, timeout=30)
+                      'account_id': request.get('channel_account_id')}, timeout=30)
         except httpx.HTTPError:
             raise ChannelError('channel_unavailable', source='fal', accepted=False) from None
         check_response(response, 'fal', accepted=False)
@@ -519,11 +555,11 @@ class FalAdapter:
         return result
 
     def generate(self, *, project_id, idempotency_key, model, prompt, duration_seconds, aspect_ratio,
-                 references, channel_account_id=None, budget_limit=None, resolution=None) -> TaskRecord:
+                 references, channel_account_id=None, resolution=None) -> TaskRecord:
         identity = {}
         request, digest = self._normalize_request(identity=identity, project_id=project_id, model=model, prompt=prompt,
             duration_seconds=duration_seconds, aspect_ratio=aspect_ratio, references=references,
-            channel_account_id=channel_account_id, budget_limit=budget_limit, resolution=resolution)
+            channel_account_id=channel_account_id, resolution=resolution)
         if not identity and os.getenv("VIDEO_PROJECT_SERVICE_URL"):
             from ..delivery import authorize
             identity.update(authorize(self.executor.client, project_id))
@@ -532,7 +568,10 @@ class FalAdapter:
             if existing.authority and any(existing.authority.get(k) != identity.get(k)
                                           for k in ("organization_id", "user_id")):
                 raise TaskConflict("idempotency_conflict")
-            if existing.input_digest != digest:
+            legacy = {**request, "budget_limit": existing.request.get("budget_limit")}
+            canonical = json.dumps(legacy, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            original = "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
+            if existing.input_digest not in {digest, original}:
                 raise TaskConflict("idempotency key already exists with different input")
             return existing
         if self.connected():
@@ -582,7 +621,7 @@ class FalAdapter:
                       "model_id": FAL_LIP_MODEL_ID if model == FAL_LIP_PUBLIC_MODEL else
                                   FAL_SD2_MODEL_ID if model == FAL_SD2_PUBLIC_MODEL else self.model_id,
                       "capability": "video", "payload": payload,
-                      "account_id": request.get('channel_account_id'), "budget_limit": request.get('budget_limit')},
+                      "account_id": request.get('channel_account_id')},
                 timeout=75,
             )
         except (httpx.ConnectError, httpx.ConnectTimeout):

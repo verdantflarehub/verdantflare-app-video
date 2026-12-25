@@ -1,11 +1,12 @@
 "use strict";
 (() => {
   const modes = { reference_to_video: ['R2V', '参考生视频'], text_to_video: ['T2V', '文生视频'], image_to_video: ['I2V', '图生视频'], first_last_frame_to_video: ['F2V', '首尾帧视频'] };
-  const errors = { quote_required: '请先获取当前参数的报价。', quote_changed: '参数或价格已变化，请重新报价。', quote_expired: '报价已过期，请重新报价。', permission_denied: '当前项目不可访问，请选择其他项目。', account_budget_exceeded: '团队可用额度或条数不足，请联系维护人员。', account_concurrency_exceeded: '当前已有任务运行，请稍后报价。', account_reconciliation_required: '渠道有待确认的提交，请先查询原任务。', insufficient_credits: '渠道可用 Credits 不足。', authorization_required: '会员授权需要维护，请联系维护人员。', invalid_request: '请检查提示词、规格和参考素材是否满足当前模式要求。', image_to_video_not_verified: '该图生组合暂不可用。', channel_unavailable: '渠道暂不可用，请稍后重试。', not_found: '未找到任务或素材。' };
+  // Older servers may still return these codes for existing attempts.
+  const errors = { quote_required: '旧版服务要求报价，请核对原任务。', quote_changed: '旧版报价已变化，请核对原任务后重新报价。', quote_expired: '旧版报价已过期，请核对原任务后重新报价。', permission_denied: '当前项目不可访问，请选择其他项目。', account_budget_exceeded: '团队可用额度或条数不足，请联系维护人员。', account_concurrency_exceeded: '当前已有任务运行，请稍后报价。', account_reconciliation_required: '渠道有待确认的提交，请先查询原任务。', insufficient_credits: '渠道可用 Credits 不足。', authorization_required: '会员授权需要维护，请联系维护人员。', invalid_request: '请检查提示词、规格和参考素材是否满足当前模式要求。', image_to_video_not_verified: '该图生组合暂不可用。', channel_unavailable: '渠道暂不可用，请稍后重试。', not_found: '未找到任务或素材。' };
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]);
   const root = document.createElement('section'); root.className = 'hf-member'; root.hidden = true;
   document.querySelector('.market-page').append(root);
-  let capabilities = [], projects = [], assets = [], selected = new Map(), quote = null, inputRevision = 0;
+  let capabilities = [], projects = [], assets = [], selected = new Map(), inputRevision = 0;
   let epoch = 0, poll, quoteTimer, pending = null, busy = false, page = '', task = null, restored = false;
   let draft = {}, filter = { q:'', status:'all', project:'' }, urls = new Map();
   const $ = id => root.querySelector('#hf-' + id);
@@ -45,7 +46,7 @@
     if (!$('project')) return;
     draft = Object.fromEntries(['project','model','mode','title','prompt','duration','resolution','ratio'].map(k => [k, $(k).value]));
   }
-  function invalidate() { quote = null; inputRevision++; clearTimeout(quoteTimer); if ($('submit')) $('submit').disabled = true; if ($('price')) $('price').textContent = '待报价'; if ($('quote-state')) $('quote-state').textContent = '参数变化后需重新报价。'; }
+  function invalidate() { inputRevision++; clearTimeout(quoteTimer); updateQuoteButton(); if ($('price')) $('price').textContent = '待报价'; if ($('quote-state')) $('quote-state').textContent = '可查询当前参数的预计积分。'; }
   function modelChanged() {
     const cap = capabilities.find(c => c.model === $('model').value);
     if (!cap) return;
@@ -121,7 +122,11 @@
     return {project_id:draft.project,idempotency_key:attempt,title:draft.title||null,route:'higgsfield',model:draft.model,mode:draft.mode,prompt:draft.prompt,duration_seconds:Number(draft.duration),aspect_ratio:draft.ratio,resolution:draft.resolution,references};
   }
   function lockInputs(locked) { root.querySelectorAll('#hf-inputs input, #hf-inputs select, #hf-inputs textarea, #hf-upload').forEach(el => el.disabled = locked); }
-  function updateQuoteButton() { if ($('quote')) $('quote').disabled = busy || !!pending || capabilities.find(c => c.model === $('model')?.value)?.can_submit !== true; }
+  function updateQuoteButton() {
+    const blocked = busy || !!pending || capabilities.find(c => c.model === $('model')?.value)?.can_submit !== true;
+    if ($('quote')) $('quote').disabled = blocked;
+    if ($('submit')) $('submit').disabled = blocked;
+  }
   async function createPage(generation) {
     shell('新建视频', '模型 × 渠道 · 项目素材与会员额度统一使用', '<p id="hf-loading">正在读取可用项目与模型…</p>');
     const [ps, cs] = await Promise.all([request('projects'), request('capabilities')]);
@@ -132,7 +137,7 @@
     const alternatives = capabilities.filter(c => c.can_submit === true && c.modes?.includes('reference_to_video'));
     const availabilityHint = unavailable.length ? '<p class="hf-muted" role="status">' + unavailable.map(c => esc(names[c.model])).join('、') + '：供应商暂不可用。' + (alternatives.length ? '参考生成可自行选择 ' + alternatives.map(c => esc(names[c.model])).join('、') + '，所需规格与费用以新报价为准。' : '请另选可用模型。') + '</p>' : '';
     const keepSelected = [...selected.values()];
-    shell('新建视频', '模型 × 渠道 · 项目素材与会员额度统一使用', `<div class="hf-layout"><div id="hf-inputs">${availabilityHint}<section class="hf-panel"><h2>项目与模型</h2><div class="hf-fields"><label>项目<select id="hf-project"><option value="">请选择项目</option>${projects.map(p=>`<option value="${esc(p.project_id)}">${esc(p.name)}</option>`).join('')}</select></label><label>调用渠道<select disabled><option>Higgsfield</option></select></label><label>模型<select id="hf-model"><option value="">请选择模型</option>${capabilities.map(c=>`<option value="${esc(c.model)}" ${c.can_submit===true?'':'disabled'}>${esc(names[c.model])}${c.can_submit===true?'':' · ' + esc(availability(c))}</option>`).join('')}</select></label><label>生成模式<select id="hf-mode"></select></label><label class="hf-wide">视频名称（可选）<input id="hf-title" maxlength="64" placeholder="为本次视频命名"></label></div><button class="button" id="hf-more-projects" ${ps.next_cursor?'':'hidden'}>加载更多项目</button></section><section class="hf-panel"><h2>输入内容</h2><label>提示词<textarea id="hf-prompt" maxlength="10000" placeholder="描述人物、动作、场景和镜头；说明每项参考素材的作用。"></textarea></label><div id="hf-references"><h3>参考素材</h3><p id="hf-ref-help" class="hf-muted"></p><div id="hf-assets" class="hf-assets"></div><label class="hf-actions">上传图片或视频<input id="hf-upload" type="file" accept="image/png,image/jpeg,image/webp,video/mp4" multiple></label><p class="hf-muted">图片最多 10 MB，视频最多 128 MB。上传中断后重新选择同一文件可续传。</p><p id="hf-upload-state" role="status"></p></div></section><section class="hf-panel"><h2>视频规格</h2><div class="hf-fields"><label>时长（秒）<input id="hf-duration" type="number" step="1"></label><label>分辨率<select id="hf-resolution"></select></label><label>画幅<select id="hf-ratio"></select></label></div></section></div><aside class="hf-panel"><h2>费用与可用性</h2><p id="hf-identity"></p><p class="hf-price"><span id="hf-price">待报价</span> <small>Credits</small></p><p id="hf-quote-state" class="hf-muted">报价有效期 60 秒，提交时再次核验。</p><div class="hf-actions"><button class="button" id="hf-quote">获取报价</button><button class="button primary" id="hf-submit" disabled>提交视频</button><button class="button" id="hf-recover" hidden>查询原提交</button></div><p class="hf-muted">预计消费不等于实际扣费。CLI 使用 Credits；网页 Unlimited 排队权益不适用于此入口。</p></aside></div>`);
+    shell('新建视频', '模型 × 渠道 · 项目素材与会员额度统一使用', `<div class="hf-layout"><div id="hf-inputs">${availabilityHint}<section class="hf-panel"><h2>项目与模型</h2><div class="hf-fields"><label>项目<select id="hf-project"><option value="">请选择项目</option>${projects.map(p=>`<option value="${esc(p.project_id)}">${esc(p.name)}</option>`).join('')}</select></label><label>调用渠道<select disabled><option>Higgsfield</option></select></label><label>模型<select id="hf-model"><option value="">请选择模型</option>${capabilities.map(c=>`<option value="${esc(c.model)}" ${c.can_submit===true?'':'disabled'}>${esc(names[c.model])}${c.can_submit===true?'':' · ' + esc(availability(c))}</option>`).join('')}</select></label><label>生成模式<select id="hf-mode"></select></label><label class="hf-wide">视频名称（可选）<input id="hf-title" maxlength="64" placeholder="为本次视频命名"></label></div><button class="button" id="hf-more-projects" ${ps.next_cursor?'':'hidden'}>加载更多项目</button></section><section class="hf-panel"><h2>输入内容</h2><label>提示词<textarea id="hf-prompt" maxlength="10000" placeholder="描述人物、动作、场景和镜头；说明每项参考素材的作用。"></textarea></label><div id="hf-references"><h3>参考素材</h3><p id="hf-ref-help" class="hf-muted"></p><div id="hf-assets" class="hf-assets"></div><label class="hf-actions">上传图片或视频<input id="hf-upload" type="file" accept="image/png,image/jpeg,image/webp,video/mp4" multiple></label><p class="hf-muted">图片最多 10 MB，视频最多 128 MB。上传中断后重新选择同一文件可续传。</p><p id="hf-upload-state" role="status"></p></div></section><section class="hf-panel"><h2>视频规格</h2><div class="hf-fields"><label>时长（秒）<input id="hf-duration" type="number" step="1"></label><label>分辨率<select id="hf-resolution"></select></label><label>画幅<select id="hf-ratio"></select></label></div></section></div><aside class="hf-panel"><h2>费用与可用性</h2><p id="hf-identity"></p><p class="hf-price"><span id="hf-price">待报价</span> <small>Credits</small></p><p id="hf-quote-state" class="hf-muted">报价仅供参考，提交时核验账户状态。</p><div class="hf-actions"><button class="button" id="hf-quote">获取报价</button><button class="button primary" id="hf-submit" disabled>提交视频</button><button class="button" id="hf-recover" hidden>查询原提交</button></div><p class="hf-muted">预计消费不等于实际扣费。CLI 使用 Credits；网页 Unlimited 排队权益不适用于此入口。</p></aside></div>`);
     for (const key of ['project','model','title','prompt']) if (draft[key]) $(key).value = draft[key];
     if ($('model').value) { modelChanged(); for (const key of ['mode','duration','resolution','ratio']) if (draft[key]) $(key).value=draft[key]; modeChanged(); }
     selected = new Map(keepSelected.map(a=>[a.artifact_id,a]));
@@ -146,16 +151,16 @@
     $('more-projects').onclick = async () => { try { const p=await request('projects?cursor='+encodeURIComponent(cursor)); if(epoch!==generation)return; projects.push(...p.items); for(const item of p.items)$('project').add(new Option(item.name,item.project_id)); cursor=p.next_cursor; $('more-projects').hidden=!cursor; } catch(e){message(e.message,true);} };
     $('upload').onchange = () => upload([...$('upload').files], generation);
     $('quote').onclick = async () => {
-      if (busy || pending) return; busy=true; $('quote').disabled=true;
+      if (busy || pending) return; busy=true; updateQuoteButton();
       const revision=inputRevision;
-      try { const value = await request('preflight', body()); if (epoch!==generation || revision!==inputRevision) return; quote=value;
-        $('price').textContent=value.quoted_credits; $('quote-state').textContent=value.can_submit?'当前允许生成 · '+new Date(value.expires_at).toLocaleTimeString()+' 前有效':errors[value.blocked_reason]||'当前不可生成';
-        $('submit').disabled=!value.can_submit; message(value.can_submit?'报价已更新。':'当前请求不可提交。',!value.can_submit);
-        quoteTimer=setTimeout(()=>{invalidate(); message('报价已过期，请重新报价。');},Math.max(0,Date.parse(value.expires_at)-Date.now()));
+      try { const value = await request('preflight', body()); if (epoch!==generation || revision!==inputRevision) return; clearTimeout(quoteTimer);
+        $('price').textContent=value.quoted_credits ?? '未知'; $('quote-state').textContent=value.can_submit?'当前允许生成 · '+new Date(value.expires_at).toLocaleTimeString()+' 前有效':errors[value.blocked_reason]||'当前不可生成';
+        message(value.can_submit?'报价已更新。':'当前请求不可提交。',!value.can_submit);
+        quoteTimer=setTimeout(()=>{invalidate(); message('报价已过期，可重新查询。');},Math.max(0,Date.parse(value.expires_at)-Date.now()));
       } catch(e){message(e.message,true);} finally {busy=false;updateQuoteButton();}
     };
     $('submit').onclick = async () => {
-      if(busy||pending||!quote?.can_submit||Date.parse(quote.expires_at)<=Date.now())return;
+      if(busy||pending||$('submit').disabled)return;
       let submission; try{submission=body();}catch(e){message(e.message,true);return;}
       pending=submission; busy=true; lockInputs(true); $('submit').disabled=true; $('quote').disabled=true; save();
       try { const result=await request('tasks',submission); if(epoch!==generation)return; pending=null;attempt=uuid();save();go('#higgsfield-task-'+result.video_task_id); }
@@ -228,7 +233,7 @@
     };await refresh();
   }
   async function route() {
-    const next=location.hash;const generation=++epoch;clearTimeout(poll);clearTimeout(quoteTimer);releaseMedia();quote=null;task=null;
+    const next=location.hash;const generation=++epoch;clearTimeout(poll);clearTimeout(quoteTimer);releaseMedia();task=null;
     root.hidden=!active();document.querySelector('.business-intro').hidden=active();
     document.documentElement.dataset.hfMember=String(active());
     if(!active()){page='';if(authorized)refresh();return;}

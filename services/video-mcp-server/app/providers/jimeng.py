@@ -259,7 +259,8 @@ class JimengAdapter:
         return mapping, payload_refs
 
     @staticmethod
-    def _digest(project_id: str, normalized: dict[str, Any], mapping: list[dict[str, Any]], budget_limit: str | None) -> str:
+    def _digest(project_id: str, normalized: dict[str, Any], mapping: list[dict[str, Any]],
+                *, historical_order=None) -> str:
         canonical = json.dumps(
             {
                 "route": "jimeng",
@@ -269,7 +270,7 @@ class JimengAdapter:
                 "parameters": normalized["parameters"],
                 "source_video_task_id": normalized.get("source_video_task_id"),
                 "references": mapping,
-                "budget_limit": budget_limit,
+                **({"budget_limit": historical_order.request.get("budget_limit")} if historical_order else {}),
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -285,6 +286,36 @@ class JimengAdapter:
             raise PermissionError("jimeng_task_access_denied")
         return actor
 
+    def budget(self, actor, args, basis):
+        from ..artifacts import ARTIFACT_ID_PATTERN
+        model = args.get("model") or "seedance_2_6"
+        refs = args.get("references") or {}
+        for values in refs.values():
+            for ref in values:
+                fixed = ref.get("artifact_id") if isinstance(ref, dict) else None
+                if not isinstance(fixed, str) or not ARTIFACT_ID_PATTERN.fullmatch(fixed):
+                    raise ValueError("invalid_reference")
+        normalized = self.normalize(model=model, prompt=args.get("prompt"), duration_seconds=basis["duration_seconds"],
+            aspect_ratio=args.get("aspect_ratio"), mode=args.get("mode"), resolution=args.get("resolution"),
+            references=refs, workflow_params=args.get("workflow_params"))
+        basis.update(model=model, operation=normalized["operation"])
+        basis.update({k: v for k, v in normalized["parameters"].items() if k != "prompt"})
+        if normalized["operation"] == "video.promote_sample":
+            basis.pop("duration_seconds", None)
+        url, token = self._resolve_endpoint()
+        if not url or not token:
+            return None
+        org = actor["organization_id"]
+        if self.organization and self.organization != org:
+            raise PermissionError("project_access_denied")
+        reply = self.client.post(url + "/v1/budget", timeout=3,
+            headers={"Authorization": "Bearer " + token, "X-VF-Organization-Id": org},
+            json={"model_id": model, "operation": normalized["operation"]})
+        if reply.status_code == 403:
+            raise PermissionError("project_access_denied")
+        reply.raise_for_status()
+        return reply.json()
+
     def preflight(
         self,
         *,
@@ -298,7 +329,6 @@ class JimengAdapter:
         resolution: str | None = None,
         quality_profile: str | None = None,
         workflow_params: dict[str, Any] | None = None,
-        budget_limit: str | None = None,
     ) -> dict[str, Any]:
         if quality_profile is not None:
             raise ValueError("unsupported_parameter")
@@ -315,7 +345,7 @@ class JimengAdapter:
             workflow_params=workflow_params,
         )
         mapping, _ = self._resolve_reference_artifacts(project_id, normalized["references"], include_bytes=False)
-        digest = self._digest(project_id, normalized, mapping, budget_limit)
+        digest = self._digest(project_id, normalized, mapping)
         resolved_output = {
             "model": selected_model,
             "operation": normalized["operation"],
@@ -423,7 +453,6 @@ class JimengAdapter:
         mode: str | None = None,
         resolution: str | None = None,
         workflow_params: dict[str, Any] | None = None,
-        budget_limit: str | None = None,
     ):
         if quality_profile is not None:
             raise ValueError("unsupported_parameter")
@@ -440,13 +469,15 @@ class JimengAdapter:
             workflow_params=workflow_params,
         )
         mapping, payload_refs = self._resolve_reference_artifacts(project_id, normalized["references"], include_bytes=True)
-        digest = self._digest(project_id, normalized, mapping, budget_limit)
+        digest = self._digest(project_id, normalized, mapping)
 
         with self.executor.tasks.exclusive():
             existing = self.executor.tasks.find_idempotency(project_id, idempotency_key)
             if existing is not None:
                 if (
-                    existing.input_digest != digest
+                    existing.input_digest not in {
+                        digest, self._digest(project_id, normalized, mapping, historical_order=existing)
+                    }
                     or not existing.authority
                     or any(existing.authority.get(k) != actor.get(k) for k in ("user_id", "organization_id"))
                 ):
@@ -493,7 +524,6 @@ class JimengAdapter:
                 },
                 "references": stored_references,
                 "reference_mapping": mapping,
-                "budget_limit": budget_limit,
             }
             record = self.executor.tasks.create(
                 project_id=project_id,
@@ -520,7 +550,6 @@ class JimengAdapter:
             "operation": normalized["operation"],
             "parameters": params,
             "references": payload_refs,
-            **({"budget_limit": budget_limit} if budget_limit is not None else {}),
         }
         with self.executor.tasks.task_lock(record.video_task_id):
             try:

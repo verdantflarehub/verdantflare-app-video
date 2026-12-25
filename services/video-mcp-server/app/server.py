@@ -42,7 +42,21 @@ tasks = TaskStore.from_environment()
 ratings = ContentRatingStore(tasks.db_path, domain="video")
 executor = VideoExecutor(artifacts, tasks)
 dashboard = Dashboard(executor)
-mcp = MCPServer("VerdantFlare Video")
+
+
+class VideoServer(MCPServer):
+    async def call_tool(self, name, arguments, context=None):
+        if isinstance(arguments, dict):
+            for key in budget.LIMITS:
+                if key in arguments:
+                    reply = _result({"error": {"code": "unsupported_parameter", "field": key,
+                                              "message": "Update the client and use video.budget."}})
+                    reply.is_error = True
+                    return reply
+        return await super().call_tool(name, arguments, context)
+
+
+mcp = VideoServer("VerdantFlare Video")
 
 
 def _active_tasks() -> TaskStore:
@@ -105,9 +119,11 @@ IMAGE_GUIDANCE_DESCRIPTION = (
     "but multi-reference cross-style conversion acts as soft conditioning without hard geometry lock "
     "(render a matching photoreal first-frame keyframe before motion generation)."
 )
+from . import budget
 from .image_guides import DESCRIPTION as IMAGE_GUIDES_DESCRIPTION, SCHEMA as IMAGE_GUIDES_SCHEMA
 
 VIDEO_TOOLS_SCHEMA = [
+    budget.SCHEMA,
     {
         "name": "video.create",
         "description": "Create an asynchronous video generation task using minimax-h3-ref2va or configured routes.",
@@ -960,6 +976,16 @@ def _operator_task(task_id: str, action: str = "status") -> types.CallToolResult
     return _result(operator_forward.status(task_id, action=action))
 
 
+@mcp.tool(name="video.budget")
+async def video_budget(tool: str, arguments: dict[str, object]) -> types.CallToolResult:
+    """Estimate native costs without uploading media, reserving funds or starting a job."""
+    schema = next((t.input_schema for t in await mcp.list_tools() if t.name == tool), None)
+    data = await asyncio.to_thread(budget.estimate, executor, authorize, tool, arguments, schema)
+    reply = _result(data)
+    reply.is_error = "error" in data
+    return reply
+
+
 @mcp.tool(name="video.capabilities")
 def video_capabilities() -> types.CallToolResult:
     """Read adapter limits and live Singularity readiness; readiness is not GPU acceptance."""
@@ -1052,8 +1078,8 @@ def video_preflight(project_id: str, prompt: str = "",
                     model: str | None = None, route: str | None = None,
                     quality_profile: str | None = None, mode: str | None = None,
                     resolution: str | None = None, postprocess: dict | None = None,
-                    channel_account_id: str | None = None, budget_limit: str | None = None,
-                    price_ceiling: float | None = None, audio_guidance: str | None = None,
+                    channel_account_id: str | None = None,
+                    audio_guidance: str | None = None,
                     image_guidance: Annotated[str | None, Field(default=None, description=IMAGE_GUIDANCE_DESCRIPTION)] = None,
                     image_guides: Annotated[list[dict[str, object]] | None, Field(default=None, description=IMAGE_GUIDES_DESCRIPTION, json_schema_extra=IMAGE_GUIDES_SCHEMA)] = None,
                     source_artifact_id: str | None = None,
@@ -1159,15 +1185,13 @@ def video_preflight(project_id: str, prompt: str = "",
         return _result(executor.apimart.orders.preflight(
             project_id=project_id, model=model, prompt=prompt, mode=mode, duration_seconds=duration_seconds,
             aspect_ratio=aspect_ratio, resolution=resolution, references=references, workflow_params=workflow_params,
-            channel_account_id=channel_account_id, budget_limit=budget_limit, price_ceiling=price_ceiling))
+            channel_account_id=channel_account_id))
     if selected not in {"comfyui", "jimeng"} and workflow_params is not None:
         raise ValueError("unsupported_parameter")
     if selected != "google-flow" and upscale is not None:
         raise ValueError("unsupported_upscale")
-    if selected not in {'fal', 'grok', 'google', 'google-flow', 'jimeng'} and (channel_account_id is not None or budget_limit is not None):
-        raise ValueError('channel_budget_not_supported')
-    if selected != 'higgsfield' and price_ceiling is not None:
-        raise ValueError('channel_budget_not_supported')
+    if selected not in {'fal', 'grok', 'google', 'google-flow', 'jimeng'} and channel_account_id is not None:
+        raise ValueError('channel_account_not_supported')
     if selected == "jimeng":
         return _result(executor.jimeng.preflight(
             project_id=require_project_id(project_id),
@@ -1180,7 +1204,6 @@ def video_preflight(project_id: str, prompt: str = "",
             resolution=resolution,
             quality_profile=quality_profile,
             workflow_params=workflow_params,
-            budget_limit=budget_limit,
         ))
     if selected == "comfyui":
         return _result(executor.comfyui.preflight(
@@ -1199,7 +1222,7 @@ def video_preflight(project_id: str, prompt: str = "",
         return _result(executor.google_flow.preflight(project_id=require_project_id(project_id),
             prompt=prompt, model=model, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
             references=references, mode=mode, resolution=resolution, quality_profile=quality_profile,
-            budget_limit=budget_limit, channel_account_id=channel_account_id, upscale=upscale))
+            channel_account_id=channel_account_id, upscale=upscale))
     if selected == "higgsfield":
         executor.higgsfield.authorize(project_id)
         request, digest = executor.higgsfield.normalize(project_id=require_project_id(project_id),
@@ -1207,12 +1230,6 @@ def video_preflight(project_id: str, prompt: str = "",
             references=references, mode=mode, resolution=resolution, quality_profile=quality_profile)
         executor.require_channel('higgsfield', request['model'])
         quote = executor.higgsfield.quote(request)
-        if price_ceiling is not None:
-            import math
-            if not math.isfinite(price_ceiling) or price_ceiling < 0:
-                raise ValueError('invalid_price_ceiling')
-            if quote['credits'] > price_ceiling:
-                quote = {**quote, 'can_submit': False, 'blocked_reason': 'quote_changed'}
         return _result({"status": "validated", "generation_verified": False, "input_digest": digest,
             "resolved_output": {k: request[k] for k in ("model", "mode", "resolution", "duration_seconds", "aspect_ratio")},
             "reference_mapping": request["references"],
@@ -1224,7 +1241,7 @@ def video_preflight(project_id: str, prompt: str = "",
         return _result({"status": "validated", "generation_verified": False, "input_digest": digest,
             "resolved_output": {k: request[k] for k in ("mode", "resolution", "duration_seconds", "aspect_ratio")},
             "reference_mapping": request["references"],
-            **executor.grok.preflight(request, channel_account_id=channel_account_id, budget_limit=budget_limit)})
+            **executor.grok.preflight(request, channel_account_id=channel_account_id)})
     if selected == "google":
         request, digest = executor.google.normalize(project_id=require_project_id(project_id),
             prompt=prompt, model=model, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
@@ -1232,12 +1249,12 @@ def video_preflight(project_id: str, prompt: str = "",
         return _result({"status": "validated", "generation_verified": False, "input_digest": digest,
             "resolved_output": {k: request[k] for k in ("model", "mode", "resolution", "duration_seconds", "aspect_ratio")},
             "reference_mapping": request["references"],
-            **executor.google.preflight(request, channel_account_id=channel_account_id, budget_limit=budget_limit)})
+            **executor.google.preflight(request, channel_account_id=channel_account_id)})
     if selected == 'fal':
         return _result(executor.fal.preflight(project_id=require_project_id(project_id), prompt=prompt,
             model=model, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio, references=references,
             mode=mode, resolution=resolution, quality_profile=quality_profile,
-            channel_account_id=channel_account_id, budget_limit=budget_limit))
+            channel_account_id=channel_account_id))
     if selected not in {"h3-fasth3", "h3-singularity"}:
         raise ValueError("video.preflight currently supports h3-fasth3 and h3-singularity")
     if mode not in {None, "reference_to_video"} or resolution is not None:
@@ -1424,8 +1441,8 @@ def video_create(prompt: str,
                  route: str | None = None,
                  quality_profile: str | None = None, mode: str | None = None,
                   resolution: str | None = None, postprocess: dict | None = None, title: object = None,
-                  channel_account_id: str | None = None, budget_limit: str | None = None,
-                  price_ceiling: float | None = None, audio_guidance: str | None = None,
+                  channel_account_id: str | None = None,
+                  audio_guidance: str | None = None,
                   image_guidance: Annotated[str | None, Field(default=None, description=IMAGE_GUIDANCE_DESCRIPTION)] = None,
                   image_guides: Annotated[list[dict[str, object]] | None, Field(default=None, description=IMAGE_GUIDES_DESCRIPTION, json_schema_extra=IMAGE_GUIDES_SCHEMA)] = None,
                   workflow_params: dict[str, object] | None = None,
@@ -1442,7 +1459,7 @@ def video_create(prompt: str,
                                prompt=prompt, duration_seconds=duration_seconds,
                                aspect_ratio=aspect_ratio, references=references or {}, route=route,
                                quality_profile=quality_profile, mode=mode, resolution=resolution, postprocess=postprocess,
-                               channel_account_id=channel_account_id, budget_limit=budget_limit, price_ceiling=price_ceiling,
+                               channel_account_id=channel_account_id,
                                audio_guidance=audio_guidance, image_guidance=image_guidance,
                                image_guides=image_guides,
                                workflow_params=workflow_params, upscale=upscale)
@@ -1460,8 +1477,8 @@ def video_generate(project_id: str, idempotency_key: str, model: str, prompt: st
                    references: dict[str, list[dict[str, str]]], route: str,
                    quality_profile: str | None = None, mode: str | None = None,
                   resolution: str | None = None, postprocess: dict | None = None, title: object = None,
-                  channel_account_id: str | None = None, budget_limit: str | None = None,
-                  price_ceiling: float | None = None, audio_guidance: str | None = None,
+                  channel_account_id: str | None = None,
+                  audio_guidance: str | None = None,
                   image_guidance: Annotated[str | None, Field(default=None, description=IMAGE_GUIDANCE_DESCRIPTION)] = None,
                   image_guides: Annotated[list[dict[str, object]] | None, Field(default=None, description=IMAGE_GUIDES_DESCRIPTION, json_schema_extra=IMAGE_GUIDES_SCHEMA)] = None,
                   workflow_params: dict[str, object] | None = None,
@@ -1484,7 +1501,7 @@ def video_generate(project_id: str, idempotency_key: str, model: str, prompt: st
                                prompt=prompt, duration_seconds=duration_seconds,
                                aspect_ratio=aspect_ratio, references=references, route=route,
                                quality_profile=quality_profile, mode=mode, resolution=resolution, postprocess=postprocess,
-                               channel_account_id=channel_account_id, budget_limit=budget_limit, price_ceiling=price_ceiling,
+                               channel_account_id=channel_account_id,
                                audio_guidance=audio_guidance, image_guidance=image_guidance,
                                image_guides=image_guides,
                                workflow_params=workflow_params, upscale=upscale)
