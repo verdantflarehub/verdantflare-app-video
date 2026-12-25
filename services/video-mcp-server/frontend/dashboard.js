@@ -773,7 +773,7 @@ function render(data) {
   };
   const nsfwBadge = (t) =>
     t.content_rating === "nsfw"
-      ? `<span class="badge-tag badge-nsfw" data-rating="nsfw">18+</span>`
+      ? `<span class="badge-tag badge-nsfw" data-rating="nsfw" title="受限制内容">NSFW</span>`
       : "";
   const cardActionMenu = (t) => {
     const id = escapeHTML(t.video_task_id);
