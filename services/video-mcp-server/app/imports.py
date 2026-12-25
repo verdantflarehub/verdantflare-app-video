@@ -71,7 +71,8 @@ class ImportStore:
 
     def _public(self, row):
         metadata = json.loads(row["metadata"])
-        if _managed(metadata) and row["status"] == "committed":
+        managed = _managed(metadata)
+        if managed and row["status"] == "committed":
             metadata["source_verification"] = "station_artifact"
         if "station_id" in metadata:
             metadata["artifact_id"] = metadata.pop("station_id")
@@ -81,7 +82,7 @@ class ImportStore:
                   "offset": row["offset"], "chunk_max_bytes": MAX_CHUNK_BYTES, **metadata}
         if row["status"] == "committed":
             artifact = self.artifacts.get(row["artifact_id"], row["project"])
-            if _managed(metadata):
+            if managed:
                 self._verify_image(row, metadata, artifact)
             result["artifact"] = artifact.model_dump()
             result["media"] = json.loads(row["media"])

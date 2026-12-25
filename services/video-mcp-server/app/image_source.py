@@ -124,7 +124,11 @@ def import_station(executor, authorize, *, project_id, image_task_id, source_con
             with TemporaryDirectory(dir=store.root) as staging:
                 temp_path = Path(staging) / "source.image"
                 with temp_path.open("xb") as tmp:
-                    _download(client, path, query, headers(), tmp, size, sha256)
+                    if artifact_id is not None:
+                        _download(client, endpoint + "/v2/artifacts/media/" + artifact_id, {},
+                                  {**headers(), "X-Project-Id": project_id}, tmp, size, sha256)
+                    else:
+                        _download(client, path, query, headers(), tmp, size, sha256)
                 media = store.validate_media(temp_path, mime, **options)
                 recheck()
                 record = store.commit_image(project_id, record["import_id"], temp_path, media)

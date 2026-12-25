@@ -99,7 +99,13 @@ class ImageImportTest(unittest.TestCase):
         self.assertEqual(request.method, "GET")
         self.assertEqual(request.url.host, "store.test")
         self.assertEqual(request.headers["x-organization-id"], ACTOR["organization_id"])
-        self.assertEqual(dict(request.url.params), {k: REF[k] for k in ("store_id", "artifact_id")})
+        if "/media/" in request.url.path:
+            self.assertEqual(request.url.path, "/v2/artifacts/media/vfa1_" + REF["version_id"] + "/content")
+            self.assertEqual(request.headers["x-project-id"], PROJECT)
+            self.assertFalse(request.url.params)
+            self.calls.append("scoped_read")
+        else:
+            self.assertEqual(dict(request.url.params), {k: REF[k] for k in ("store_id", "artifact_id")})
         if request.url.path.endswith("/content"):
             self.calls.append("content")
             self.deny = self.deny_after_read
@@ -127,6 +133,7 @@ class ImageImportTest(unittest.TestCase):
         self.assertNotIn("image_task_id", end)
         self.assertEqual(self.calls.count("content"), 1)
         self.assertEqual(self.calls.count("resolve"), 2)
+        self.assertEqual(self.calls.count("scoped_read"), 1)
         with self.executor.imports._transaction(write=False) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM imports").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT count(*) FROM station_uses").fetchone()[0], 2)
@@ -134,6 +141,17 @@ class ImageImportTest(unittest.TestCase):
         self.deny = True
         self.assertIn("error", self.prepare(**request, purpose="start_frame"))
         self.assertEqual(self.calls.count("content"), 1)
+
+    def test_station_binding_rechecks_cached_bytes(self):
+        request = dict(artifact_id="vfa1_" + REF["version_id"], image_task_id=None,
+                       source_content_ref=None, purpose="start_frame")
+        self.version["source"] = dict(kind="user_import", project_id=PROJECT)
+        start = self.prepare(**request)
+        item = self.asset_store.get(start["artifact"]["artifact_id"], PROJECT)
+        self.asset_store.content_path(item).write_bytes(b"x" * len(self.raw))
+        self.assertIn("error", self.prepare(**request, idempotency_key="another"))
+        self.assertEqual(self.calls.count("resolve"), 2)
+        self.assertEqual(self.calls.count("scoped_read"), 1)
 
     def test_station_binding_rejects_mismatch_and_spoofed_origin(self):
         aid = "vfa1_" + REF["version_id"]
