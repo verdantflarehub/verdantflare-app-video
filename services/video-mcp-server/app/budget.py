@@ -43,7 +43,7 @@ def decimal_amount(value):
 
 def price(executor, actor, route, args, basis):
     # Some provider preflights stage reference files. Do not enter those paths.
-    if basis["reference_count"] or args.get("image_guides") or args.get("postprocess"):
+    if (basis["reference_count"] and route != "google-flow") or args.get("image_guides") or args.get("postprocess"):
         return None
     params = {k: args.get(k) for k in ("project_id", "prompt", "model", "aspect_ratio", "resolution",
                                       "mode", "quality_profile")}
@@ -62,17 +62,19 @@ def price(executor, actor, route, args, basis):
         return None
     adapter = getattr(executor, route.replace("-", "_"))
     if route == "google-flow":
-        params["upscale"] = args.get("upscale")
-    request, _ = adapter.normalize(**params)
+        params.update(upscale=args.get("upscale"), references=args.get("references") or {})
+        request = adapter.budget_spec(**params)
+    else:
+        request, _ = adapter.normalize(**params)
     for key in ("model", "aspect_ratio", "resolution", "mode"):
         if request.get(key):
             basis[key] = request[key]
     if route == "google-flow":
         if not adapter.enabled or not adapter.configured():
             return None
-        headers = adapter.headers(request["project_id"], actor)
+        headers = adapter.headers(request["project_id"], adapter.authorize_member(actor))
         result = adapter.response(adapter.client.post(adapter.url + "/v1/cost", headers=headers,
-                                                      json=adapter.payload(request)))
+                                                      json=adapter.payload(request), timeout=3))
         return result.get("credits")
     if route == "higgsfield":
         if not adapter.enabled or not adapter.configured() or request.get("sources"):
@@ -126,8 +128,11 @@ def estimate(executor, authorize, tool, args, schema):
         return invalid("duration_seconds")
     if not args.get("prompt", "").strip():
         return invalid("prompt")
+    refs = args.get("references") or {}
+    if not isinstance(refs, dict) or any(not isinstance(values, list) for values in refs.values()):
+        return invalid("references")
     basis.update(route=route, duration_seconds=duration,
-                 reference_count=sum(len(values) for values in (args.get("references") or {}).values()))
+                 reference_count=sum(len(values) for values in refs.values()))
     for key in ("model", "aspect_ratio", "resolution", "mode", "quality_profile", "upscale"):
         if args.get(key) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", args[key]):
             basis[key] = args[key]
@@ -154,6 +159,8 @@ def estimate(executor, authorize, tool, args, schema):
     except ChannelError as exc:
         if exc.code in {"project_access_denied", "authorization_required", "forbidden"}:
             return {"error": {"code": exc.code}}
+    except PermissionError:
+        return {"error": {"code": "project_access_denied"}}
     except (httpx.HTTPError, OSError):
         pass
     except ValueError:

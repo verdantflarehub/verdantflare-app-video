@@ -113,7 +113,7 @@ class GoogleFlowAdapter(MembershipAccess):
             ))
         return result
 
-    def normalize(self, project_id, prompt, model, duration_seconds, aspect_ratio, references,
+    def _spec(self, project_id, prompt, model, duration_seconds, aspect_ratio, references,
                   mode=None, resolution=None, quality_profile=None, channel_account_id=None,
                   upscale=None):
         if model not in MODEL_SPECS or quality_profile is not None or resolution is not None:
@@ -145,15 +145,11 @@ class GoogleFlowAdapter(MembershipAccess):
                     or not isinstance(ref["purpose"], str) or not ref["purpose"].strip()
                     or ref["purpose"] in {"first_frame", "last_frame"}):
                 raise ValueError("invalid_reference")
-            _, info = self.reference_source(project_id, ref["artifact_id"], "image")
-            sources.append(info)
         video_sources = []
         for ref in videos:
             if (not isinstance(ref, dict) or set(ref) != {"artifact_id", "purpose"}
                     or not isinstance(ref["purpose"], str) or not ref["purpose"].strip()):
                 raise ValueError("invalid_reference")
-            _, info = self.reference_source(project_id, ref["artifact_id"], "video")
-            video_sources.append(info)
         if videos:
             allowed_modes = {"video_editing", "reference_to_video"}
             resolved_mode = mode if mode in allowed_modes else "video_editing"
@@ -171,6 +167,25 @@ class GoogleFlowAdapter(MembershipAccess):
             request["upscale"] = upscale
         if channel_account_id is not None:
             request["channel_account_id"] = channel_account_id
+        return request
+
+    def budget_spec(self, **params):
+        from ..imports import UUID7
+        request = self._spec(**params)
+        for kind in ("images", "videos"):
+            for ref in request["references"][kind]:
+                fixed = ref["artifact_id"]
+                if not isinstance(fixed, str) or not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:]):
+                    raise ValueError("invalid_reference")
+        # The gateway prices by model. Do not resolve, upload or transmit project media.
+        return dict(request, prompt="budget")
+
+    def normalize(self, *args, **kwargs):
+        request = self._spec(*args, **kwargs)
+        for kind, field in (("image", "sources"), ("video", "video_sources")):
+            for ref in request["references"][kind + "s"]:
+                _, info = self.reference_source(request["project_id"], ref["artifact_id"], kind)
+                request[field].append(info)
         return request, "sha256:" + hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
 
     def headers(self, project, actor):
