@@ -42,7 +42,7 @@ func (c *HTTPClient) Materials(ctx context.Context, project string) ([]Material,
 			continue
 		}
 		m, err := c.readArtifactMeta(id)
-		if err != nil || m.ArtifactID != id || m.ProjectID != project || !filepath.IsLocal(m.Filename) || filepath.Base(m.Filename) != m.Filename || m.Filename == "metadata.json" {
+		if err != nil || m.ArtifactID != id || m.Operation == stationCache || m.ProjectID != project || !filepath.IsLocal(m.Filename) || filepath.Base(m.Filename) != m.Filename || m.Filename == "metadata.json" {
 			continue
 		}
 		switch m.MediaType {

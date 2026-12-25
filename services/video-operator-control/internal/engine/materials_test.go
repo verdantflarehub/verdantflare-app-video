@@ -8,6 +8,26 @@ import (
 	"testing"
 )
 
+func TestStationCacheIsPrivate(t *testing.T) {
+	c := HTTPClient{ArtifactRoot: t.TempDir()}
+	m, err := c.saveArtifactBytes("p", stationCache, "input.png", "image/png", []byte("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list, err := c.Materials(t.Context(), "p"); err != nil || len(list) != 0 {
+		t.Fatal("listed cache")
+	}
+	if _, err := c.VerifyInputDigest("p", m.ArtifactID, "image"); err == nil {
+		t.Fatal("accepted cache without bridge")
+	}
+	if _, err := c.TelaMediaPart("p", m.ArtifactID, 0, m.SHA256); err == nil {
+		t.Fatal("client read cache")
+	}
+	if hash, err := c.VerifyTelaCache("p", m.ArtifactID, "image"); err != nil || hash != m.SHA256 {
+		t.Fatal("bridge cannot verify cache")
+	}
+}
+
 func TestMaterialsProjectAndType(t *testing.T) {
 	c := HTTPClient{ArtifactRoot: t.TempDir()}
 	for _, f := range []struct{ id, project, mime, name string }{{"a", "one", "image/png", "a.png"}, {"b", "two", "video/mp4", "other.mp4"}, {"c", "one", "text/plain", "notes"}, {"d", "one", "video/mp4", "../private.mp4"}} {

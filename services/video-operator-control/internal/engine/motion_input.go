@@ -22,6 +22,24 @@ func (c *HTTPClient) VerifyInput(project, id, kind string) error {
 }
 
 func (c *HTTPClient) VerifyInputDigest(project, id, kind string) (string, error) {
+	return c.verifyDigest(project, id, kind, nativeInput)
+}
+
+const stationCache = "tela.station_input"
+
+type inputScope int
+
+const (
+	nativeInput inputScope = iota
+	fixedInput
+	admittedTelaInput // The worker rechecks the digest pinned at admission for either source.
+)
+
+func (c *HTTPClient) VerifyTelaCache(project, id, kind string) (string, error) {
+	return c.verifyDigest(project, id, kind, fixedInput)
+}
+
+func (c *HTTPClient) verifyDigest(project, id, kind string, scope inputScope) (string, error) {
 	missing := errors.New("NOT_FOUND: input artifact unavailable in this project")
 	invalid := errors.New("INVALID_ARGUMENT: inconsistent input artifact")
 	if !projectArtifactID.MatchString(id) {
@@ -42,7 +60,7 @@ func (c *HTTPClient) VerifyInputDigest(project, id, kind string) (string, error)
 		return "", missing
 	}
 	var meta artifactMetadata
-	if json.Unmarshal(raw, &meta) != nil || meta.ArtifactID != id || meta.ProjectID != project {
+	if json.Unmarshal(raw, &meta) != nil || meta.ArtifactID != id || meta.ProjectID != project || (scope != admittedTelaInput && (meta.Operation == stationCache) != (scope == fixedInput)) {
 		return "", missing
 	}
 	validType := strings.HasPrefix(meta.MediaType, kind+"/")

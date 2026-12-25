@@ -387,7 +387,7 @@ func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload ma
 			if !exists {
 				continue
 			}
-			hash, err := c.VerifyInputDigest(proj, asStr(id), kind)
+			hash, err := c.verifyDigest(proj, asStr(id), kind, admittedTelaInput)
 			if err != nil {
 				return nil, "", err
 			}

@@ -15,7 +15,7 @@ func TelaProfile(path string) operator.Profile {
 		fields[k] = map[string]any{"type": "string"}
 	}
 	for k := range kinds {
-		fields[k] = map[string]any{"type": "string"}
+		fields[k] = map[string]any{"type": "string", "pattern": `^vfa1_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`}
 	}
 	for _, k := range []string{"width", "height", "seed"} {
 		fields[k] = map[string]any{"type": "integer"}

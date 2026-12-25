@@ -338,6 +338,7 @@ type Server struct {
 	Controller              WorkloadController
 	ProjectACL              ProjectVerifier
 	Materials               func(context.Context, string) ([]engine.Material, error)
+	VerifyTelaCache         func(project, artifactID, kind string) (string, error)
 	VerifyInput             func(project, artifactID, kind string) (string, error)
 	ProbeTela               func(context.Context, string, string) (int, bool, error)
 	ProbeMotion             func(context.Context, string, string) (map[string]any, error)
@@ -972,7 +973,7 @@ func (s *Server) cancel(orgID, id string) (Task, error) {
 	return t, nil
 }
 
-func (s *Server) validateInputs(ctx context.Context, p principal, toolName string, args map[string]any) (ToolSpec, string, map[string]any, string, int, error) {
+func (s *Server) validateInputs(ctx context.Context, p principal, source, toolName string, args map[string]any) (ToolSpec, string, map[string]any, string, int, error) {
 	if s.stopped(ctx) {
 		return ToolSpec{}, "", nil, "", http.StatusConflict, errors.New("APP_STOPPED")
 	}
@@ -1016,7 +1017,11 @@ func (s *Server) validateInputs(ctx context.Context, p principal, toolName strin
 	digests := map[string]any{}
 	for field, kind := range tool.InputKinds {
 		if id, present := params[field].(string); present {
-			digest, err := s.VerifyInput(projectID, id, kind)
+			verify := s.VerifyInput
+			if s.Profile.AppID == "tela" && source == "mcp" && s.VerifyTelaCache != nil {
+				verify = s.VerifyTelaCache
+			}
+			digest, err := verify(projectID, id, kind)
 			if err != nil {
 				code := http.StatusBadRequest
 				if errCode(err) == "NOT_FOUND" {
@@ -1087,7 +1092,7 @@ func (s *Server) submitLocal(ctx context.Context, source string, p principal, to
 			args = clean
 		}
 	}
-	tool, projectID, params, input, code, err := s.validateInputs(ctx, p, toolName, args)
+	tool, projectID, params, input, code, err := s.validateInputs(ctx, p, source, toolName, args)
 	if err != nil {
 		return Task{}, false, code, err
 	}
@@ -1270,7 +1275,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if tool, ok := s.Profile.tool(call.Name); ok && tool.Preflight {
-			_, projectID, params, _, code, err := s.validateInputs(r.Context(), p, call.Name, call.Arguments)
+			_, projectID, params, _, code, err := s.validateInputs(r.Context(), p, "mcp", call.Name, call.Arguments)
 			if err != nil {
 				writeMCPToolError(w, code, rpc.ID, errCode(err), err.Error())
 				return
@@ -1300,6 +1305,23 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			idem = strings.TrimSpace(r.Header.Get("X-Idempotency-Key"))
 		}
 		if s.Profile.AppID == "tela" && call.Name == "tela.render" {
+			// Never forward client-supplied native cache handles or nested media.
+			kinds := tela.InputKinds()
+			for field, value := range call.Arguments {
+				switch value.(type) {
+				case string, float64:
+				default:
+					writeMCPToolError(w, 400, rpc.ID, "INVALID_ARGUMENT", "expected scalar Tela arguments")
+					return
+				}
+				if _, ok := kinds[field]; ok {
+					id, _ := value.(string)
+					if !fixedMedia.MatchString(id) {
+						writeMCPToolError(w, 400, rpc.ID, "INVALID_ARGUMENT", "fixed Artifact version required")
+						return
+					}
+				}
+			}
 			// Request identity belongs to the ledger, not to model parameters.
 			if raw, ok := call.Arguments["idempotency_key"]; ok {
 				key, valid := raw.(string)

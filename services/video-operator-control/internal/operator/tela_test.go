@@ -91,6 +91,14 @@ func TestTelaAdmission(t *testing.T) {
 	if len(ms.Ledger.List("org-1", "prj")) != 1 {
 		t.Fatal("MCP replay created duplicate task")
 	}
+	for _, bad := range []any{"art_native", "https://example.invalid/file", map[string]any{"data": "base64"}} {
+		mcpArgs["first"] = bad
+		raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "tela.render", "arguments": mcpArgs}})
+		if got := do(ms, "POST", "/mcp", string(raw), hdr); got.Code != 400 {
+			t.Fatalf("invalid MCP media accepted: %d", got.Code)
+		}
+	}
+	delete(mcpArgs, "first")
 	delete(hdr, "X-Project-Id")
 	// Without X-Project-Id or explicit project_id, list must require project selection
 	// and never silently fall back to TelaValidationProject.

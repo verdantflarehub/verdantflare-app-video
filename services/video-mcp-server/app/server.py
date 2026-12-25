@@ -943,6 +943,9 @@ def video_tela_render(project_id: str, arguments: dict, idempotency_key: str,
     if not project_id.strip() or source not in ("ui", "mcp") or arguments.get("project_id", project_id) != project_id:
         raise ValueError("invalid Tela scope")
     actor = authorize(executor.client, project_id)
+    if source == "mcp":
+        from .tela_inputs import resolve
+        arguments = resolve(artifacts, actor, project_id, arguments)
     response = httpx.post(
         "http://tela-control:8080/internal/video/render",
         headers={"Authorization": "Bearer " + token, "X-User-Id": actor["user_id"],
@@ -2010,6 +2013,8 @@ async def artifact_content(request: Request) -> Response:
         t_store = _active_tasks()
         r_store = _active_ratings()
         record = a_store.get(artifact_id)
+        if record.operation == "tela.station_input":
+            raise ArtifactNotFound("private execution cache")
         scoped = _project_auth_enabled() and not request.url.path.startswith("/runtime-artifacts/")
         if scoped:
             try:
