@@ -135,6 +135,11 @@ def call_tool(app_id: str, tool: str, arguments: dict, *, project_id: str, idemp
     return response.status_code, body if isinstance(body, dict) else {}
 
 
+def _fixed_tela(value):
+    from .imports import UUID7
+    return value if isinstance(value, str) and value.startswith("vfa1_") and UUID7.fullmatch(value[5:]) else None
+
+
 def _shape(status_code: int, body: dict, *, canonical_tool: str, app_id: str, alias: bool) -> dict:
     meta = {"canonical_tool": canonical_tool, "operator_app_id": app_id}
     if alias:
@@ -166,6 +171,15 @@ def _shape(status_code: int, body: dict, *, canonical_tool: str, app_id: str, al
         }
 
     task_id = result.get("task_id")
+    if app_id == TELA:
+        fixed = _fixed_tela(result.get("output_artifact_id"))
+        result = {k: result[k] for k in ("task_id", "project_id", "status", "stage", "created_at",
+                                         "updated_at", "error_code") if k in result}
+        if result.get("status") == "succeeded":
+            if fixed:
+                result.update(artifact_id=fixed, output_artifact_id=fixed)
+            else:
+                result["status"] = "unavailable"
     out = {**result, **meta}
     if task_id:
         out.setdefault("video_task_id", task_id)
@@ -418,6 +432,11 @@ def list_tela_tasks(*, project_id: str, status: str | None = None, timeout: floa
         if not tid:
             continue
         item_status = str(item.get("status") or "")
+        if item.get("projectId") != project_id:
+            continue
+        fixed = _fixed_tela(item.get("fixedMediaId")) if item_status == "succeeded" else None
+        if item_status == "succeeded" and not fixed:
+            item_status = "archiving" if item.get("archivePending") is True else "unavailable"
         if status and item_status != status:
             continue
         out.append({
@@ -430,7 +449,7 @@ def list_tela_tasks(*, project_id: str, status: str | None = None, timeout: floa
             "canonical_tool": str(item.get("tool") or "tela.render"),
             "status": item_status,
             "stage": str(item.get("stage") or ""),
-            "artifact_id": item.get("outputArtifactId") or None,
+            "artifact_id": fixed,
             "created_at": str(item.get("createdAt") or ""),
             "updated_at": str(item.get("updatedAt") or ""),
             "source": str(item.get("source") or ""),

@@ -66,12 +66,13 @@ def upload(client, actor, row, path):
     return ref
 
 
-def _verified_file(store, project, aid, expected):
+def _verified_file(store, project, aid, expected, operation):
     asset = store.get(aid, project)
     path = store.content_path(asset)
     if (expected is not None and asset.sha256 != expected
             or asset.project_id != project or asset.artifact_id != aid or asset.media_type != "video/mp4"
-            or asset.operation != "videoh3.generation" or not path.is_file() or path.is_symlink()
+            or asset.operation != operation or (operation == "tela.output" and asset.filename != "output.mp4")
+            or not path.is_file() or path.is_symlink()
             or not 0 < asset.size == path.stat().st_size <= 1024**3):
         raise ValueError("film_media_mismatch")
     with path.open("rb") as stream:
@@ -82,7 +83,9 @@ def _verified_file(store, project, aid, expected):
     return asset, path
 
 
-def archive(store, actor, job, result):
+def archive(store, actor, job, result, *, tela=False):
+    operation = "tela.output" if tela else "videoh3.generation"
+    table = "tela_originals" if tela else "h3_originals"
     job = dict(job)  # Automatic collection passes a sqlite3.Row.
     project, task = job["project"], job["task"]
     aid = result.get("output_artifact_id")
@@ -98,19 +101,19 @@ def archive(store, actor, job, result):
     local = None
     with closing(sqlite3.connect(store.root / ".film-receipts.db", timeout=10)) as db:
         db.row_factory = sqlite3.Row
-        db.execute("""CREATE TABLE IF NOT EXISTS h3_originals (
+        db.execute(f"""CREATE TABLE IF NOT EXISTS {table} (
             org TEXT NOT NULL, project TEXT NOT NULL, task TEXT NOT NULL, owner TEXT NOT NULL,
             native TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, write_id TEXT NOT NULL,
             PRIMARY KEY(org, project, task), UNIQUE(org, owner, write_id))""")
 
         def lookup():
-            return db.execute("SELECT * FROM h3_originals WHERE org=? AND project=? AND task=?", key).fetchone()
+            return db.execute(f"SELECT * FROM {table} WHERE org=? AND project=? AND task=?", key).fetchone()
 
         row = lookup()
         if row is None:
-            asset, local = _verified_file(store, project, aid, expected)
+            asset, local = _verified_file(store, project, aid, expected, operation)
             with db:
-                db.execute("""INSERT INTO h3_originals VALUES(?,?,?,?,?,?,?,?)
+                db.execute(f"""INSERT INTO {table} VALUES(?,?,?,?,?,?,?,?)
                               ON CONFLICT(org, project, task) DO NOTHING""",
                            (*key, actor["user_id"], aid, asset.sha256, asset.size, job["write_id"]))
                 row = lookup()
@@ -124,7 +127,7 @@ def archive(store, actor, job, result):
     def verified_path():
         if local is not None:
             return local
-        return _verified_file(store, project, aid, row["sha256"])[1]
+        return _verified_file(store, project, aid, row["sha256"], operation)[1]
 
     with _client() as client:
         ref = upload(client, actor, row, verified_path)

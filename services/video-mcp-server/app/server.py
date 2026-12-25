@@ -906,6 +906,33 @@ def _result(value: dict[str, object]) -> types.CallToolResult:
     return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(value, ensure_ascii=False))], structuredContent=value)
 
 
+@mcp.tool(name="video.tela.archive")
+def video_tela_archive(project_id: str, task_id: str, idempotency_key: str) -> types.CallToolResult:
+    """Reconcile one pending render. Only the authenticated Tela control service may initiate it."""
+    import re
+    from . import film_archive
+    token = os.getenv("TELA_CALLBACK_TOKEN")
+    if not token or not (CALLER.get() or {}).get("tela_bridge"):
+        raise ValueError("Tela is unavailable")
+    if not re.fullmatch(r"tela-[0-9]{14}-[0-9]{4,19}", task_id):
+        raise ValueError("invalid Tela task")
+    actor = authorize(executor.client, require_project_id(project_id))
+    response = httpx.post(
+        "http://tela-control:8080/internal/video/output",
+        headers={"Authorization": "Bearer " + token, "X-User-Id": actor["user_id"],
+                 "X-Organization-Id": actor["organization_id"], "X-Project-Id": project_id},
+        json={"task_id": task_id, "idempotency_key": idempotency_key}, timeout=30, trust_env=False)
+    response.raise_for_status()
+    result = response.json()
+    if (result.get("task_id") != task_id or result.get("project_id") != project_id
+            or not re.fullmatch("[0-9a-f]{64}", result.get("output_sha256") or "")):
+        raise ValueError("invalid Tela output")
+    job = dict(project=project_id, task=task_id, write_id=film_archive.uuid7())
+    saved = film_archive.archive(artifacts, actor, job, result, tela=True)
+    return _result(dict(task_id=task_id, project_id=project_id, sha256=saved["sha256"],
+                        artifact_id="vfa1_" + saved["media"]["version_id"]))
+
+
 @mcp.tool(name="video.tela.render")
 def video_tela_render(project_id: str, arguments: dict, idempotency_key: str,
                       source: str = "mcp") -> types.CallToolResult:
@@ -2118,7 +2145,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             except ValueError:
                 rpc = None
             if not (isinstance(rpc, dict) and rpc.get("method") == "tools/call"
-                    and isinstance(rpc.get("params"), dict) and rpc["params"].get("name") == "video.tela.render"):
+                    and isinstance(rpc.get("params"), dict) and rpc["params"].get("name") in ("video.tela.render", "video.tela.archive")):
                 return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
             tokens = [bridge]
         if tokens:

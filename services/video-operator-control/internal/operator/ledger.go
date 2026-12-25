@@ -1,6 +1,7 @@
 package operator
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,8 @@ import (
 
 // Task is one card in the unified ledger shared by UI trial runs and MCP calls.
 type Task struct {
+	ArchivePending  bool           `json:"archivePending,omitempty"`
+	FixedMediaID    string         `json:"fixedMediaId,omitempty"`
 	ParentTaskID    string         `json:"parentTaskId,omitempty"`
 	Relation        string         `json:"relation,omitempty"`
 	Version         uint64         `json:"version,omitempty"`
@@ -226,6 +229,18 @@ func (l *Ledger) List(orgID, projectID string) []Task {
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
 	return out
+}
+
+func (l *Ledger) PendingArchives(ctx context.Context) ([]Task, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []Task
+	for _, t := range l.tasks {
+		if t.ArchivePending && !t.Hidden && t.Status == "succeeded" {
+			out = append(out, clone(t))
+		}
+	}
+	return out, ctx.Err()
 }
 
 // FailQueued immediately marks all unleased queued tasks as failed (D2 stop drain)

@@ -328,6 +328,30 @@ func (l *Ledger) Get(orgID, id string) (operator.Task, error) {
 	return decode(raw)
 }
 
+// PendingArchives selects only tasks explicitly enrolled at creation.
+func (l *Ledger) PendingArchives(parent context.Context) ([]operator.Task, error) {
+	ctx, cancel := l.ctx(parent)
+	defer cancel()
+	rows, err := l.db.QueryContext(ctx, `SELECT doc FROM `+l.table()+` WHERE app_id='tela' AND status='succeeded' AND doc->>'archivePending'='true' AND (doc->>'hidden') IS DISTINCT FROM 'true' ORDER BY created_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []operator.Task
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		t, err := decode(raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 // List returns the organization's tasks, newest first.
 func (l *Ledger) List(orgID, projectID string) []operator.Task {
 	out := make([]operator.Task, 0)

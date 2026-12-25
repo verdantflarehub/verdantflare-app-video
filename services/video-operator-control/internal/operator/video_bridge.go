@@ -75,7 +75,7 @@ func (s *Server) submit(ctx context.Context, source string, p principal, tool, k
 		return Task{}, false, 503, unavailable
 	}
 	t, err := s.Ledger.Get(p.OrgID, receipt.ID)
-	if err != nil || t.ProjectID != project || t.IdempotencyKey != key {
+	if err != nil || t.Hidden || t.UserID != p.UserID || t.ProjectID != project || t.IdempotencyKey != key {
 		return Task{}, false, 503, unavailable
 	}
 	return t, receipt.Replay, 0, nil
@@ -101,6 +101,10 @@ func (s *Server) videoCallback(w http.ResponseWriter, r *http.Request) {
 	t, replay, status, err := s.submitLocal(r.Context(), call.Source, p, "tela.render", call.Key, call.Arguments)
 	if err != nil {
 		writeJSON(w, 200, videoReceipt{Status: status, Error: err.Error()})
+		return
+	}
+	if t.UserID != p.UserID || t.Hidden {
+		w.WriteHeader(403)
 		return
 	}
 	writeJSON(w, 200, videoReceipt{ID: t.TaskID, Status: 200, Replay: replay})

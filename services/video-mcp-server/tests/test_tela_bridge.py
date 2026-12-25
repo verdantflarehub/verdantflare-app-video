@@ -33,6 +33,28 @@ def test_tela_transport(monkeypatch, tmp_path):
             assert post.call_args.kwargs["headers"]["X-User-Id"] == "user"
             assert post.call_args.kwargs["headers"]["Authorization"] == "Bearer callback"
 
+            from app import film_archive
+            task = "tela-20261225000000-0001"
+            version = film_archive.uuid7()
+            output = dict(project_id="prj", task_id=task, artifact_id="native",
+                          output_artifact_id="native", output_sha256="a" * 64)
+            post.return_value = httpx.Response(200, json=output, request=httpx.Request("POST", "http://test"))
+            archive = Mock(return_value={"media": {"version_id": version}, "sha256": "a" * 64})
+            monkeypatch.setattr(film_archive, "archive", archive)
+            rpc["params"] = {"name": "video.tela.archive", "arguments": {
+                "project_id": "prj", "task_id": task, "idempotency_key": "test"}}
+            response = await client.post("/mcp", json=rpc)
+            receipt = response.json()["result"]["structuredContent"]
+            assert receipt == dict(project_id="prj", task_id=task, artifact_id="vfa1_" + version, sha256="a" * 64)
+            assert archive.call_args.kwargs == {"tela": True}
+            assert post.call_args.args[0].endswith("/internal/video/output")
+            assert post.call_args.kwargs["json"] == dict(task_id=task, idempotency_key="test")
+            post.return_value = httpx.Response(200, json=dict(output, project_id="other"),
+                                               request=httpx.Request("POST", "http://test"))
+            response = await client.post("/mcp", json=rpc)
+            assert response.json()["result"]["isError"]
+            archive.assert_called_once()
+
     asyncio.run(run())
 
 
@@ -102,9 +124,19 @@ def test_tela_status_and_list_forwarding(monkeypatch, tmp_path):
         tela_rows = [row for row in listed["tasks"] if row["task_id"] == "tela-20261223134529-0029"]
         assert len(tela_rows) == 1
         assert tela_rows[0]["service"] == "tela"
-        assert tela_rows[0]["artifact_id"] == "art_75eea04d9f32041f9be200f62dbd68af"
+        assert tela_rows[0]["artifact_id"] is None
+        assert st["status"] == tela_rows[0]["status"] == "unavailable"
+        assert "output_artifact_id" not in st
         assert tela_rows[0]["tela_task_path"] == "#/apps/tela/tasks/tela-20261223134529-0029"
         assert all(row["task_id"] != "tela-hidden" for row in listed["tasks"])
+
+        fixed = "vfa1_019abcd0-0000-7000-8000-000000000001"
+        shaped = operator_forward._shape(200, {"result": {"structuredContent": {
+            "task_id": st["task_id"], "status": "succeeded", "output_artifact_id": fixed,
+            "stage_outputs": {"output": "native"}, "download_path": "/private"}}},
+            canonical_tool="tela.status", app_id="tela", alias=False)
+        assert shaped["artifact_id"] == fixed
+        assert "stage_outputs" not in shaped and "download_path" not in shaped
 
         # Orders view stays separate and does not fabricate duplicate orders for Tela samples.
         orders = server.video_list(project_id="prj-dance", view="orders").structured_content

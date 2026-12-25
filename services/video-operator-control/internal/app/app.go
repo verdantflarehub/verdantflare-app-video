@@ -162,6 +162,9 @@ func Run(profile operator.Profile, plan func([]engine.Workload) cluster.Planner)
 		go func() { pub.Run(ctx); close(regDone) }()
 	}
 
+	if appID == "tela" {
+		go srv.RunTelaArchive(ctx)
+	}
 	addr := env("LISTEN_ADDR", ":8080")
 	httpSrv := &http.Server{Addr: addr, Handler: srv, ReadHeaderTimeout: 10 * time.Second}
 	errc := make(chan error, 1)

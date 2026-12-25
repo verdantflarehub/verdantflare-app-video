@@ -491,6 +491,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.videoHistory(w, r)
 	case s.Profile.AppID == "tela" && path == "/internal/video/render" && r.Method == "POST":
 		s.videoCallback(w, r)
+	case s.Profile.AppID == "tela" && path == "/internal/video/output" && r.Method == "POST":
+		s.videoOutput(w, r)
 	case path == "/api/v1/tasks" || strings.HasPrefix(path, "/api/v1/tasks/"):
 		s.handleTasks(w, r)
 	case r.Method == http.MethodGet && (path == "/" || strings.HasPrefix(path, "/static/") || path == "/index.html"):
@@ -1138,7 +1140,7 @@ func (s *Server) submitLocal(ctx context.Context, source string, p principal, to
 		}
 	}
 	task, replayed, err := s.Ledger.CreateOrReplay(Task{
-		ParentTaskID: parentID, Relation: relation,
+		ArchivePending: tool.Name == "tela.render", ParentTaskID: parentID, Relation: relation,
 		AppID: s.Profile.AppID, Tool: tool.Name, Source: source, UserID: p.UserID, OrganizationID: p.OrgID,
 		ProjectID: projectID, IdempotencyKey: idemKey, ParamsDigest: Digest(tool.Name, params), Params: params,
 		InputArtifact: input, Route: route,
@@ -1242,7 +1244,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			_ = s.stopped(r.Context())
 			id, _ := call.Arguments["task_id"].(string)
 			t, err := s.Ledger.Get(p.OrgID, id)
-			if err != nil {
+			if err != nil || (s.Profile.AppID == "tela" && t.Hidden) {
 				writeMCPToolError(w, http.StatusNotFound, rpc.ID, "NOT_FOUND", "NOT_FOUND: task not found")
 				return
 			}
@@ -1346,6 +1348,23 @@ func publicTask(t Task) map[string]any {
 	out := map[string]any{
 		"task_id": t.TaskID, "app_id": t.AppID, "canonical_tool": t.Tool, "status": t.Status, "stage": t.Stage,
 		"request_id": t.IdempotencyKey, "project_id": t.ProjectID, "created_at": t.CreatedAt, "updated_at": t.UpdatedAt,
+	}
+	if t.AppID == "tela" {
+		if t.Status == "succeeded" {
+			if fixedMedia.MatchString(t.FixedMediaID) {
+				out["artifact_id"] = t.FixedMediaID
+				out["output_artifact_id"] = t.FixedMediaID
+				out["output_sha256"] = t.StageOutputs["output_sha256"]
+			} else if t.ArchivePending {
+				out["status"] = "archiving"
+			} else {
+				out["status"] = "unavailable"
+			}
+		}
+		if t.ErrorCode != "" {
+			out["error_code"] = t.ErrorCode
+		}
+		return out
 	}
 	if !t.Terminal() {
 		out["cancellable"] = t.Cancellable()
