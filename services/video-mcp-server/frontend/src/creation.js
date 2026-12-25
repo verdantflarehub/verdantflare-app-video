@@ -1049,7 +1049,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     const busy = phase(row.status)==='进行中'
     const cancelling = row.cancelPending || ['canceling','cancelling'].includes(row.status)
     message(cancelling && busy ? '正在取消' : states[row.status] || '处理中',
-      busy ? '任务在后台运行，离开后可在「作品」查看。' : '可调整参数后重新生成。',busy)
+      busy ? '任务在后台运行，离开后可在「我的作品」查看。' : '可调整参数后重新生成。',busy)
     bar.replaceChildren(node('span','任务 · '+row.taskId.slice(-8)),btn('查看详情',()=>detail(row.taskId)))
     if (!busy) return
     if (!cancelling) bar.append(btn('取消任务', async () => {
@@ -1199,7 +1199,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
         if (page.intents.some(r=>r.intentId===intent)) missing()
         else {
           intent=null
-          message('未取得提交回执','请检查参考图、模型和提示，或前往「作品」核对。')
+          message('未取得提交回执','请检查参考图、模型和提示，或前往「我的作品」核对。')
         }
       } catch { if(serial===seq) missing() }
     } finally {

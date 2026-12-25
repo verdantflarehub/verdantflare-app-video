@@ -98,10 +98,20 @@ type AppTab = 'tasks' | 'studio' | 'models' | 'mcp'
 const active = ref<AppTab>('tasks')
 const creationRoot = ref<HTMLElement>()
 let creator: ReturnType<typeof mountCreation> | undefined
-watch(active, tab => {
+let worksScrollY: number | null = null
+watch(active, (tab, previous) => {
+  if (tab === 'studio' && previous === 'tasks' && !detailTaskId.value) worksScrollY = window.scrollY
   if (tab === 'studio') creator?.show()
   else creator?.hide()
-  if (tab === 'tasks' && !detailTaskId.value) void load(true)
+  if (tab === 'tasks' && !detailTaskId.value) {
+    const top = worksScrollY
+    worksScrollY = null
+    if (top) {
+      void nextTick(() => { if (active.value === 'tasks') window.scrollTo(0, top) })
+    } else {
+      void load(true)
+    }
+  }
 })
 const viewMode = ref<'gallery' | 'table'>('gallery')
 const tasks = ref<Task[]>([])
@@ -116,6 +126,18 @@ const failedIds = ref<string[]>([])
 const confirmedFailedIds = ref<string[]>([])
 const counts = ref<Record<string, number>>({})
 const total = ref(0)
+const totalKnown = ref(false)
+
+function acceptWorkTotal(value: unknown) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return
+  total.value = value
+  totalKnown.value = true
+}
+
+function resetWorkTotal() {
+  total.value = 0
+  totalKnown.value = false
+}
 const page = ref(1)
 const rootRef = ref<HTMLElement | null>(null)
 const sentinelRef = ref<HTMLElement | null>(null)
@@ -469,7 +491,7 @@ async function load(silent = false) {
     projects.value = data.project_options || (data.projects || []).map((id: string, i: number) => ({ id, label: `未分类 · 历史项目 ${i + 1}（名称不可用）` }))
     counts.value = data.counts || {}
     failedIds.value = data.cleanable_failed_ids || []
-    total.value = data.total || 0
+    acceptWorkTotal(data.total)
     connected.value = true
     void loadThumbnails(tasks.value)
     await nextTick()
@@ -507,7 +529,7 @@ async function loadMore() {
     )
     if (revision !== loadRevision) return
     page.value = nextPage
-    total.value = data.total || total.value
+    acceptWorkTotal(data.total)
     tasks.value = mergeTasks(tasks.value, data.tasks || [])
     void loadThumbnails(data.tasks || [])
     await nextTick()
@@ -920,7 +942,12 @@ async function confirmCleanup() {
 }
 function saveToken() { localStorage.setItem(tokenKey, token.value); void load() }
 function clearToken() { token.value = ''; localStorage.removeItem(tokenKey); connected.value = false; tasks.value = []; revokeAllThumbnails(); revokeDetailMedia() }
-watch([channel, project, query, status], () => { tasks.value = []; void load() })
+watch(token, resetWorkTotal)
+watch([channel, project, query, status], () => {
+  tasks.value = []
+  resetWorkTotal()
+  void load()
+})
 watch(active, (tab) => { if (tab === 'mcp') void loadMcpStatus(); void nextTick(reportHostHeight) })
 
 onMounted(() => {
@@ -1038,7 +1065,7 @@ onBeforeUnmount(() => {
       <header v-else-if="isWujie" class="media-head" :class="{ creating: active === 'studio' }">
         <div class="media-brand"><strong>Video MCP</strong><small>视频生成与编辑</small></div>
         <nav class="wujie-tab-bar media-tabs" role="tablist" aria-label="业务页签">
-          <button v-for="item in ([['tasks','作品'],['models','模型'],['mcp','MCP']] as const)" :key="item[0]" type="button" role="tab" class="wujie-tab-btn media-tab" :class="{ active: active === item[0] }" :aria-selected="active === item[0] ? 'true' : 'false'" @click="selectTab(item[0])">{{ item[1] }}<span v-if="item[0] === 'tasks'" class="work-count">{{ total }}</span></button>
+          <button v-for="item in ([['tasks','我的作品'],['models','模型'],['mcp','MCP']] as const)" :key="item[0]" type="button" role="tab" class="wujie-tab-btn media-tab" :class="{ active: active === item[0] }" :aria-selected="active === item[0] ? 'true' : 'false'" @click="selectTab(item[0])">{{ item[1] }}<span v-if="item[0] === 'tasks'" class="work-count">{{ hasAuth && totalKnown ? total : '\u2014' }}</span></button>
         </nav>
       </header>
       <aside v-else class="workspace-nav" aria-label="业务导航"><p>WORKSPACE</p><button v-for="item in ([['tasks','01 / TASKS'],['models','02 / MODELS'],['mcp','03 / MCP']] as const)" :key="item[0]" class="nav-link" :class="{ selected: active === item[0] }" @click="selectTab(item[0])">{{ item[1] }}</button></aside>
@@ -1274,9 +1301,6 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.media-head .wujie-tab-bar.media-tabs {background:transparent;border:0;padding:0;border-radius:0;gap:10px}
-.media-head .media-tabs .wujie-tab-btn.media-tab {height:42px;font-size:13px;background:transparent;color:inherit;border-radius:0;border-bottom:3px solid transparent}
-.media-head .media-tabs .wujie-tab-btn.media-tab.active {border-bottom-color:var(--green,#70ceaf);background:none;color:inherit}
 .media-head .media-brand strong {font-size:19px}
 .order-facts {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 20px;margin-top:16px;padding-top:16px;border-top:1px solid #8796a538;font-size:14px;line-height:1.6}
 .order-facts>* {grid-column:1/-1;margin:0;overflow-wrap:anywhere}
@@ -1304,18 +1328,22 @@ onBeforeUnmount(() => {
 .media-brand strong {font-size:16px;letter-spacing:-.35px;font-weight:650;color:inherit}
 .media-brand small {font-size:12px;color:var(--muted,#95a199)}
 .media-head .media-tabs {display:flex;align-items:center;gap:2px;max-width:100%;padding:3px;border:1px solid var(--line,#2a322f);border-radius:10px;background:color-mix(in srgb,currentColor 5%,transparent);box-sizing:border-box;overflow:auto;margin:0}
-.media-head .media-tabs .media-tab {display:inline-flex;align-items:center;justify-content:center;gap:6px;border:0;margin:0;padding:0 14px;height:30px;min-height:30px;line-height:1;border-radius:7px;box-shadow:none;font-size:12px;font-weight:500;white-space:nowrap;color:var(--muted,#99a59f);background:transparent;text-decoration:none;transition:background .16s,color .16s}
+.media-head .media-tabs .media-tab {display:inline-flex;box-sizing:border-box;flex-shrink:0;align-items:center;justify-content:center;gap:6px;border:0;margin:0;padding:0 14px;height:30px;min-height:30px;line-height:1;border-radius:7px;box-shadow:none;font-size:12px;font-weight:500;white-space:nowrap;color:var(--muted,#99a59f);background:transparent;text-decoration:none;transition:background .16s,color .16s}
 .media-head .media-tabs .media-tab:hover {background:color-mix(in srgb,currentColor 6%,transparent);color:inherit}
 .media-head .media-tabs .media-tab.active,.media-new {color:#06241a;background:#34d6a2;font-weight:650}
 .media-head .media-tabs .media-tab:focus-visible {outline:2px solid #36cfa4;outline-offset:-2px}
 .media-tab .work-count {border-radius:12px;padding:3px 7px;background:rgb(0 0 0 / 12%);font:600 11px/1 ui-monospace,monospace}
-.media-new {height:32px;padding:0 12px;border-radius:7px;font-size:12px;border:0;cursor:pointer;white-space:nowrap}
+.media-new {box-sizing:border-box;flex-shrink:0;height:32px;padding:0 12px;border-radius:7px;font-size:12px;border:0;cursor:pointer;white-space:nowrap}
 .media-new:hover {background:#54dfb3;color:#06241a}
+.media-new:focus-visible {outline:2px solid #36cfa4;outline-offset:2px}
+:is(html,body)[data-theme="light"] .media-head .media-tabs .media-tab.active,
+:is(html,body)[data-theme="light"] .media-new {background:#08775e;color:#fff}
+:is(html,body)[data-theme="light"] .media-new:hover {background:#06604c}
 .media-head[hidden],.media-head .media-tabs .media-tab[hidden],.media-new[hidden] {display:none!important}
 @media(max-width:700px){.media-brand small{display:none}.media-head .media-tabs .media-tab{padding:0 9px}}
-@media(max-width:500px){.media-head .media-tabs{width:100%}.media-head .media-tabs .media-tab{flex:1;padding:0 5px;gap:4px}}
+@media(max-width:500px){.media-head .media-tabs{width:100%}.media-head .media-tabs .media-tab{flex:1 0 auto;padding:0 5px;gap:4px}}
 .toolbar-right-actions { display:flex; align-items:center; gap:10px; margin-left:auto }
-.media-works .market-toolbar {align-items:center!important;gap:8px!important;padding:0 0 6px!important;border-top:0!important;margin-bottom:6px!important;justify-content:flex-start!important}
+.media-works .market-toolbar {flex-wrap:wrap;align-items:center!important;gap:8px!important;padding:0 0 6px!important;border-top:0!important;margin-bottom:6px!important;justify-content:flex-start!important}
 .media-works .market-toolbar .market-search {flex:0 1 220px!important;min-width:150px!important}
 .media-works .market-toolbar label span {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
 .media-works .market-toolbar label select,.media-works .market-toolbar label input {min-width:0!important;height:32px!important;font-size:12px!important}
