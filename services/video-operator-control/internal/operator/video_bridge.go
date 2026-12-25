@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/dashboard"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/engine"
 	"io"
 	"net/http"
 	"os"
@@ -108,6 +109,47 @@ func (s *Server) videoCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, videoReceipt{ID: t.TaskID, Status: 200, Replay: replay})
+}
+
+// videoMaterials is the private execution bridge. Validate access again even
+// when the caller only wants the current byte offset after a restart.
+func (s *Server) videoMaterials(w http.ResponseWriter, r *http.Request) {
+	token := os.Getenv("TELA_CALLBACK_TOKEN")
+	if present, ok := dashboard.BearerMatches(r, token); token == "" || !present || !ok {
+		w.WriteHeader(401)
+		return
+	}
+	p := principal{UserID: r.Header.Get("X-User-Id"), OrgID: r.Header.Get("X-Organization-Id"), ProjectID: r.Header.Get("X-Project-Id")}
+	if p.UserID == "" || p.OrgID == "" || p.ProjectID == "" || !s.Profile.ProjectScopedReads || s.stopped(r.Context()) {
+		w.WriteHeader(403)
+		return
+	}
+	if code, err := s.taskProjectAccess(r.Context(), p, p.ProjectID, ""); err != nil {
+		w.WriteHeader(code)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	var chunk engine.TelaChunk
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 600<<10)).Decode(&chunk) != nil {
+		w.WriteHeader(400)
+		return
+	}
+	owner := "video\x00" + p.OrgID + "\x00" + p.UserID
+	if len(chunk.Data) == 0 {
+		offset, err := s.uploads.Offset(owner, p.ProjectID, chunk)
+		if err != nil {
+			w.WriteHeader(404)
+			return
+		}
+		writeJSON(w, 200, map[string]int{"offset": offset})
+		return
+	}
+	session, id, err := s.uploads.Append(owner, p.ProjectID, chunk)
+	if err != nil {
+		w.WriteHeader(400)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"session": session, "id": id, "offset": chunk.Offset + len(chunk.Data)})
 }
 
 // videoHistory is only available to the Video service. Resolve each project's

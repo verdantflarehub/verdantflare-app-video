@@ -15,7 +15,18 @@ func TestTelaInputChunks(t *testing.T) {
 	if err != nil || id != "" || key == "" {
 		t.Fatal(err)
 	}
+	uploads.pending[key].expires.Stop()
+	var restarted TelaUploads
 	c.Session = key
+	if _, err := restarted.Offset("other", "p", c); err == nil {
+		t.Fatal("foreign offset")
+	}
+	if _, err := restarted.Offset("user", "q", c); err == nil {
+		t.Fatal("foreign project offset")
+	}
+	if offset, err := restarted.Offset("user", "p", c); err != nil || offset != 16 {
+		t.Fatal("resume", offset, err)
+	}
 	c.Offset = 16
 	c.Data = wav[16:]
 	if _, _, err = uploads.Append("other", "p", c); err == nil {
@@ -24,7 +35,7 @@ func TestTelaInputChunks(t *testing.T) {
 	if _, _, err = uploads.Append("user", "q", c); err == nil {
 		t.Fatal("foreign project")
 	}
-	_, id, err = uploads.Append("user", "p", c)
+	_, id, err = restarted.Append("user", "p", c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +46,7 @@ func TestTelaInputChunks(t *testing.T) {
 	if _, e := client.TelaMediaPart("p", id, 0, c.SHA256); e != nil {
 		t.Fatal(e)
 	}
-	if _, _, err = uploads.Append("user", "p", c); err == nil {
+	if _, _, err = restarted.Append("user", "p", c); err == nil {
 		t.Fatal("replay")
 	}
 	c.Session = ""

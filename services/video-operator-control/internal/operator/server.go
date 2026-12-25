@@ -493,6 +493,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.videoCallback(w, r)
 	case s.Profile.AppID == "tela" && path == "/internal/video/output" && r.Method == "POST":
 		s.videoOutput(w, r)
+	case s.Profile.AppID == "tela" && path == "/internal/video/materials" && r.Method == "POST":
+		s.videoMaterials(w, r)
 	case path == "/api/v1/tasks" || strings.HasPrefix(path, "/api/v1/tasks/"):
 		s.handleTasks(w, r)
 	case r.Method == http.MethodGet && (path == "/" || strings.HasPrefix(path, "/static/") || path == "/index.html"):
