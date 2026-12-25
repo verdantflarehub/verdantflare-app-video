@@ -20,6 +20,68 @@ from app.tasks import TaskStore
 
 
 class DashboardTest(unittest.TestCase):
+    def test_tela_failure_cleanup_scoped_and_confirmed(self):
+        from app import tela_history, operator_forward
+        ids = [f"tela-20261225040121-{i:04}" for i in range(6)]
+        rows = [dict(taskId=tid, projectId="demo" if i < 5 else "other",
+                     userId="u", organizationId="org", appId="tela", tool="tela.render",
+                     status=["failed", "running", "succeeded", "failed", "failed", "failed"][i],
+                     params={"prompt": "test"}, outputArtifactId="art_" + "a" * 32 if i == 2 else "",
+                     createdAt="2026-12-25T04:01:21Z", updatedAt="2026-12-25T04:01:28Z")
+                for i, tid in enumerate(ids)]
+        calls = []
+
+        def bridge(req):
+            if req.method == "GET":
+                if req.url.path.endswith(tuple(ids)):
+                    return httpx.Response(200, json=next(r for r in rows if req.url.path.endswith(r["taskId"])))
+                return httpx.Response(200, json={"items": rows})
+            self.assertEqual(req.url.path, "/api/v1/tasks/remove")
+            self.assertEqual(req.headers["X-Project-Id"], "demo")
+            self.assertEqual(req.headers["X-Organization-Id"], "org")
+            self.assertEqual(req.headers["X-User-Id"], "u")
+            items = json.loads(req.content)["items"]
+            self.assertTrue(all(item["status"] == "failed" for item in items))
+            calls.append([item["id"] for item in items])
+            return httpx.Response(200, json={"removed_ids": [ids[0], "unexpected"]})
+
+        with mock.patch.dict(os.environ, {"TELA_CALLBACK_TOKEN": "test", "TELA_OPERATOR_MCP_URL": "http://tela-control:8080/mcp"}), \
+                mock.patch.object(tela_history, "CALLER") as caller, \
+                mock.patch("app.delivery.authorize") as auth, \
+                httpx.Client(transport=httpx.MockTransport(bridge)) as remote, \
+                mock.patch.object(operator_forward, "_client", remote):
+            caller.get.return_value = {"user_id": "u", "organization_id": "org"}
+            data = self.client.get("/api/dashboard", params={"project_id": "demo"}, headers=self.headers).json()
+            self.assertCountEqual(data["cleanable_failed_ids"], [ids[0], ids[3], ids[4]])
+            self.assertEqual(data["counts"]["cleanable_failed"], 3)
+            payload = {"clean_unknown": False, "clean_failed": True, "failed_ids": ids[:4]}
+            result = self.client.post("/api/tasks/cleanup", json=payload, headers=self.headers).json()
+            self.assertEqual(result["cleaned_failed_task_ids"], [ids[0]])
+            self.assertCountEqual(result["skipped_task_ids"], ids[1:4])
+            self.assertEqual(calls, [[ids[0], ids[3]]])
+            auth.assert_called_with(self.executor.client, "demo", require_write=True)
+
+            def remove(index):
+                return self.client.post("/api/tasks/" + ids[index] + "/delete", json={}, headers=self.headers)
+
+            # A stale client has not confirmed any Tela IDs.
+            self.client.post("/api/tasks/cleanup", json={"clean_failed": True}, headers=self.headers)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(remove(0).status_code, 200)
+            self.assertEqual(remove(1).status_code, 409)
+            self.assertEqual(remove(2).status_code, 409)
+            self.assertEqual(remove(3).status_code, 409)
+            auth.side_effect = PermissionError()
+            self.assertNotEqual(remove(4).status_code, 200)
+            self.assertEqual(calls, [[ids[0], ids[3]], [ids[0]], [ids[3]]])
+            denied = self.client.post("/api/tasks/cleanup", json=payload, headers=self.headers).json()
+            self.assertEqual(denied["cleaned_failed_count"], 0)
+            self.assertEqual(len(calls), 3)
+            rows[0]["hidden"] = True
+            self.assertEqual(remove(0).status_code, 404)
+            self.assertEqual(self.client.post("/api/tasks/cleanup", json={**payload, "failed_ids": None},
+                                              headers=self.headers).status_code, 400)
+
     def test_project_title_and_category_search_preserve_id_filter(self):
         self.tasks.create(project_id='demo', idempotency_key='project-label',
                           request={'route': 'h3', 'prompt': 'plain'}, input_digest='label',

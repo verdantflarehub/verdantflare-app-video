@@ -999,16 +999,18 @@ class Dashboard:
 
         now = datetime.now(UTC)
         counts = {s: 0 for s in ("queued", "running", "succeeded", "failed", "cancelled", "unknown", "cleanable_failed")}
+        failed_ids = []
         for r in filtered:
             if r.status in counts:
                 counts[r.status] += 1
-            if r.status == "failed" and r.service != "tela" and not is_generation_order_retained(r):
+            if r.status == "failed" and not is_generation_order_retained(r):
+                failed_ids.append(r.video_task_id)
                 counts["cleanable_failed"] += 1
-            if _is_cleanup_unknown_record(r, now=now):
+            if r.service != "tela" and _is_cleanup_unknown_record(r, now=now):
                 counts["unknown"] += 1
 
         if status_filter == "unknown":
-            filtered = [r for r in filtered if _is_cleanup_unknown_record(r, now=now)]
+            filtered = [r for r in filtered if r.service != "tela" and _is_cleanup_unknown_record(r, now=now)]
         elif status_filter not in {"all", "orders", "order_failed", "order_mismatch"}:
             filtered = [r for r in filtered if r.status == status_filter]
 
@@ -1061,7 +1063,7 @@ class Dashboard:
                     item["order"] = order_payload
         return {"tasks": page_rows, "total": len(filtered), "page": page,
                 "page_size": size, "projects": projects, "project_options": options, "channels": channels, "counts": counts,
-                "completion_times": completion_times,
+                "cleanable_failed_ids": failed_ids, "completion_times": completion_times,
                 "average_elapsed_seconds": round(sum(elapsed)/len(elapsed), 1) if elapsed else None,
                 "services": dict(self.services), "grok_capability": self.executor.grok.capability(),
                 "synced_at": self.synced_at, "sync_errors": self.sync_errors}
@@ -1511,6 +1513,7 @@ class Dashboard:
         clean_unknown: bool = True,
         clean_failed: bool = False,
         clean_cancelled: bool = False,
+        failed_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         from . import operator_forward
 
@@ -1599,9 +1602,18 @@ class Dashboard:
                         skipped_ids.append(tid)
 
         if clean_failed:
+            # Older clients do not confirm Tela IDs. Never expand their cleanup scope.
+            tela_ids = {tid for tid in failed_ids or () if tid.startswith("tela-")}
+            if tela_ids:
+                removed = tela_history.remove_selected(tela_ids, read_client=self.executor.client)
+                cleaned_failed_ids.extend(sorted(removed))
+                skipped_ids.extend(sorted(tela_ids - removed))
+
             remote_failed_items: list[tuple[str, str]] = []
             for rec in authorized_records:
-                if rec.status != "failed":
+                if rec.status != "failed" or rec.video_task_id.startswith("tela-"):
+                    continue
+                if failed_ids is not None and rec.video_task_id not in failed_ids:
                     continue
                 if rec.video_task_id.startswith("vec-"):
                     remote_failed_items.append((rec.video_task_id, rec.status))
@@ -1684,12 +1696,16 @@ class Dashboard:
         clean_cancelled = bool(body.get("clean_cancelled", False))
         if not clean_unknown and not clean_failed and not clean_cancelled:
             return _error_response(request, "empty_cleanup_selection", 400, code="EMPTY_CLEANUP_SELECTION")
+        ids = body.get("failed_ids")
+        if "failed_ids" in body and (not isinstance(ids, list) or not all(isinstance(t, str) for t in ids)):
+            return _error_response(request, "invalid_failed_ids", 400, code="INVALID_ARGUMENT")
         result = await run_in_threadpool(
             lambda: self.cleanup_tasks(
                 request,
                 clean_unknown=clean_unknown,
                 clean_failed=clean_failed,
                 clean_cancelled=clean_cancelled,
+                failed_ids=set(ids) if ids is not None else None,
             )
         )
         return JSONResponse(result)
@@ -1807,6 +1823,14 @@ class Dashboard:
                     return await self._handle_cleanup(request)
                 def _delete():
                     tasks_store, _, _ = self._stores(request)
+                    if task_id.startswith("tela-"):
+                        rec = tela_history.get(tasks_store, task_id, read_client=self.executor.client)
+                        if rec.status != "failed":
+                            raise TaskConflict("task_remove_rejected")
+                        self._authorize_record_for_caller(rec, require_write=True)
+                        if task_id not in tela_history.remove_failed([rec], read_client=self.executor.client):
+                            raise TaskConflict("task_remove_rejected")
+                        return {"status": "deleted", "video_task_id": task_id}
                     if task_id.startswith("vec-"):
                         rec = h3_history.get(tasks_store, task_id)
                         self._authorize_record_for_caller(rec, require_write=True)

@@ -1,4 +1,4 @@
-"""Read-only projection of authorized Tela tasks for the Video dashboard."""
+"""Project-scoped projection of authorized Tela tasks for the Video dashboard."""
 import os
 import re
 
@@ -90,3 +90,54 @@ def merge(local, project="", *, read_client, search=""):
         return records
     unique = {r.video_task_id: r for r in [*records, *remote]}
     return sorted(unique.values(), key=lambda r: (r.created_at, r.video_task_id), reverse=True)
+
+
+def remove_selected(ids, *, read_client):
+    """Reload authorized rows before grouping a confirmed dashboard selection."""
+    try:
+        rows = _read()
+    except RuntimeError:
+        return set()
+    return remove_failed([r for r in rows if r.video_task_id in ids], read_client=read_client)
+
+
+def remove_failed(records, *, read_client):
+    """Only hide confirmed failures. Tela checks project and status again on update."""
+    from .delivery import authorize
+    from .executor import ExecutionError
+
+    caller = CALLER.get() or {}
+    user, org = caller.get("user_id"), caller.get("organization_id")
+    if not user or not org or not os.environ.get("TELA_CALLBACK_TOKEN"):
+        return set()
+    groups = {}
+    for rec in records:
+        if (rec.service == "tela" and rec.status == "failed" and rec.project_id
+                and (rec.authority or {}).get("organization_id") == org and _ID.fullmatch(rec.video_task_id)):
+            groups.setdefault(rec.project_id, []).append(rec.video_task_id)
+    removed = set()
+    client = op._client or httpx.Client(timeout=30, trust_env=False)
+    try:
+        for project, ids in groups.items():
+            try:
+                authorize(read_client, project, require_write=True)
+            except (ExecutionError, PermissionError, httpx.HTTPError):
+                continue
+            headers = {"X-User-Id": user, "X-Organization-Id": org, "X-Project-Id": project}
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                try:
+                    response = client.post(
+                        op._tela_api_url("/api/v1/tasks/remove"), headers=headers,
+                        json={"items": [{"id": tid, "status": "failed"} for tid in batch]},
+                        follow_redirects=False)
+                    response.raise_for_status()
+                    ack = response.json().get("removed_ids")
+                    if isinstance(ack, list) and all(isinstance(tid, str) for tid in ack):
+                        removed.update(set(batch).intersection(ack))
+                except (httpx.HTTPError, AttributeError, ValueError):
+                    continue
+    finally:
+        if op._client is None:
+            client.close()
+    return removed
