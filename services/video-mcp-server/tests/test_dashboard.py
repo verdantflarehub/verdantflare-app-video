@@ -41,6 +41,9 @@ class DashboardTest(unittest.TestCase):
             self.assertEqual(req.headers["X-Organization-Id"], "org")
             self.assertEqual(req.headers["X-User-Id"], "u")
             items = json.loads(req.content)["items"]
+            if items == [{"id": ids[2], "status": "succeeded"}]:
+                calls.append([ids[2]])
+                return httpx.Response(200, json={"removed_ids": [ids[2]]})
             self.assertTrue(all(item["status"] == "failed" for item in items))
             calls.append([item["id"] for item in items])
             return httpx.Response(200, json={"removed_ids": [ids[0], "unexpected"]})
@@ -69,18 +72,55 @@ class DashboardTest(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual(remove(0).status_code, 200)
             self.assertEqual(remove(1).status_code, 409)
-            self.assertEqual(remove(2).status_code, 409)
+            self.assertEqual(remove(2).status_code, 200)
             self.assertEqual(remove(3).status_code, 409)
             auth.side_effect = PermissionError()
             self.assertNotEqual(remove(4).status_code, 200)
-            self.assertEqual(calls, [[ids[0], ids[3]], [ids[0]], [ids[3]]])
+            self.assertEqual(calls, [[ids[0], ids[3]], [ids[0]], [ids[2]], [ids[3]]])
             denied = self.client.post("/api/tasks/cleanup", json=payload, headers=self.headers).json()
             self.assertEqual(denied["cleaned_failed_count"], 0)
-            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(calls), 4)
             rows[0]["hidden"] = True
             self.assertEqual(remove(0).status_code, 404)
             self.assertEqual(self.client.post("/api/tasks/cleanup", json={**payload, "failed_ids": None},
                                               headers=self.headers).status_code, 400)
+
+    def test_operator_work_menu_writes_and_reloads(self):
+        from app import tela_history
+        actor = {"user_id": "u", "organization_id": "org"}
+        for prefix in ("tela", "vec"):
+            tid = prefix + "-20261225040121-0001"
+            rec = tela_history._project(dict(
+                taskId="tela-20261225040121-0001", projectId="demo", userId="u",
+                organizationId="org", appId="tela", tool="tela.render", status="failed",
+                params={"prompt": "original"}, createdAt="2026-12-25T04:01:21Z",
+                updatedAt="2026-12-25T04:01:28Z"), "org", "demo", "")
+            rec.video_task_id = tid
+            rec.service = "tela" if prefix == "tela" else "h3"
+            path = "/api/tasks/" + tid
+            with self.subTest(prefix=prefix), mock.patch("app.dashboard.CALLER") as caller, \
+                    mock.patch("app.dashboard.delivery_authorize") as auth, \
+                    mock.patch.object(tela_history, "get", return_value=rec), \
+                    mock.patch.object(tela_history, "merge", return_value=[rec]):
+                caller.get.return_value = actor
+                def post(endpoint, **body):
+                    return self.client.post(path + "/" + endpoint, json=body, headers=self.headers)
+                def listing(include="0"):
+                    return self.client.get("/api/dashboard", headers={
+                        **self.headers, "X-VF-Include-NSFW": include}).json()["tasks"]
+                changed = post("title", title="New title", expected_title_revision=0)
+                self.assertEqual(changed.status_code, 200, changed.text)
+                self.assertEqual(listing()[0]["title"], "New title")
+                self.assertEqual(post("content-rating", action="mark").status_code, 200)
+                self.assertEqual(listing(), [])
+                self.assertEqual(listing("1")[0]["content_rating"], "nsfw")
+                self.assertEqual(post("content-rating", action="clear").status_code, 200)
+                self.assertEqual(listing()[0]["content_rating"], "general")
+                auth.assert_called_with(self.executor.client, "demo", require_write=True)
+                auth.side_effect = PermissionError()
+                self.assertEqual(post("title", title="Denied").status_code, 403)
+                self.assertEqual(post("content-rating", action="mark").status_code, 403)
+                self.assertEqual(listing()[0]["title"], "New title")
 
     def test_project_title_and_category_search_preserve_id_filter(self):
         self.tasks.create(project_id='demo', idempotency_key='project-label',

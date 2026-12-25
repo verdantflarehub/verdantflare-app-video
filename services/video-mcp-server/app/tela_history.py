@@ -103,6 +103,17 @@ def remove_selected(ids, *, read_client):
 
 def remove_failed(records, *, read_client):
     """Only hide confirmed failures. Tela checks project and status again on update."""
+    return _remove(records, "failed", read_client=read_client)
+
+
+def remove_one(record, *, read_client):
+    """A successful work requires individual confirmation, never bulk cleanup."""
+    if record.status not in {"succeeded", "failed", "cancelled"}:
+        return set()
+    return _remove([record], record.status, read_client=read_client)
+
+
+def _remove(records, status, *, read_client):
     from .delivery import authorize
     from .executor import ExecutionError
 
@@ -112,7 +123,7 @@ def remove_failed(records, *, read_client):
         return set()
     groups = {}
     for rec in records:
-        if (rec.service == "tela" and rec.status == "failed" and rec.project_id
+        if (rec.service == "tela" and rec.status == status and rec.project_id
                 and (rec.authority or {}).get("organization_id") == org and _ID.fullmatch(rec.video_task_id)):
             groups.setdefault(rec.project_id, []).append(rec.video_task_id)
     removed = set()
@@ -129,7 +140,7 @@ def remove_failed(records, *, read_client):
                 try:
                     response = client.post(
                         op._tela_api_url("/api/v1/tasks/remove"), headers=headers,
-                        json={"items": [{"id": tid, "status": "failed"} for tid in batch]},
+                        json={"items": [{"id": tid, "status": status} for tid in batch]},
                         follow_redirects=False)
                     response.raise_for_status()
                     ack = response.json().get("removed_ids")

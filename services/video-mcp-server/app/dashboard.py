@@ -445,7 +445,7 @@ def public_task(record, store=None, ratings_store=None, catalog=None, *, naming=
         naming = titles.project(store, record) if store is not None else {'title': titles.fallback(record), 'title_source': 'fallback', 'title_revision': 0, 'title_updated_at': None}
     if ui_fields is None:
         ui_fields = store.record_ui_fields(record, ratings_store, can_write=True) if store is not None else {"content_rating": "unrated", "can_clear_rating": False, "can_mark_rating": True}
-    if _shared_result(record):
+    if _shared_result(record) and (record.authority or {}).get("user_id") != (CALLER.get() or {}).get("user_id"):
         ui_fields = {"content_rating": ui_fields.get("content_rating"), "can_clear_rating": False, "can_mark_rating": False}
     sanitized_delivery = (
         {k: v for k, v in record.delivery.items() if not str(k).startswith("_")}
@@ -687,6 +687,18 @@ class Dashboard:
             and os.environ.get("VIDEO_PROJECT_SERVICE_TOKEN", "").strip()
         ):
             delivery_authorize(self.executor.client, record.project_id, require_write=require_write)
+
+    def _editable_record(self, store, task_id):
+        record = tela_history.get(store, task_id, read_client=self.executor.client)
+        if task_id.startswith(("vec-", "tela-")):
+            actor = CALLER.get() or {}
+            authority = record.authority or {}
+            if not all(actor.get(k) and actor[k] == authority.get(k) for k in ("user_id", "organization_id")):
+                raise PermissionError("shared_result_read_only")
+            delivery_authorize(self.executor.client, record.project_id, require_write=True)
+        else:
+            self._authorize_record_for_caller(record, require_write=True)
+        return record
 
     def _filter_authorized_records(self, records):
         caller = CALLER.get() or {}
@@ -1825,10 +1837,8 @@ class Dashboard:
                     tasks_store, _, _ = self._stores(request)
                     if task_id.startswith("tela-"):
                         rec = tela_history.get(tasks_store, task_id, read_client=self.executor.client)
-                        if rec.status != "failed":
-                            raise TaskConflict("task_remove_rejected")
                         self._authorize_record_for_caller(rec, require_write=True)
-                        if task_id not in tela_history.remove_failed([rec], read_client=self.executor.client):
+                        if task_id not in tela_history.remove_one(rec, read_client=self.executor.client):
                             raise TaskConflict("task_remove_rejected")
                         return {"status": "deleted", "video_task_id": task_id}
                     if task_id.startswith("vec-"):
@@ -1880,10 +1890,9 @@ class Dashboard:
                     task_id = request.path_params['task_id']
                     def _authorize_title():
                         tasks_store, _, _ = self._stores(request)
-                        record = tasks_store.get(task_id)
-                        self._authorize_record_for_caller(record, require_write=True)
+                        record = self._editable_record(tasks_store, task_id)
                         return tasks_store, record
-                    if inputs.expected_title_revision is not None:
+                    if inputs.expected_title_revision is not None and not task_id.startswith(("vec-", "tela-")):
                         await run_in_threadpool(_authorize_title)
                         naming = await run_in_threadpool(
                             titles.rename,
@@ -1895,8 +1904,10 @@ class Dashboard:
                     else:
                         def _rename_simple():
                             tasks_store, record = _authorize_title()
-                            current = titles.project(tasks_store, record)
-                            return titles.update(tasks_store, record, inputs.title, current["title_revision"])
+                            revision = inputs.expected_title_revision
+                            if revision is None:
+                                revision = titles.project(tasks_store, record)["title_revision"]
+                            return titles.update(tasks_store, record, inputs.title, revision)
                         naming = await run_in_threadpool(_rename_simple)
                     value = {'video_task_id': task_id, **naming}
                 elif action.endswith('/content-rating'):
@@ -1913,8 +1924,7 @@ class Dashboard:
                     reason_text = (inputs.reason or inputs.note or ("manual_mark_nsfw" if act == "mark" else "manual_clear")).strip()
                     def _update_rating():
                         tasks_store, _, ratings_store = self._stores(request)
-                        record = tasks_store.get(task_id)
-                        self._authorize_record_for_caller(record, require_write=True)
+                        record = self._editable_record(tasks_store, task_id)
                         vids = tasks_store.task_version_ids(record)
                         target_vids = vids if vids else [record.video_task_id]
                         for vid in target_vids:

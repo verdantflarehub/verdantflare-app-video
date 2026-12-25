@@ -4,6 +4,7 @@ import higgsfieldLogo from '../assets/higgsfield.svg?raw'
 import jimengLogo from '../assets/jimeng.svg?raw'
 import { mountCreation } from './creation.js'
 import './creation.css'
+import WorkActions from './WorkActions.vue'
 import ModelCatalog from './ModelCatalog.vue'
 import {
   apiRequest,
@@ -68,6 +69,7 @@ type Task = {
   completed_at?: string | null
   duration_seconds?: number | null
   aspect_ratio?: string | null
+  title_revision?: number
   content_rating?: string
   media?: { width?: number; height?: number; frame_rate?: number | string; frames?: number; duration_seconds?: number; sha256?: string }
   timing?: { total_seconds?: number | null }
@@ -150,6 +152,8 @@ const sentinelRef = ref<HTMLElement | null>(null)
 const thumbUrls = ref<Record<string, string>>({})
 const thumbErrors = ref<Record<string, boolean>>({})
 const openMenuId = ref<string | null>(null)
+const editError = ref('')
+watch([viewMode, active], () => closeMenu())
 const pendingDelete = ref<Task | null>(null)
 const pendingEdit = ref<Task | null>(null)
 const editTitleValue = ref('')
@@ -434,6 +438,7 @@ async function fetchThumbnail(task: Task, force = false) {
   thumbInFlight.add(id)
   try {
     const blob = await fetchTaskThumbnailBlob(id, token.value, base)
+    if (!tasks.value.includes(task)) return
     if (thumbUrls.value[id]) URL.revokeObjectURL(thumbUrls.value[id])
     thumbUrls.value[id] = URL.createObjectURL(blob)
     delete thumbErrors.value[id]
@@ -833,7 +838,35 @@ function toggleMenu(task: Task) {
 function closeMenu() {
   openMenuId.value = null
 }
+async function toggleRating(task: Task) {
+  if (actionBusy.value) return
+  const id = task.video_task_id
+  const mark = task.content_rating !== 'nsfw'
+  actionBusy.value = true
+  try {
+    const result = await apiRequest<{ video_task_id: string; content_rating: string }>({
+      method: 'POST', path: '/api/tasks/' + encodeURIComponent(id) + '/content-rating',
+      body: { action: mark ? 'mark' : 'clear' }, token: token.value, base,
+    })
+    if (result.video_task_id !== id || result.content_rating !== (mark ? 'nsfw' : 'general')) {
+      throw Error('分级保存结果未确认，请刷新后重试。')
+    }
+    closeMenu()
+    if (thumbUrls.value[id]) URL.revokeObjectURL(thumbUrls.value[id])
+    delete thumbUrls.value[id]
+    delete thumbErrors.value[id]
+    task.content_rating = result.content_rating
+    await load()
+    cleanupNotice.value = mark ? '已标记为 NSFW，作品按当前内容偏好显示。' : '已切换为 SFW。'
+  } catch (cause) {
+    closeMenu()
+    cleanupNotice.value = cause instanceof Error ? cause.message : '分级保存失败，请重试。'
+  } finally {
+    actionBusy.value = false
+  }
+}
 function editTaskTitle(task: Task) {
+  editError.value = ''
   closeMenu()
   pendingEdit.value = task
   editTitleValue.value = task.title || '视频任务'
@@ -843,7 +876,11 @@ async function submitEditTitle() {
   if (!task || actionBusy.value) return
   const current = task.title || '视频任务'
   const trimmed = editTitleValue.value.trim()
-  if (!trimmed || trimmed === current) {
+  if (!trimmed) {
+    editError.value = '请输入作品标题。'
+    return
+  }
+  if (trimmed === current) {
     pendingEdit.value = null
     return
   }
@@ -852,7 +889,7 @@ async function submitEditTitle() {
     await apiRequest({
       method: 'POST',
       path: `/api/tasks/${encodeURIComponent(task.video_task_id)}/title`,
-      body: { title: trimmed },
+      body: { title: trimmed, ...(operatorTask(task.video_task_id) ? { expected_title_revision: task.title_revision } : {}) },
       token: token.value,
       base,
     })
@@ -862,13 +899,17 @@ async function submitEditTitle() {
     pendingEdit.value = null
     await load()
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : '更新名称失败'
+    editError.value = cause instanceof Error ? cause.message : '更新名称失败'
   } finally {
     actionBusy.value = false
   }
 }
 function deleteTask(task: Task) {
   closeMenu()
+  if (operatorTask(task.video_task_id) && !['succeeded', 'failed', 'cancelled'].includes(task.status)) {
+    cleanupNotice.value = '任务尚未结束，请先取消或等待完成后再删除。'
+    return
+  }
   pendingDelete.value = task
 }
 async function confirmDeleteTask() {
@@ -891,7 +932,7 @@ async function confirmDeleteTask() {
     await load()
   } catch (cause) {
     pendingDelete.value = null
-    error.value = cause instanceof Error ? cause.message : '删除任务失败'
+    cleanupNotice.value = cause instanceof Error ? cause.message : '删除任务失败'
   } finally {
     actionBusy.value = false
   }
@@ -1216,7 +1257,12 @@ onBeforeUnmount(() => {
           <p v-if="loading" class="empty">正在读取任务…</p>
           <p v-else-if="error" class="empty">{{ error }} <span v-if="lastQueryAt">上次更新 {{ lastQueryAt }}</span> <button class="button" @click="load()">重试</button></p>
           <p v-else-if="!filtered.length" class="empty">暂无匹配记录，请清除筛选后重试。</p>
-          <div v-else-if="viewMode === 'gallery'" class="model-results grid"><article v-for="task in filtered" :key="task.video_task_id" data-testid="task-card" class="model-card" :class="{ 'menu-open': openMenuId === task.video_task_id }" role="link" tabindex="0" :aria-label="`查看 ${task.title || '视频任务'}`" @click="openTask(task)" @keydown.enter="openTask(task)"><div class="card-thumb-wrap"><img v-if="thumbUrls[task.video_task_id]" :src="thumbUrls[task.video_task_id]" alt="生成视频首帧" class="card-thumb-img" /><span v-else class="thumb-placeholder" :class="{ 'thumb-error': thumbErrors[task.video_task_id] }"><span>{{ thumbStatusText(task) }}</span><button v-if="thumbErrors[task.video_task_id]" type="button" class="button thumb-retry-btn" @click.stop="fetchThumbnail(task, true)">重试首帧</button></span><div class="task-identity generation-identity" :title="`${modelName(task)} × ${routeName(task)}`"><strong class="identity-model">{{ modelName(task) }}</strong><span class="identity-separator" aria-hidden="true">×</span><strong class="identity-channel"><svg v-if="task.service === 'google-flow'" class="channel-logo" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect width="24" height="24" rx="6" fill="#1a73e8"/><path d="M5 15c3-7 5-7 7 0s4 6 7-1" stroke="white" stroke-width="2" stroke-linecap="round"/></svg><i v-else-if="task.presentation?.channel_icon === 'higgsfield'" class="channel-logo" aria-hidden="true" v-html="higgsfieldLogo" /><i v-else-if="task.presentation?.channel_icon === 'jimeng' || task.service === 'jimeng' || task.route === 'jimeng'" class="channel-logo" aria-hidden="true" v-html="jimengLogo" /><svg v-else-if="isLocalIcon(task)" class="channel-logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><svg v-else-if="isFalChannel(task)" class="channel-logo" width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#6C3AED"/><path d="M8.5 7H15.5M8.5 12H13.5M8.5 7V17" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="15.5" cy="15.5" r="1.8" fill="#4CE39A"/></svg>{{ routeName(task) }}</strong></div><span class="card-badges"><span v-if="task.content_rating === 'nsfw'" class="badge-tag badge-nsfw" data-rating="nsfw" title="受限制内容">NSFW</span><span class="badge-status" :class="[task.status, { draining: isDrainingQueue(task), 'original-only': isOriginalOnlyOrder(task) }]">{{ statusLabel(task) }}</span></span><div class="card-times"><span>{{ date(task.created_at) }}</span><span>总耗时 {{ duration(task) }}</span></div></div><div class="card-body"><div><div class="card-title-row">{{ task.title || '视频任务' }}</div><p class="card-prompt">{{ task.service === 'world_reconstruct' ? (task.prompt || operations[task.service]) : (generation.has(task.service) ? (task.prompt || '未提供提示词') : operations[task.service] || '视频处理') }}</p><p v-if="queueReasonText(task)" class="card-queue-reason" data-testid="card-queue-reason">阻塞原因：{{ queueReasonText(task) }}</p></div><div class="card-footer"><div class="model-tags"><span v-if="task.presentation?.generation_code" class="generation-type" tabindex="0" :title="task.presentation.generation_label" :data-tooltip="task.presentation.generation_label" :aria-label="`${task.presentation.generation_code} · ${task.presentation.generation_label}`">{{ task.presentation.generation_code }}</span><span v-if="generation.has(task.service) && taskResolution(task)">{{ taskResolution(task) }}</span><span v-if="generation.has(task.service) && task.aspect_ratio">{{ task.aspect_ratio }}</span><span v-if="taskDuration(task)">{{ taskDuration(task) }}</span><span v-if="generation.has(task.service)">{{ taskFps(task) }}</span></div><div v-if="canRemoveTask(task)" class="card-more-wrap"><button type="button" class="card-more-btn" :data-menu-toggle="task.video_task_id" aria-label="更多操作" aria-haspopup="menu" :aria-expanded="openMenuId === task.video_task_id ? 'true' : 'false'" @click.stop="toggleMenu(task)">···</button><div v-if="openMenuId === task.video_task_id" class="card-action-menu open" role="menu" :data-menu-for="task.video_task_id" @click.stop><button v-if="!operatorTask(task.video_task_id)" type="button" class="card-action-item" role="menuitem" data-task-action="edit" :data-task-id="task.video_task_id" @click.stop="editTaskTitle(task)">编辑</button><button type="button" class="card-action-item danger" role="menuitem" data-task-action="delete" :data-task-id="task.video_task_id" @click.stop="deleteTask(task)">删除</button></div></div></div></div></article></div>
+          <div v-else-if="viewMode === 'gallery'" class="model-results grid"><article v-for="task in filtered" :key="task.video_task_id" data-testid="task-card" class="model-card" :class="{ 'menu-open': openMenuId === task.video_task_id }" role="link" tabindex="0" :aria-label="`查看 ${task.title || '视频任务'}`" @click="openTask(task)" @keydown.enter.self="openTask(task)"><div class="card-thumb-wrap"><img v-if="thumbUrls[task.video_task_id]" :src="thumbUrls[task.video_task_id]" alt="生成视频首帧" class="card-thumb-img" /><span v-else class="thumb-placeholder" :class="{ 'thumb-error': thumbErrors[task.video_task_id] }"><span>{{ thumbStatusText(task) }}</span><button v-if="thumbErrors[task.video_task_id]" type="button" class="button thumb-retry-btn" @click.stop="fetchThumbnail(task, true)">重试首帧</button></span><div class="task-identity generation-identity" :title="`${modelName(task)} × ${routeName(task)}`"><strong class="identity-model">{{ modelName(task) }}</strong><span class="identity-separator" aria-hidden="true">×</span><strong class="identity-channel"><svg v-if="task.service === 'google-flow'" class="channel-logo" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect width="24" height="24" rx="6" fill="#1a73e8"/><path d="M5 15c3-7 5-7 7 0s4 6 7-1" stroke="white" stroke-width="2" stroke-linecap="round"/></svg><i v-else-if="task.presentation?.channel_icon === 'higgsfield'" class="channel-logo" aria-hidden="true" v-html="higgsfieldLogo" /><i v-else-if="task.presentation?.channel_icon === 'jimeng' || task.service === 'jimeng' || task.route === 'jimeng'" class="channel-logo" aria-hidden="true" v-html="jimengLogo" /><svg v-else-if="isLocalIcon(task)" class="channel-logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><svg v-else-if="isFalChannel(task)" class="channel-logo" width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#6C3AED"/><path d="M8.5 7H15.5M8.5 12H13.5M8.5 7V17" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="15.5" cy="15.5" r="1.8" fill="#4CE39A"/></svg>{{ routeName(task) }}</strong></div><span class="card-badges"><span v-if="task.content_rating === 'nsfw'" class="badge-tag badge-nsfw" data-rating="nsfw" title="受限制内容">NSFW</span><span class="badge-status" :class="[task.status, { draining: isDrainingQueue(task), 'original-only': isOriginalOnlyOrder(task) }]">{{ statusLabel(task) }}</span></span><div class="card-times"><span>{{ date(task.created_at) }}</span><span>总耗时 {{ duration(task) }}</span></div></div><div class="card-body"><div><div class="card-title-row">{{ task.title || '视频任务' }}</div><p class="card-prompt">{{ task.service === 'world_reconstruct' ? (task.prompt || operations[task.service]) : (generation.has(task.service) ? (task.prompt || '未提供提示词') : operations[task.service] || '视频处理') }}</p><p v-if="queueReasonText(task)" class="card-queue-reason" data-testid="card-queue-reason">阻塞原因：{{ queueReasonText(task) }}</p></div><div class="card-footer"><div class="model-tags"><span v-if="task.presentation?.generation_code" class="generation-type" tabindex="0" :title="task.presentation.generation_label" :data-tooltip="task.presentation.generation_label" :aria-label="`${task.presentation.generation_code} · ${task.presentation.generation_label}`">{{ task.presentation.generation_code }}</span><span v-if="generation.has(task.service) && taskResolution(task)">{{ taskResolution(task) }}</span><span v-if="generation.has(task.service) && task.aspect_ratio">{{ task.aspect_ratio }}</span><span v-if="taskDuration(task)">{{ taskDuration(task) }}</span><span v-if="generation.has(task.service)">{{ taskFps(task) }}</span></div>
+              <WorkActions :id="task.video_task_id" :open="openMenuId === task.video_task_id"
+                :rated="task.content_rating === 'nsfw'" :busy="actionBusy"
+                @toggle="toggleMenu(task)" @close="closeMenu" @edit="editTaskTitle(task)"
+                @rating="toggleRating(task)" @delete="deleteTask(task)" />
+            </div></div></article></div>
           <div v-else class="task-table-wrap">
             <table class="task-table">
               <thead>
@@ -1249,12 +1295,12 @@ onBeforeUnmount(() => {
                     <div class="business-muted">耗时 {{ duration(task) }}</div>
                   </td>
                   <td @click.stop>
-                    <div v-if="canRemoveTask(task)" class="table-actions">
-                      <button v-if="!operatorTask(task.video_task_id)" type="button" class="button" @click="editTaskTitle(task)">编辑</button>
-                      <button type="button" class="button danger" @click="deleteTask(task)">删除</button>
-                    </div>
-                    <span v-else class="business-muted">集群任务</span>
-                  </td>
+
+              <WorkActions :id="task.video_task_id" :open="openMenuId === task.video_task_id"
+                :rated="task.content_rating === 'nsfw'" :busy="actionBusy"
+                @toggle="toggleMenu(task)" @close="closeMenu" @edit="editTaskTitle(task)"
+                @rating="toggleRating(task)" @delete="deleteTask(task)" />
+            </td>
                 </tr>
               </tbody>
             </table>
@@ -1298,7 +1344,7 @@ onBeforeUnmount(() => {
         </section>
 
         <div v-if="pendingDelete" class="modal-backdrop" role="dialog" aria-modal="true"><div class="modal-window modal-window-sm"><div class="modal-head"><strong>删除任务</strong><button type="button" class="button" @click="pendingDelete = null">关闭</button></div><div class="dialog-body"><p>确认删除任务「{{ pendingDelete.title || pendingDelete.video_task_id }}」吗？{{ pendingDelete.service === 'tela' ? '仅从 Video MCP 和 Tela 列表移除，保留素材和历史关联。' : '此操作不可恢复。' }}</p><div class="actions"><button type="button" class="button" @click="pendingDelete = null">取消</button><button type="button" class="button danger" :disabled="actionBusy" @click="confirmDeleteTask">{{ actionBusy ? '删除中…' : '确认删除' }}</button></div></div></div></div>
-        <div v-if="pendingEdit" class="modal-backdrop" role="dialog" aria-modal="true"><div class="modal-window modal-window-sm"><div class="modal-head"><strong>编辑任务名称</strong><button type="button" class="button" @click="pendingEdit = null">关闭</button></div><form class="dialog-body" @submit.prevent="submitEditTitle"><div class="form-grid"><label class="full">任务名称（1–64 字）<input v-model="editTitleValue" maxlength="64" required /></label></div><div class="actions"><button type="button" class="button" @click="pendingEdit = null">取消</button><button type="submit" class="button primary" :disabled="actionBusy">{{ actionBusy ? '保存中…' : '保存名称' }}</button></div></form></div></div>
+        <div v-if="pendingEdit" class="modal-backdrop" role="dialog" aria-modal="true"><div class="modal-window modal-window-sm"><div class="modal-head"><strong>编辑任务名称</strong><button type="button" class="button" @click="pendingEdit = null">关闭</button></div><form class="dialog-body" @submit.prevent="submitEditTitle"><p v-if="editError" role="alert">{{ editError }}</p><div class="form-grid"><label class="full">任务名称（1–64 字）<input v-model="editTitleValue" maxlength="64" required /></label></div><div class="actions"><button type="button" class="button" @click="pendingEdit = null">取消</button><button type="submit" class="button primary" :disabled="actionBusy">{{ actionBusy ? '保存中…' : '保存名称' }}</button></div></form></div></div>
         <div v-if="showCleanupModal" class="modal-backdrop" role="dialog" aria-modal="true"><div class="modal-window modal-window-sm"><div class="modal-head"><strong>清理任务</strong><button type="button" class="button" @click="showCleanupModal = false">关闭</button></div><div class="dialog-body"><p class="cleanup-dialog-desc">请选择需要批量统一清理的任务类别：</p><div class="cleanup-options"><label class="cleanup-check-card" :class="{ 'checked-amber': cleanUnknown }"><input v-model="cleanUnknown" type="checkbox" /><div class="cleanup-check-body"><div class="cleanup-check-top"><span class="cleanup-check-title">待核对 / 超时任务 <span class="cleanup-default-pill">默认勾选</span></span><span class="cleanup-count-badge amber">{{ counts.unknown || 0 }} 项</span></div><div class="cleanup-check-sub">先向渠道核对结果：若实际已成片则自动追回为「已完成」；若仍卡死、超时或连接断开，直接清理移除。</div></div></label><label class="cleanup-check-card" :class="{ 'checked-danger': cleanFailed }"><input v-model="cleanFailed" type="checkbox" /><div class="cleanup-check-body"><div class="cleanup-check-top"><span class="cleanup-check-title">已失败任务</span><span class="cleanup-count-badge danger">{{ cleanableFailedCount }} 项</span></div><div class="cleanup-check-sub">移除当前筛选范围内无结果的失败记录。Tela 任务将从两个工作台同步移除，保留素材。<template v-if="retainedFailedCount > 0">另有 {{ retainedFailedCount }} 项含原片或可恢复的失败订单受保护，不会被清理。</template></div></div></label></div><div class="cleanup-dialog-foot"><span class="cleanup-dialog-hint">共 {{ cleanupSelectedCount }} 项待清理</span><div class="actions"><button type="button" class="button" @click="showCleanupModal = false">取消</button><button type="button" class="button primary" :disabled="actionBusy || cleanupSelectedCount === 0" @click="confirmCleanup">{{ actionBusy ? '清理中…' : '确认清理' }}</button></div></div></div></div></div>
         <div v-if="previewModalImage" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="previewModalImage = null"><div class="modal-window"><div class="modal-head"><strong>{{ previewModalImage.title }}</strong><button type="button" class="button" @click="previewModalImage = null">关闭</button></div><div class="dialog-body preview-img-dialog"><img :src="previewModalImage.url" :alt="previewModalImage.title" /></div></div></div>
       </main>
