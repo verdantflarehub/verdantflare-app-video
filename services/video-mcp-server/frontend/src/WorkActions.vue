@@ -20,7 +20,19 @@ function move(step: number) {
 }
 function detach() {
   window.removeEventListener('resize', dismiss)
-  window.removeEventListener('scroll', dismiss, true)
+  window.removeEventListener('scroll', position, true)
+}
+function position() {
+  const el = menu.value
+  const rect = trigger.value?.getBoundingClientRect()
+  if (!el || !rect || !el.showPopover) return
+  if (rect.bottom < 0 || rect.top > innerHeight || rect.right < 0 || rect.left > innerWidth) {
+    dismiss()
+    return
+  }
+  const x = Math.max(6, Math.min(rect.right - el.offsetWidth, innerWidth - el.offsetWidth - 6))
+  const y = rect.top >= el.offsetHeight + 12 ? rect.top - el.offsetHeight - 6 : rect.bottom + 6
+  el.style.inset = Math.max(6, Math.min(y, innerHeight - el.offsetHeight - 6)) + 'px auto auto ' + x + 'px'
 }
 onBeforeUnmount(detach)
 watch(() => props.open, open => {
@@ -31,14 +43,11 @@ watch(() => props.open, open => {
   // A top-layer menu also escapes the table's horizontal scroll container.
   if (el.showPopover) {
     el.showPopover()
-    const rect = button.getBoundingClientRect()
-    const x = Math.max(6, Math.min(rect.right - el.offsetWidth, innerWidth - el.offsetWidth - 6))
-    const y = rect.top >= el.offsetHeight + 12 ? rect.top - el.offsetHeight - 6 : rect.bottom + 6
-    el.style.inset = Math.max(6, Math.min(y, innerHeight - el.offsetHeight - 6)) + 'px auto auto ' + x + 'px'
+    position()
   }
   el.querySelector('button')?.focus({ preventScroll: true })
   window.addEventListener('resize', dismiss)
-  window.addEventListener('scroll', dismiss, true)
+  window.addEventListener('scroll', position, true)
 }, { flush: 'post' })
 </script>
 
@@ -62,18 +71,22 @@ watch(() => props.open, open => {
 
 <style scoped>
 .card-more-wrap { flex: none; margin-left: auto }
+html[data-theme="light"] .card-more-wrap {
+  --panel: #fff; --subtle: #f4f7f4; --ink: #18241f; --muted: #69756e;
+  --accent: #087e60; --danger: #c95743; --selected: rgba(8,126,96,.08);
+}
 .card-more-btn {
   box-sizing: border-box; width: 28px; height: 24px; padding: 0; border-radius: 6px;
   border: .5px solid var(--line-strong,var(--line)); background: var(--subtle); color: var(--muted);
 }
 .card-more-btn:hover,.card-more-btn[aria-expanded=true] {
   border-color: var(--accent); color: var(--accent);
-  background: color-mix(in srgb,var(--accent) 10%,var(--panel));
+  background: var(--selected,rgba(117,199,171,.09));
 }
 .card-action-menu {
   box-sizing: border-box; margin: 0; min-width: 152px; padding: 5px; gap: 2px; border-radius: 10px;
   background: var(--panel); border: .5px solid var(--line-strong,var(--line));
-  box-shadow: 0 3px 8px #0001,0 12px 28px #0003;
+  box-shadow: var(--vf-shadow-card-hover,0 3px 8px #0001),0 12px 28px rgba(0,0,0,.22);
 }
 .card-action-menu:popover-open { position: fixed }
 .card-action-item { color: var(--ink); line-height: 19px; border-radius: 6px }
