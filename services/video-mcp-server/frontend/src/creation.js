@@ -174,7 +174,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
        <div class="cr-alert" role="status"></div>
      </div>
 
-     <footer class="cr-row"><small>组织作品</small><span></span><button type="submit" disabled>生成` + noun + `</button></footer>
+     <footer><span role="status"></span><button type="submit" disabled>生成` + noun + `</button></footer>
    </form>
    <div class="cr-right">
      <div class="cr-row"><span>预览区　/</span><strong class="cr-name">创作预览</strong>
@@ -419,6 +419,10 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     return !conflicts.length || confirm(conflicts.join('。') + '。确定按手动选择生成？取消可返回修改。')
   }
 
+  function optionLabel(value) {
+    return ({adaptive:'自适应','fasth3-nvfp4':'FastH3 · NVFP4','du-0':'Singularity · DU-0'})[value] || value
+  }
+
   function check() {
     syncSpecs()
     const blocked = !model || model.personalBlockers.length || ((model.referenceCount === 1 || editing) && !ref)
@@ -426,8 +430,8 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     submit.disabled = !!(blocked || loading || tooLong || sending || !prompt.value.trim() || intent && !current ||
       model?.budgetUnit && !(Number(draft.budgetLimit) > 0))
     submit.textContent = sending ? '正在提交…' : '生成' + noun
-    $('footer span').textContent = [draft.aspectRatio, draft.resolution || draft.qualityProfile,
-      video ? (draft.durationSeconds && draft.durationSeconds + ' 秒') : model && !model.personalBlockers.length && (model.nativeCandidates || 1) + ' 张'].filter(Boolean).join(' · ')
+    $('footer span').textContent = [optionLabel(draft.aspectRatio), optionLabel(draft.resolution || draft.qualityProfile),
+      draft.durationSeconds && draft.durationSeconds + ' 秒'].filter(Boolean).join(' · ')
   }
 
   function changeRoute(next) {
@@ -473,7 +477,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
       }
     }
     for (const value of values) {
-      const label = ({adaptive:'自适应','fasth3-nvfp4':'FastH3 · NVFP4','du-0':'Singularity · DU-0'})[value] || String(value)
+      const label = optionLabel(value)
       const b = btn(label + (key === 'durationSeconds' ? ' 秒' : ''), () => {
         manual.add(key)
         draft[key] = value
@@ -1098,7 +1102,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     check()
     for (const item of $('.cr-list').children) item.setAttribute('aria-pressed',String(item === button))
     $('.cr-name').textContent = '作品 · ' + task.taskId.slice(-8)
-    message('正在读取预览','从组织作品读取'+noun,true)
+    message('正在读取预览','',true)
     bar.append(node('span','已完成'),btn('查看详情',()=>detail(task.taskId)))
     try {
       const data = await entry
@@ -1167,7 +1171,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
           b.classList.add('cr-covered')
         }).catch(() => { /* The task button remains usable without a cover. */ })
       }
-      if(!list.children.length) list.append(node('span',page.total?'没有匹配的作品':'生成后的作品会保存在组织作品。'))
+      if(!list.children.length) list.append(node('span',page.total?'没有匹配的作品':'暂无作品'))
       if(resume && !sending && !current) {
         const key=intent || page.intents[0]?.intentId
         if(key) void recover(key)
