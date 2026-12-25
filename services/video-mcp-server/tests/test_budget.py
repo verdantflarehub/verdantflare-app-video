@@ -102,3 +102,24 @@ def test_fal_cost_metadata_is_bound_to_request():
         assert query("video.create", **dict(args, references={"images": [None]}))["error"]["code"] == "invalid_argument"
         executor.artifacts.get.assert_not_called()
         executor.tasks.create.assert_not_called()
+
+
+def test_jimeng_quote_never_exposes_balance_or_source_task():
+    import httpx
+    from app.providers.jimeng import JimengAdapter
+    executor = Mock()
+    adapter = executor.jimeng = JimengAdapter()
+    adapter.client.close()
+    adapter.client = Mock()
+    adapter.client.post.return_value = httpx.Response(200, request=httpx.Request("POST", "https://gateway.invalid"),
+        json=dict(unit="credits", amount=None, reason="rate_unknown", balance=315))
+    adapter.organization = "org"
+    with (patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(adapter, "_resolve_endpoint", return_value=("https://gateway.invalid", "unused"))):
+        for model, operation in [("seedance_2_6", "video.generate"), ("kling_4_5_preview_promote", "video.promote_sample")]:
+            args = dict(workflow_params={"source_video_task_id": "private"}) if operation.endswith("sample") else {}
+            result = query("video.create", project_id="p", route="jimeng", model=model, prompt="private", **args)
+            assert result["reason"] == "rate_unknown" and result["items"][0]["amount"] is None
+            assert "private" not in json.dumps(result) and "315" not in str(result["items"])
+            assert adapter.client.post.call_args.kwargs["json"] == dict(model_id=model, operation=operation)
+        assert adapter.client.post.call_count == 2

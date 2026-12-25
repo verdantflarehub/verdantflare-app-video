@@ -43,11 +43,13 @@ def decimal_amount(value):
 
 def price(executor, actor, route, args, basis):
     # Some provider preflights stage reference files. Do not enter those paths.
-    if (basis["reference_count"] and route not in {"google-flow", "fal"}) or args.get("image_guides") or args.get("postprocess"):
+    if (basis["reference_count"] and route not in {"google-flow", "fal", "jimeng"}) or args.get("image_guides") or args.get("postprocess"):
         return None
     params = {k: args.get(k) for k in ("project_id", "prompt", "model", "aspect_ratio", "resolution",
                                       "mode", "quality_profile")}
     params.update(duration_seconds=basis["duration_seconds"], references={})
+    if route == "jimeng":
+        return executor.jimeng.budget(actor, args, basis)
     if route == "fal":
         return executor.fal.budget(actor, args, basis)
     if route == "apimart":
@@ -124,7 +126,7 @@ def estimate(executor, authorize, tool, args, schema):
     duration = args.get("duration_seconds", 5)
     if type(duration) is not int or duration < 1:
         return invalid("duration_seconds")
-    if not args.get("prompt", "").strip():
+    if not args.get("prompt", "").strip() and route != "jimeng":
         return invalid("prompt")
     refs = args.get("references") or {}
     if not isinstance(refs, dict) or any(not isinstance(values, list) for values in refs.values()):
@@ -138,8 +140,8 @@ def estimate(executor, authorize, tool, args, schema):
     result["items"] = [item]
     try:
         quote = price(executor, actor, route, args, basis)
-        if route in {"google", "grok", "fal"}:
-            if not isinstance(quote, dict) or quote.get("unit") != "USD":
+        if route in {"google", "grok", "fal", "jimeng"}:
+            if not isinstance(quote, dict) or quote.get("unit") != UNITS[route]:
                 return result
             reason = quote.get("reason_code") or quote.get("reason")
             if reason in ("price_table_expired", "price_unknown", "rate_unknown", "pricing_review_required",

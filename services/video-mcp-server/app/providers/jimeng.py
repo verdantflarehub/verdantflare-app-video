@@ -286,6 +286,36 @@ class JimengAdapter:
             raise PermissionError("jimeng_task_access_denied")
         return actor
 
+    def budget(self, actor, args, basis):
+        from ..imports import UUID7
+        model = args.get("model") or "seedance_2_6"
+        refs = args.get("references") or {}
+        for values in refs.values():
+            for ref in values:
+                fixed = ref.get("artifact_id") if isinstance(ref, dict) else None
+                if not isinstance(fixed, str) or not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:]):
+                    raise ValueError("invalid_reference")
+        normalized = self.normalize(model=model, prompt=args.get("prompt"), duration_seconds=basis["duration_seconds"],
+            aspect_ratio=args.get("aspect_ratio"), mode=args.get("mode"), resolution=args.get("resolution"),
+            references=refs, workflow_params=args.get("workflow_params"))
+        basis.update(model=model, operation=normalized["operation"])
+        basis.update({k: v for k, v in normalized["parameters"].items() if k != "prompt"})
+        if normalized["operation"] == "video.promote_sample":
+            basis.pop("duration_seconds", None)
+        url, token = self._resolve_endpoint()
+        if not url or not token:
+            return None
+        org = actor["organization_id"]
+        if self.organization and self.organization != org:
+            raise PermissionError("project_access_denied")
+        reply = self.client.post(url + "/v1/budget", timeout=3,
+            headers={"Authorization": "Bearer " + token, "X-VF-Organization-Id": org},
+            json={"model_id": model, "operation": normalized["operation"]})
+        if reply.status_code == 403:
+            raise PermissionError("project_access_denied")
+        reply.raise_for_status()
+        return reply.json()
+
     def preflight(
         self,
         *,
