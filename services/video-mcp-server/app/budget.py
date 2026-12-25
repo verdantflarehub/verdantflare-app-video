@@ -43,15 +43,13 @@ def decimal_amount(value):
 
 def price(executor, actor, route, args, basis):
     # Some provider preflights stage reference files. Do not enter those paths.
-    if (basis["reference_count"] and route != "google-flow") or args.get("image_guides") or args.get("postprocess"):
+    if (basis["reference_count"] and route not in {"google-flow", "fal"}) or args.get("image_guides") or args.get("postprocess"):
         return None
     params = {k: args.get(k) for k in ("project_id", "prompt", "model", "aspect_ratio", "resolution",
                                       "mode", "quality_profile")}
     params.update(duration_seconds=basis["duration_seconds"], references={})
     if route == "fal":
-        result = executor.fal.preflight(**params, channel_account_id=args.get("channel_account_id"))
-        quote = result.get("pricing", {}).get("estimate") or {}
-        return quote.get("amount") if quote.get("unit") == "USD" else None
+        return executor.fal.budget(actor, args, basis)
     if route == "apimart":
         if not args.get("channel_account_id"):
             return None
@@ -140,11 +138,12 @@ def estimate(executor, authorize, tool, args, schema):
     result["items"] = [item]
     try:
         quote = price(executor, actor, route, args, basis)
-        if route in {"google", "grok"}:
+        if route in {"google", "grok", "fal"}:
             if not isinstance(quote, dict) or quote.get("unit") != "USD":
                 return result
             reason = quote.get("reason_code") or quote.get("reason")
-            if reason in ("price_table_expired", "price_unknown", "rate_unknown"):
+            if reason in ("price_table_expired", "price_unknown", "rate_unknown", "pricing_review_required",
+                          "provider_usage_required", "audio_duration_unknown"):
                 result["reason"] = reason
                 return result
             if route == "google" and quote.get("complete") is False:

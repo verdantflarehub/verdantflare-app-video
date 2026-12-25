@@ -14,7 +14,7 @@ def test_quote_no_submission_or_upload():
     executor = Mock()
     executor.higgsfield.normalize.return_value = ({"model": "seedance_2_5"}, "digest")
     executor.higgsfield.quote.return_value = {"credits": 3}
-    executor.fal.preflight.return_value = {"pricing": {"estimate": {"unit": "USD", "amount": "0.25"}}}
+    executor.fal.budget.return_value = {"unit": "USD", "amount": "0.25"}
     executor.apimart.orders.preflight.return_value = {"estimate_usd": None}
     with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}):
         args = dict(prompt="private", project_id="p", duration_seconds=5)
@@ -75,3 +75,30 @@ def test_shared_channel_rates():
         assert result["status"] == "unknown" and result["reason"] == "price_table_expired"
         assert result["items"][0]["amount"] is None
         executor.generate.assert_not_called()
+
+
+def test_fal_cost_metadata_is_bound_to_request():
+    import hashlib
+    import httpx
+    from app.providers.fal import FalAdapter, FAL_MODEL_ID
+    executor = Mock()
+    executor.fal = FalAdapter(executor)
+    executor.fal.gateway_url = "https://fal.invalid"
+    executor.fal.gateway_token = "unused"
+    spec = dict(duration=5, resolution="480P", images=1, videos=0, audios=0)
+    digest = hashlib.sha256(json.dumps([FAL_MODEL_ID, spec], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    value = dict(model_id=FAL_MODEL_ID, input_digest=digest, estimate=dict(unit="USD", amount="0.25"))
+    refs = dict(images=[dict(artifact_id="vfa1_01234567-89ab-7def-8123-456789abcdef", purpose="subject")])
+    with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}):
+        args = dict(prompt="secret", project_id="p", duration_seconds=5, route="fal", references=refs)
+        for changed, status in [({}, "estimated"), ({"input_digest": "wrong"}, "unknown"),
+                                ({"reason_code": "pricing_review_required"}, "unknown")]:
+            executor.client.post.return_value = httpx.Response(200, json=value | changed)
+            result = query("video.create", **args)
+            assert result["status"] == status
+            assert executor.client.post.call_args.args[0] == "https://fal.invalid/v1/cost"
+            assert executor.client.post.call_args.kwargs["json"] == dict(model_id=FAL_MODEL_ID, spec=spec)
+        assert result["reason"] == "pricing_review_required"
+        assert query("video.create", **dict(args, references={"images": [None]}))["error"]["code"] == "invalid_argument"
+        executor.artifacts.get.assert_not_called()
+        executor.tasks.create.assert_not_called()

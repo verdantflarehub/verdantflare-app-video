@@ -268,16 +268,8 @@ class FalAdapter:
         duration = self._reference_duration(content, os.path.splitext(artifact.filename)[1]) if timed else None
         return self._data_uri(artifact.media_type, content, maximum), duration
 
-    def normalize(
-        self,
-        *,
-        project_id: str,
-        model: str,
-        prompt: str,
-        duration_seconds: int,
-        aspect_ratio: str,
-        references: dict[str, list[dict[str, str]]],
-    ) -> tuple[dict[str, object], str]:
+    @staticmethod
+    def _check_spec(model, prompt, duration_seconds, aspect_ratio, references):
         if model not in {FAL_PUBLIC_MODEL, FAL_SD2_PUBLIC_MODEL, FAL_LIP_PUBLIC_MODEL}:
             raise ValueError("model is not enabled for route fal")
         if not prompt.strip() or not (4 if model == FAL_SD2_PUBLIC_MODEL else 5) <= duration_seconds <= 15:
@@ -304,6 +296,63 @@ class FalAdapter:
             if aspect_ratio != "adaptive":
                 raise ValueError("lip sync derives its aspect ratio from the input image; use adaptive")
 
+    def budget(self, actor, args, basis):
+        from ..imports import UUID7
+        model = args.get("model") or FAL_PUBLIC_MODEL
+        lip = model == FAL_LIP_PUBLIC_MODEL
+        refs = args.get("references") or {}
+        aspect = args.get("aspect_ratio") or ("adaptive" if lip else "16:9")
+        mode = "lip_sync" if lip else "reference_to_video"
+        if args.get("mode") not in (None, mode) or args.get("quality_profile") not in (None, "du-0"):
+            raise ValueError("unsupported_parameter")
+        if set(refs) - {"images", "videos", "audios"}:
+            raise ValueError("invalid_references")
+        self._check_spec(model, args["prompt"], basis["duration_seconds"], aspect, refs)
+        for values in refs.values():
+            for ref in values:
+                if not isinstance(ref, dict) or set(ref) != {"artifact_id", "purpose"}:
+                    raise ValueError("invalid_reference")
+                fixed = ref["artifact_id"]
+                if (not isinstance(fixed, str) or not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:])
+                        or not isinstance(ref["purpose"], str) or not ref["purpose"].strip()):
+                    raise ValueError("invalid_reference")
+        resolution = args.get("resolution")
+        supported = {FAL_PUBLIC_MODEL: (None,), FAL_SD2_PUBLIC_MODEL: (None, "480p", "720p"),
+                     FAL_LIP_PUBLIC_MODEL: (None, "480p", "768p")}
+        if resolution not in supported[model]:
+            raise ValueError("invalid_resolution")
+        resolution = resolution or ("768p" if lip else "720p" if model == FAL_SD2_PUBLIC_MODEL else self.resolution)
+        basis.update(model=model, mode=mode, aspect_ratio=aspect, resolution=resolution)
+        if lip:
+            # The billable duration comes from the WAV, never the requested video length.
+            return dict(unit="USD", amount=None, reason_code="audio_duration_unknown")
+        if not self.connected():
+            return None
+        provider = FAL_SD2_MODEL_ID if model == FAL_SD2_PUBLIC_MODEL else self.model_id
+        spec = {key: len(refs.get(key, [])) for key in ("images", "videos", "audios")}
+        spec.update(duration=basis["duration_seconds"], resolution=resolution)
+        response = self.executor.client.post(self.gateway_url + "/v1/cost",
+            headers=self._gateway_headers(actor["organization_id"]), json=dict(model_id=provider, spec=spec), timeout=3)
+        check_response(response, "fal", accepted=False)
+        value = response.json()
+        digest = hashlib.sha256(json.dumps([provider, spec], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if (not isinstance(value, dict) or value.get("model_id") != provider or value.get("input_digest") != digest
+                or not isinstance(value.get("estimate"), dict)):
+            return None
+        return dict(value["estimate"], reason_code=value.get("reason_code"))
+
+    def normalize(
+        self,
+        *,
+        project_id: str,
+        model: str,
+        prompt: str,
+        duration_seconds: int,
+        aspect_ratio: str,
+        references: dict[str, list[dict[str, str]]],
+    ) -> tuple[dict[str, object], str]:
+        self._check_spec(model, prompt, duration_seconds, aspect_ratio, references)
+        images, videos, audios = (references.get(key, []) for key in ("images", "videos", "audios"))
         normalized: dict[str, list[dict[str, str]]] = {"images": [], "videos": [], "audios": []}
         for kind, items, prefix in (
             ("images", images, "image/"),
