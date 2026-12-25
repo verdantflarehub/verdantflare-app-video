@@ -906,6 +906,19 @@ def _result(value: dict[str, object]) -> types.CallToolResult:
     return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(value, ensure_ascii=False))], structuredContent=value)
 
 
+@mcp.tool(name="video.tela.revalidate")
+def video_tela_revalidate(project_id: str, task_id: str, fixed_inputs: dict[str, str],
+                          admitted: dict[str, str], restore: bool) -> types.CallToolResult:
+    """Recheck the queued caller and the exact role bindings before execution."""
+    import re
+    from .tela_inputs import resolve
+    if not (CALLER.get() or {}).get("tela_bridge") or not re.fullmatch(r"tela-[0-9]{14}-[0-9]{4,19}", task_id):
+        raise ValueError("Tela is unavailable")
+    actor = authorize(executor.client, require_project_id(project_id))
+    resolve(artifacts, actor, project_id, fixed_inputs, admitted=admitted, restore=restore)
+    return _result(dict(task_id=task_id, project_id=project_id, **fixed_inputs))
+
+
 @mcp.tool(name="video.tela.archive")
 def video_tela_archive(project_id: str, task_id: str, idempotency_key: str) -> types.CallToolResult:
     """Reconcile one pending render. Only the authenticated Tela control service may initiate it."""
@@ -943,14 +956,17 @@ def video_tela_render(project_id: str, arguments: dict, idempotency_key: str,
     if not project_id.strip() or source not in ("ui", "mcp") or arguments.get("project_id", project_id) != project_id:
         raise ValueError("invalid Tela scope")
     actor = authorize(executor.client, project_id)
+    fixed_inputs = {}
     if source == "mcp":
         from .tela_inputs import resolve
-        arguments = resolve(artifacts, actor, project_id, arguments)
+        resolved = resolve(artifacts, actor, project_id, arguments)
+        fixed_inputs = {k: v for k, v in arguments.items() if resolved[k] != v}
+        arguments = resolved
     response = httpx.post(
         "http://tela-control:8080/internal/video/render",
         headers={"Authorization": "Bearer " + token, "X-User-Id": actor["user_id"],
                  "X-Organization-Id": actor["organization_id"], "X-Project-Id": project_id},
-        json={"arguments": {**arguments, "project_id": project_id}, "source": source,
+        json={"arguments": {**arguments, "project_id": project_id}, "source": source, "fixed_inputs": fixed_inputs,
               "idempotency_key": idempotency_key}, timeout=30, trust_env=False)
     response.raise_for_status()
     result = response.json()
@@ -2150,7 +2166,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             except ValueError:
                 rpc = None
             if not (isinstance(rpc, dict) and rpc.get("method") == "tools/call"
-                    and isinstance(rpc.get("params"), dict) and rpc["params"].get("name") in ("video.tela.render", "video.tela.archive")):
+                    and isinstance(rpc.get("params"), dict) and rpc["params"].get("name") in ("video.tela.render", "video.tela.archive", "video.tela.revalidate")):
                 return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
             tokens = [bridge]
         if tokens:

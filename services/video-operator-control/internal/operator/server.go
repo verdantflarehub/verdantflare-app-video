@@ -1075,7 +1075,7 @@ func (s *Server) validateInputs(ctx context.Context, p principal, source, toolNa
 	return tool, projectID, params, input, http.StatusOK, nil
 }
 
-func (s *Server) submitLocal(ctx context.Context, source string, p principal, toolName, idemKey string, args map[string]any) (Task, bool, int, error) {
+func (s *Server) submitLocal(ctx context.Context, source string, p principal, toolName, idemKey string, args map[string]any, fixedInputs map[string]string) (Task, bool, int, error) {
 	var parentID, relation string
 	if s.Profile.AppID == "tela" {
 		if raw, has := args["parent_task_id"]; has {
@@ -1146,7 +1146,11 @@ func (s *Server) submitLocal(ctx context.Context, source string, p principal, to
 			}
 		}
 	}
+	if tool.Name == "tela.render" && !validTelaBindings(source, params, fixedInputs) {
+		return Task{}, false, 400, errors.New("INVALID_ARGUMENT: missing or invalid fixed inputs")
+	}
 	task, replayed, err := s.Ledger.CreateOrReplay(Task{
+		FixedInputs:    fixedInputs,
 		ArchivePending: tool.Name == "tela.render", ParentTaskID: parentID, Relation: relation,
 		AppID: s.Profile.AppID, Tool: tool.Name, Source: source, UserID: p.UserID, OrganizationID: p.OrgID,
 		ProjectID: projectID, IdempotencyKey: idemKey, ParamsDigest: Digest(tool.Name, params), Params: params,

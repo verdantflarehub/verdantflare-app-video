@@ -29,7 +29,9 @@ func newServer(p operator.Profile, plan cluster.Planner, stopped *bool) (*operat
 	gate := func(context.Context) bool { return *stopped }
 	runner := &cluster.Runner{AppID: p.AppID, Ledger: ledger, Leases: &testfakes.Leases{J: j, Holder: p.AppID}, Runtime: rt,
 		Engines: &testfakes.Engines{J: j}, Workloads: p.Workloads, Plan: plan, IsStopped: gate, Sleep: func(time.Duration) {}}
-	return &operator.Server{Profile: p, Ledger: ledger, Runtime: rt, Exec: runner, Controller: runner, IsStopped: gate}, j
+	srv := &operator.Server{Profile: p, Ledger: ledger, Runtime: rt, Exec: runner, Controller: runner, IsStopped: gate}
+	runner.RevalidateTela = srv.RevalidateTela
+	return srv, j
 }
 
 func do(s http.Handler, method, path, body string, hdr map[string]string) *httptest.ResponseRecorder {

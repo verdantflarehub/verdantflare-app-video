@@ -44,14 +44,15 @@ type Planner func(t operator.Task) ([]Stage, error)
 
 // Runner implements operator.Executor and operator.WorkloadController.
 type Runner struct {
-	AppID     string
-	Ledger    operator.TaskLedger
-	Leases    lease.Client
-	Runtime   runtimeengine.Client
-	Engines   engine.Client
-	Workloads []engine.Workload
-	Plan      Planner
-	IsStopped func(ctx context.Context) bool
+	AppID          string
+	Ledger         operator.TaskLedger
+	Leases         lease.Client
+	Runtime        runtimeengine.Client
+	Engines        engine.Client
+	Workloads      []engine.Workload
+	Plan           Planner
+	RevalidateTela func(context.Context, operator.Task, bool) bool
+	IsStopped      func(ctx context.Context) bool
 
 	PollInterval   time.Duration
 	ReadyTimeout   time.Duration
@@ -399,6 +400,10 @@ func (r *Runner) Execute(ctx context.Context, taskID string) {
 	}
 	if r.IsStopped != nil && r.IsStopped(ctx) {
 		r.finish(taskID, failDetailed("APP_STOPPED", "admission", false, "application is stopped"))
+		return
+	}
+	if task.Tool == "tela.render" && (r.RevalidateTela == nil || !r.RevalidateTela(ctx, task, true)) {
+		r.finish(taskID, failDetailed("TELA_INPUT_UNAVAILABLE", "admission", false, "Tela authorization or input unavailable"))
 		return
 	}
 	stages, err := r.Plan(task)
@@ -1104,6 +1109,15 @@ func (r *Runner) runEngine(ctx context.Context, taskID string, w engine.Workload
 		t.WaitDetail = ""
 		t.BlockingTaskID = ""
 	})
+	if w.Endpoint == "tela" {
+		task, err := r.Ledger.Get("", taskID)
+		if err != nil || r.RevalidateTela == nil || !r.RevalidateTela(ctx, task, false) {
+			return engine.StageResult{WorkerSettled: true}, failDetailed("TELA_INPUT_UNAVAILABLE", w.StageID, false, "Tela authorization or input unavailable")
+		}
+		if err := r.checkCancellation(taskID, w); err != nil {
+			return engine.StageResult{WorkerSettled: true}, err
+		}
+	}
 	if err := r.Engines.Submit(ctx, w, stageTask, payload, l.GrantHeadersWithIdentity(r.AppID, taskID, ident.PodUID, ident.ContainerID, ident.BootID)); err != nil {
 		submitErr := failDetailed("RUNTIME_REJECTED", w.StageID, true, "%v", err)
 		r.recordWorkloadOutcome(w.Name, submitErr)

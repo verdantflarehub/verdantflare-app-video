@@ -89,32 +89,8 @@ func (s *Server) archiveTela(ctx context.Context, t Task) bool {
 		return false
 	}
 	args := map[string]string{"task_id": t.TaskID, "project_id": t.ProjectID, "idempotency_key": t.IdempotencyKey}
-	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "video.tela.archive", "arguments": args}})
-	req, err := http.NewRequestWithContext(ctx, "POST", "http://video-mcp-server:8000/mcp", bytes.NewReader(body))
-	if err != nil {
-		return false
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("X-User-Id", t.UserID)
-	req.Header.Set("X-Organization-Id", t.OrganizationID)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	client := http.Client{Transport: s.VideoTransport, Timeout: 3 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	var rpc struct {
-		Result struct {
-			Failed  bool              `json:"isError"`
-			Receipt map[string]string `json:"structuredContent"`
-		}
-	}
-	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&rpc) != nil || rpc.Result.Failed {
-		return false
-	}
-	rec := rpc.Result.Receipt
+	rec := s.videoReceiptFor(ctx, t, token, "video.tela.archive", args)
+
 	if rec["task_id"] != t.TaskID || rec["project_id"] != t.ProjectID || rec["sha256"] != t.StageOutputs["output_sha256"] || !fixedMedia.MatchString(rec["artifact_id"]) {
 		return false
 	}
@@ -125,4 +101,33 @@ func (s *Server) archiveTela(ctx context.Context, t Task) bool {
 		}
 	})
 	return err == nil && !saved.Hidden && saved.FixedMediaID == rec["artifact_id"]
+}
+
+func (s *Server) videoReceiptFor(ctx context.Context, t Task, token, name string, args any) map[string]string {
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": name, "arguments": args}})
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://video-mcp-server:8000/mcp", bytes.NewReader(body))
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-User-Id", t.UserID)
+	req.Header.Set("X-Organization-Id", t.OrganizationID)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	client := http.Client{Transport: s.VideoTransport, Timeout: 3 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	var rpc struct {
+		Result struct {
+			Failed  bool              `json:"isError"`
+			Receipt map[string]string `json:"structuredContent"`
+		}
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&rpc) != nil || rpc.Result.Failed {
+		return nil
+	}
+	return rpc.Result.Receipt
 }

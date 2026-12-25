@@ -17,7 +17,9 @@ for role, count, types in (("reference", 8, _IMAGES), ("source", 16, {"video/mp4
         _ROLES[role if index == 1 else f"{role}_{index}"] = types
 
 
-def resolve(store, actor, project, arguments):
+def resolve(store, actor, project, arguments, *, admitted=None, restore=True):
+    if admitted is not None and (set(admitted) != set(arguments) or not set(arguments) <= _ROLES.keys()):
+        raise ValueError("invalid_tela_roles")
     args = dict(arguments)
     refs = {}
     for key, value in args.items():
@@ -54,16 +56,25 @@ def resolve(store, actor, project, arguments):
                     or not isinstance(v.get("mime"), str) or any(v["mime"] not in _ROLES[k] for k in keys)):
                 raise ValueError("tela_input_mismatch")
             versions[fixed] = v
+        if admitted is not None:
+            for fixed, keys in refs.items():
+                if any(admitted[k] != _native_id(project, versions[fixed]) for k in keys):
+                    raise ValueError("tela_identity_mismatch")
         for fixed, v in versions.items():
-            native = _cache(store, client, url + fixed + "/content", headers, project, v)
+            native = (_cache(store, client, url + fixed + "/content", headers, project, v)
+                      if restore else _native_id(project, v))
             for key in refs[fixed]:
                 args[key] = native
     return args
 
 
-def _cache(store, client, url, headers, project, v):
+def _native_id(project, v):
     identity = json.dumps(["tela.station_input", v["organization_id"], project, v["store_id"], v["version_id"]])
-    native = "art_" + hashlib.sha256(identity.encode()).hexdigest()[:32]
+    return "art_" + hashlib.sha256(identity.encode()).hexdigest()[:32]
+
+
+def _cache(store, client, url, headers, project, v):
+    native = _native_id(project, v)
     filename = "input" + _EXTENSIONS[v["mime"]]
     try:
         asset = store.get(native, project)

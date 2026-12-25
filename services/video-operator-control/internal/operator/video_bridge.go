@@ -23,7 +23,7 @@ type videoReceipt struct {
 
 func (s *Server) submit(ctx context.Context, source string, p principal, tool, key string, args map[string]any) (Task, bool, int, error) {
 	if s.Profile.AppID != "tela" {
-		return s.submitLocal(ctx, source, p, tool, key, args)
+		return s.submitLocal(ctx, source, p, tool, key, args, nil)
 	}
 	if tool != "tela.render" {
 		return Task{}, false, 404, errors.New("UNKNOWN_TOOL")
@@ -91,15 +91,16 @@ func (s *Server) videoCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	p := principal{UserID: r.Header.Get("X-User-Id"), OrgID: r.Header.Get("X-Organization-Id"), ProjectID: r.Header.Get("X-Project-Id")}
 	var call struct {
-		Arguments map[string]any
-		Source    string
-		Key       string `json:"idempotency_key"`
+		FixedInputs map[string]string `json:"fixed_inputs"`
+		Arguments   map[string]any
+		Source      string
+		Key         string `json:"idempotency_key"`
 	}
 	if p.UserID == "" || p.OrgID == "" || p.ProjectID == "" || json.NewDecoder(io.LimitReader(r.Body, 128<<10)).Decode(&call) != nil || call.Arguments["project_id"] != p.ProjectID || (call.Source != "ui" && call.Source != "mcp") {
 		w.WriteHeader(400)
 		return
 	}
-	t, replay, status, err := s.submitLocal(r.Context(), call.Source, p, "tela.render", call.Key, call.Arguments)
+	t, replay, status, err := s.submitLocal(r.Context(), call.Source, p, "tela.render", call.Key, call.Arguments, call.FixedInputs)
 	if err != nil {
 		writeJSON(w, 200, videoReceipt{Status: status, Error: err.Error()})
 		return

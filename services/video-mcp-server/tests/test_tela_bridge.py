@@ -36,6 +36,26 @@ def test_tela_transport(monkeypatch, tmp_path):
             from app import film_archive
             task = "tela-20261225000000-0001"
             version = film_archive.uuid7()
+            from app import tela_inputs
+            fixed = {"first": "vfa1_" + version}
+            native = {"first": "art_cache"}
+            resolve = Mock(return_value=native)
+            monkeypatch.setattr(tela_inputs, "resolve", resolve)
+            rpc["params"]["arguments"]["arguments"] = fixed
+            response = await client.post("/mcp", json=rpc)
+            assert response.json()["result"]["structuredContent"]["task_id"] == "abc"
+            assert post.call_args.kwargs["json"]["fixed_inputs"] == fixed
+            assert post.call_args.kwargs["json"]["arguments"]["first"] == native["first"]
+            rpc["params"] = {"name": "video.tela.revalidate", "arguments": {
+                "project_id": "prj", "task_id": task, "fixed_inputs": fixed, "admitted": native, "restore": False}}
+            response = await client.post("/mcp", json=rpc)
+            assert response.json()["result"]["structuredContent"] == dict(project_id="prj", task_id=task, **fixed)
+            assert resolve.call_args.kwargs == dict(admitted=native, restore=False)
+            assert resolve.call_args.args[1]["user_id"] == "user"
+            assert resolve.call_args.args[1]["organization_id"] == "org"
+            resolve.side_effect = PermissionError("revoked")
+            response = await client.post("/mcp", json=rpc)
+            assert response.json()["result"]["isError"]
             output = dict(project_id="prj", task_id=task, artifact_id="native",
                           output_artifact_id="native", output_sha256="a" * 64)
             post.return_value = httpx.Response(200, json=output, request=httpx.Request("POST", "http://test"))

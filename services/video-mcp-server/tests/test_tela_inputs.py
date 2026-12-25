@@ -51,6 +51,15 @@ def test_fixed_roles_and_reauthorization(tmp_path, monkeypatch):
     version["source"]["project_id"] = "other"
     with pytest.raises(ValueError):
         tela_inputs.resolve(store, actor, "p", args)
+    version["source"]["project_id"] = "p"
+    assert tela_inputs.resolve(store, actor, "p", args, admitted=native, restore=False) == native
+    with pytest.raises(ValueError, match="identity_mismatch"):
+        tela_inputs.resolve(store, actor, "p", args, admitted=dict(native, last="art_replaced"))
+    with pytest.raises(ValueError, match="roles"):
+        tela_inputs.resolve(store, actor, "p", args, admitted={})
     revoked = True
+    for restore in (False, True):
+        with pytest.raises(PermissionError):
+            tela_inputs.resolve(store, actor, "p", args, admitted=native, restore=restore)
     with pytest.raises(PermissionError):
         tela_inputs.resolve(store, actor, "p", args)

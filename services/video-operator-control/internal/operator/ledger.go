@@ -15,6 +15,8 @@ import (
 
 // Task is one card in the unified ledger shared by UI trial runs and MCP calls.
 type Task struct {
+	FixedInputs map[string]string `json:"fixedInputs,omitempty"`
+
 	ArchivePending  bool           `json:"archivePending,omitempty"`
 	FixedMediaID    string         `json:"fixedMediaId,omitempty"`
 	ParentTaskID    string         `json:"parentTaskId,omitempty"`
@@ -171,6 +173,7 @@ func (l *Ledger) CreateOrReplay(t Task) (Task, bool, error) {
 	t.Status = "queued"
 	t.CreatedAt, t.UpdatedAt = now, now
 	c := t
+	c.FixedInputs = maps.Clone(t.FixedInputs)
 	l.tasks[t.TaskID] = &c
 	l.order = append(l.order, t.TaskID)
 	return clone(&c), false, nil
@@ -280,6 +283,7 @@ func (l *Ledger) InFlight() int {
 
 func clone(t *Task) Task {
 	c := *t
+	c.FixedInputs = maps.Clone(t.FixedInputs)
 	c.Trace = append([]string(nil), t.Trace...)
 	return c
 }
