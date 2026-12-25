@@ -42,7 +42,35 @@ tasks = TaskStore.from_environment()
 ratings = ContentRatingStore(tasks.db_path, domain="video")
 executor = VideoExecutor(artifacts, tasks)
 dashboard = Dashboard(executor)
-mcp = MCPServer("VerdantFlare Video")
+
+
+class VideoServer(MCPServer):
+    async def call_tool(self, name, arguments, context=None):
+        from .frame_inputs import TOOLS, bind_pair, frame_pair
+        if name not in TOOLS or not isinstance(arguments, dict):
+            return await super().call_tool(name, arguments, context)
+        try:
+            frames = frame_pair(arguments)
+            if frames:
+                bound = await asyncio.to_thread(bind_pair, executor, authorize, arguments, frames)
+        except (ValueError, PermissionError, ArtifactError, httpx.HTTPError, OSError) as exc:
+            code = str(exc) if str(exc) in {"invalid_frame_pair", "dual_frame_not_supported"} else "frame_unavailable"
+            reply = _result({"error": {"code": code}})
+            reply.is_error = True
+            return reply
+        if not frames:
+            return await super().call_tool(name, arguments, context)
+        reply = await super().call_tool(name, bound, context)
+        payload = reply.structured_content or {}
+        if reply.is_error:
+            return reply
+        data = {k: payload[k] for k in ("status", "task_id", "video_task_id", "order_id", "created_at",
+                "input_digest", "quoted_credits", "quote_source", "can_submit", "blocked_reason",
+                "unit", "route", "reason_code", "generation_verified", "resolved_output", "price", "budget_limit") if k in payload}
+        return _result(dict(data, reference_mapping={"images": frames}))
+
+
+mcp = VideoServer("VerdantFlare Video")
 
 
 def _active_tasks() -> TaskStore:
@@ -128,7 +156,7 @@ VIDEO_TOOLS_SCHEMA = [
                 "audio_guidance": {"type": "string", "enum": ["reference", "timeline"], "description": "H3 Singularity only; timeline is experimental full-duration PCM audio conditioning, not guaranteed lip sync"},
                 "mode": {"type": "string", "enum": ["text_to_video", "image_to_video", "first_last_frame_to_video", "reference_to_video"]},
                 "resolution": {"type": "string", "enum": ["480p", "720p", "1080p", "2K"]},
-                "references": {"type": "object", "description": "Reference assets mapping"},
+                "references": {"type": "object", "description": "For paired frames use images with fixed vfa1_ artifact_id and first_frame / last_frame purpose."},
                 "project_id": {"type": "string", "description": "Project ID"},
                 "idempotency_key": {"type": "string", "description": "Unique idempotency key"},
             },
@@ -1072,7 +1100,10 @@ def video_preflight(project_id: str, prompt: str = "",
                     environment_mode: str = "model_default", environment_image_artifact_id: str | None = None,
                     audio_mode: str = "preserve_source", quality_preset: str = "standard",
                     outfit_image_artifact_id: str | None = None) -> types.CallToolResult:
-    """Validate exact media and parameters and read the selected channel's real pricing and admission."""
+    """Validate exact media and parameters and read the selected channel's real pricing and admission.
+
+    Paired frames require two fixed vfa1_ IDs in references.images with first_frame and last_frame purposes.
+    """
     if "motion_transfer" in (operation, route, mode):
         authorize(executor.client, project_id)
         if image_guides is not None:
@@ -1430,7 +1461,10 @@ def video_create(prompt: str,
                   image_guides: Annotated[list[dict[str, object]] | None, Field(default=None, description=IMAGE_GUIDES_DESCRIPTION, json_schema_extra=IMAGE_GUIDES_SCHEMA)] = None,
                   workflow_params: dict[str, object] | None = None,
                   upscale: str | None = None) -> types.CallToolResult:
-    """Create an asynchronous video generation task."""
+    """Create an asynchronous video generation task.
+
+    Paired frames require two fixed vfa1_ IDs in references.images with first_frame and last_frame purposes.
+    """
     forwarded = _forward_h3_generation("video.create", model=model, route=route, project_id=project_id, idempotency_key=idempotency_key,
                                        prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
                                        references=references, quality_profile=quality_profile, postprocess=postprocess,
@@ -1467,6 +1501,9 @@ def video_generate(project_id: str, idempotency_key: str, model: str, prompt: st
                   workflow_params: dict[str, object] | None = None,
                   upscale: str | None = None) -> types.CallToolResult:
     """Generate with a business model and an explicitly selected runtime route.
+
+    Paired frames require two fixed vfa1_ IDs in references.images with first_frame and last_frame purposes.
+
 
     `route` selects a configured channel such as h3-sol, h3-vdn, or fal.
     The fal and self-hosted H3 channels use `model=minimax-h3-ref2va`.

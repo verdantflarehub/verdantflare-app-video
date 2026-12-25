@@ -118,6 +118,70 @@ class ImageImportTest(unittest.TestCase):
     def prepare(self, **overrides):
         return server.video_import_prepare(**{**self.args, **overrides}).structured_content
 
+    def test_fixed_pair_preflight_and_create_reverse_order(self):
+        import asyncio
+        from types import SimpleNamespace
+        from app.frame_inputs import MODE
+        ids = ["vfa1_" + REF["version_id"][:-1] + suffix for suffix in ("6", "7")]
+        frames = [dict(artifact_id=key, purpose=purpose)
+                  for key, purpose in zip(ids, ("first_frame", "last_frame"))]
+        data = {}
+        for key, color in zip(ids, ("red", "blue")):
+            buf = io.BytesIO()
+            Image.new("RGB", (640, 360), color).save(buf, "PNG")
+            data[key] = buf.getvalue()
+        reads = []
+
+        def station(request):
+            self.assertEqual(request.headers["x-project-id"], PROJECT)
+            if request.method == "POST":
+                key = json.loads(request.content)["artifact_id"]
+                return httpx.Response(200, json=dict(self.version, version_id=key[5:], size=len(data[key]),
+                    sha256=hashlib.sha256(data[key]).hexdigest()))
+            key = request.url.path.split("/")[-2]
+            reads.append(key)
+            return httpx.Response(200, content=data[key])
+
+        adapter = self.executor.higgsfield
+        args = dict(project_id=PROJECT, model="kling_4_5_preview", prompt="move", route="higgsfield",
+                    aspect_ratio="16:9", duration_seconds=5, mode=MODE, references=dict(images=frames[::-1]))
+        def call(name, **overrides):
+            return asyncio.run(server.mcp.call_tool(name, dict(args, **overrides)))
+
+        def submit(executor, **kw):
+            request, digest = adapter.normalize(**{k: kw[k] for k in
+                ("project_id", "model", "prompt", "duration_seconds", "aspect_ratio", "mode", "references")})
+            self.assertEqual(digest, preflight["input_digest"])
+            sent = adapter.generation_payload(request)
+            self.assertEqual([base64.b64decode(sent[k]["content_base64"]) for k in ("source", "end_source")],
+                             list(data.values()))
+            return SimpleNamespace(service="fixture", video_task_id="video-test", request=request,
+                                   created_at="now", status="queued", error=None, delivery=None), {}
+
+        with (patch.object(image_source, "_client", side_effect=lambda: httpx.Client(transport=httpx.MockTransport(station))),
+              patch.object(adapter, "authorize", return_value=ACTOR), patch.object(self.executor, "require_channel"),
+              patch.object(adapter, "quote", return_value=dict(credits=1, can_submit=True)),
+              patch.object(server.titles, "create", side_effect=submit) as create):
+            for change in (dict(route="google"), dict(model="seedance_2_5"), dict(references=dict(images=frames[:1])),
+                           dict(references=dict(images=[frames[1]]*2)), dict(mode="image_to_video"),
+                           dict(references=dict(images=[frames[0], dict(frames[1], artifact_id="art_local")]))):
+                self.assertTrue(call("video.create", idempotency_key="same", **change).is_error)
+            self.assertFalse(reads)
+            create.assert_not_called()
+            reply = call("video.preflight")
+            preflight = reply.structured_content
+            self.assertFalse(reply.is_error, preflight)
+            self.assertEqual(preflight["reference_mapping"]["images"], frames)
+            for name in ("video.create", "video.generate"):
+                result = call(name, idempotency_key="same", references=dict(images=frames))
+                self.assertFalse(result.is_error, result.structured_content)
+                self.assertEqual(result.structured_content["reference_mapping"]["images"], frames)
+                self.assertNotIn("art_", result.content[0].text)
+            self.assertEqual(reads, ids)
+            self.deny = True
+            self.assertTrue(call("video.create", idempotency_key="same").is_error)
+            self.assertEqual(create.call_count, 2)
+
     def test_station_binding_shared_across_slots(self):
         aid = "vfa1_" + REF["version_id"]
         request = dict(artifact_id=aid, image_task_id=None, source_content_ref=None)
