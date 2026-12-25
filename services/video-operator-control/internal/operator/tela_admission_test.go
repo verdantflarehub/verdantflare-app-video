@@ -43,7 +43,7 @@ func TestTelaMissingWeights(t *testing.T) {
 	s, j := newServer(profile, profiles.SingleStagePlanner(profile.Workloads[0]), &stopped)
 	mockVideo(t, s)
 	s.ProjectACL = allowProject{}
-	s.VerifyInput = func(_, _, _ string) (string, error) {
+	s.VerifyTelaCache = func(_, _, _ string) (string, error) {
 		t.Fatal("input accessed before model validation")
 		return "", nil
 	}
@@ -74,6 +74,11 @@ func TestTelaMissingWeights(t *testing.T) {
 				a["source"] = "clip"
 			case "REF2VA":
 				a["reference"] = "image"
+			}
+		}
+		for role := range tela.InputKinds() {
+			if _, ok := a[role]; ok {
+				a[role] = "vfa1_019abcd0-0000-7000-8000-000000000001"
 			}
 		}
 		if _, _, err := profile.Tools[0].Normalize(a); err != nil {

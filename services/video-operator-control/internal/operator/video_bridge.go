@@ -7,6 +7,7 @@ import (
 	"errors"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/dashboard"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/engine"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/tela"
 	"io"
 	"net/http"
 	"os"
@@ -27,6 +28,20 @@ func (s *Server) submit(ctx context.Context, source string, p principal, tool, k
 	}
 	if tool != "tela.render" {
 		return Task{}, false, 404, errors.New("UNKNOWN_TOOL")
+	}
+	kinds := tela.InputKinds()
+	for k, v := range args {
+		switch v.(type) {
+		case string, float64:
+		default:
+			return Task{}, false, 400, errors.New("INVALID_ARGUMENT: scalar Tela parameters required")
+		}
+		if _, ok := kinds[k]; ok {
+			id, _ := v.(string)
+			if !fixedMedia.MatchString(id) {
+				return Task{}, false, 400, errors.New("INVALID_ARGUMENT: fixed Artifact version required")
+			}
+		}
 	}
 	project, _ := args["project_id"].(string)
 	if strings.TrimSpace(project) == "" {

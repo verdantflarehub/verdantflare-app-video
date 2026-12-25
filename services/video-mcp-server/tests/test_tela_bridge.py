@@ -36,7 +36,9 @@ def test_tela_transport(monkeypatch, tmp_path):
             from app import film_archive
             task = "tela-20261225000000-0001"
             version = film_archive.uuid7()
-            from app import tela_inputs
+            from app import tela_inputs, tela_project
+            bind=Mock()
+            monkeypatch.setattr(tela_project,"bind",bind)
             fixed = {"first": "vfa1_" + version}
             native = {"first": "art_cache"}
             resolve = Mock(return_value=native)
@@ -46,11 +48,13 @@ def test_tela_transport(monkeypatch, tmp_path):
             assert response.json()["result"]["structuredContent"]["task_id"] == "abc"
             assert post.call_args.kwargs["json"]["fixed_inputs"] == fixed
             assert post.call_args.kwargs["json"]["arguments"]["first"] == native["first"]
+            resolve.side_effect=lambda *a, **kw: kw["resolved_versions"].append({"version_id": version})
             rpc["params"] = {"name": "video.tela.revalidate", "arguments": {
                 "project_id": "prj", "task_id": task, "fixed_inputs": fixed, "admitted": native, "restore": False}}
             response = await client.post("/mcp", json=rpc)
             assert response.json()["result"]["structuredContent"] == dict(project_id="prj", task_id=task, **fixed)
-            assert resolve.call_args.kwargs == dict(admitted=native, restore=False)
+            assert resolve.call_args.kwargs == dict(admitted=native, restore=False, resolved_versions=[{"version_id": version}])
+            assert bind.call_args.kwargs == dict(check_only=True)
             assert resolve.call_args.args[1]["user_id"] == "user"
             assert resolve.call_args.args[1]["organization_id"] == "org"
             resolve.side_effect = PermissionError("revoked")
@@ -66,6 +70,7 @@ def test_tela_transport(monkeypatch, tmp_path):
             response = await client.post("/mcp", json=rpc)
             receipt = response.json()["result"]["structuredContent"]
             assert receipt == dict(project_id="prj", task_id=task, artifact_id="vfa1_" + version, sha256="a" * 64)
+            assert bind.call_args.args[-2] == "output"
             assert archive.call_args.kwargs == {"tela": True}
             assert post.call_args.args[0].endswith("/internal/video/output")
             assert post.call_args.kwargs["json"] == dict(task_id=task, idempotency_key="test")

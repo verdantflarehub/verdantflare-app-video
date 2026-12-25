@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/engine"
+
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/operator"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/profiles"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/tela"
@@ -21,7 +21,7 @@ func TestTelaAdmission(t *testing.T) {
 	s, j := newServer(profile, profiles.SingleStagePlanner(profile.Workloads[0]), &stopped)
 	mockVideo(t, s)
 	s.ProjectACL = allowProject{}
-	s.VerifyInput = func(project, id, kind string) (string, error) { t.Fatalf("unexpected input %s", id); return "", nil }
+	s.VerifyTelaCache = func(project, id, kind string) (string, error) { t.Fatalf("unexpected input %s", id); return "", nil }
 	hdr := map[string]string{"X-User-Id": "u1", "X-Organization-Id": "org-1", "X-Project-Id": "prj"}
 	args := map[string]any{"version": "0.5.22", "mode": "T2VA", "width": 1280, "height": 704, "seed": 42, "prompt": "A boat", "seconds": 5}
 	key := "sample-key"
@@ -76,7 +76,7 @@ func TestTelaAdmission(t *testing.T) {
 	ms, _ := newServer(profile, profiles.SingleStagePlanner(profile.Workloads[0]), &stopped)
 	mockVideo(t, ms)
 	ms.ProjectACL = s.ProjectACL
-	ms.VerifyInput = s.VerifyInput
+	ms.VerifyTelaCache = s.VerifyTelaCache
 	mcpArgs := map[string]any{"project_id": "prj", "idempotency_key": "mcp-test"}
 	for k, v := range args {
 		mcpArgs[k] = v
@@ -198,8 +198,10 @@ func TestTelaAdmission(t *testing.T) {
 	hdr["X-Project-Id"] = "prj"
 	args["mode"] = "Extend"
 	args["source"] = "clip"
+	post(400, "fixed Artifact")
+	args["source"] = "vfa1_019abcd0-0000-7000-8000-000000000001"
 	key = "extend-90"
-	s.VerifyInput = func(project, id, kind string) (string, error) { return strings.Repeat("f", 64), nil }
+	s.VerifyTelaCache = func(project, id, kind string) (string, error) { return strings.Repeat("f", 64), nil }
 	post(503, "PROBE_UNAVAILABLE")
 	before := len(j.Snapshot())
 	count := 73
@@ -258,22 +260,42 @@ func TestTelaMaterialAccess(t *testing.T) {
 	s, _ := newServer(profile, profiles.SingleStagePlanner(profile.Workloads[0]), &stopped)
 	mockVideo(t, s)
 	hdr := map[string]string{"X-User-Id": "u", "X-Organization-Id": "org", "X-Project-Id": "project"}
-	calls := 0
-	s.Materials = func(_ context.Context, id string) ([]engine.Material, error) {
-		calls++
-		if id != "project" {
-			t.Fatal(id)
-		}
-		return []engine.Material{{ID: "art_visible"}}, nil
+	const fixed = "vfa1_019abcd0-0000-7000-8000-000000000001"
+	task, _, err := s.Ledger.CreateOrReplay(operator.Task{AppID: "tela", Tool: "tela.render", OrganizationID: "org", ProjectID: "project", FixedInputs: map[string]string{"first": fixed}, Params: map[string]any{"first": "art_private", "input_sha256": map[string]any{"first": strings.Repeat("a", 64)}}})
+	if err != nil {
+		t.Fatal(err)
 	}
+	s.Ledger.Update(task.TaskID, func(x *operator.Task) {
+		x.Status = "succeeded"
+		x.OutputArtifact = "art_private"
+		x.StageOutputs = map[string]any{"render": "art_private"}
+	})
 	s.ProjectACL = denyTelaProject{}
-	if got := do(s, "GET", "/api/v1/materials", "", hdr); got.Code != 403 || calls != 0 {
-		t.Fatal(got.Code, calls)
+	if got := do(s, "GET", "/api/v1/materials", "", hdr); got.Code != 403 {
+		t.Fatal(got.Code)
 	}
 	s.ProjectACL = allowProject{}
-	if got := do(s, "GET", "/api/v1/materials", "", hdr); got.Code != 200 || calls != 1 || !strings.Contains(got.Body.String(), "art_visible") {
-		t.Fatal(got.Code, calls)
+	for _, path := range []string{"/api/v1/materials", "/api/v1/tasks", "/api/v1/tasks/" + task.TaskID} {
+		got := do(s, "GET", path, "", hdr)
+		if got.Code != 200 || !strings.Contains(got.Body.String(), fixed) || strings.Contains(got.Body.String(), "art_private") {
+			t.Fatal(got.Code, got.Body.String())
+		}
 	}
+	for _, path := range []string{"/api/v1/", "/api/v1/projects/project/"} {
+		if got := do(s, "POST", path+"materials", `{"data":"AA=="}`, hdr); got.Code < 400 {
+			t.Fatal("public chunk accepted")
+		}
+		for _, suffix := range []string{"/content/0", "/inputs/first/0"} {
+			if got := do(s, "GET", path+"tasks/"+task.TaskID+suffix, "", hdr); got.Code < 400 {
+				t.Fatal("public bytes")
+			}
+		}
+	}
+	saved, _ := s.Ledger.Get("org", task.TaskID)
+	if saved.Params["first"] != "art_private" {
+		t.Fatal("mutated ledger")
+	}
+
 }
 
 func TestTelaStationProfile(t *testing.T) {

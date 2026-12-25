@@ -95,49 +95,83 @@ const statuses = {
   succeeded: "已完成",
   failed: "失败",
   cancelled: "已取消",
+  archiving: "归档中",
+  unavailable: "缺少固定版本",
 };
-const url = (id) =>
-  (profile.artifactBase || "/video/artifacts/") +
-  encodeURIComponent(id) +
-  "/content";
+const fixedID = /^vfa1_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const handleID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const mediaTypes = ["image/jpeg","image/png","image/webp","audio/wav","video/mp4"];
+function mediaScope() {
+  const ctx = sdk?.context?.get();
+  if (!selectedProject || !ctx?.userId || !ctx.organizationId || !ctx.stationId || !sdk?.capabilities?.call ||
+      (ctx.projectId && ctx.projectId !== selectedProject)) throw Error("请在 Studio 中打开已授权的项目");
+  return JSON.stringify([ctx.stationId,ctx.organizationId,ctx.userId,selectedProject,ctx.contextRevision]);
+}
+function checkScope(scope) {
+  if (mediaScope() !== scope) throw Error("项目或登录身份已变化，请重新选择素材");
+}
+function sessionPath(path, kind, key) {
+  const parts = typeof path === "string" ? path.split("/") : [];
+  if (parts.length !== 6 || parts[0] || parts[1] !== "studio" || parts[2] !== "dashboards" ||
+      !handleID.test(parts[3]) || parts[4] !== kind || (key ? parts[5] !== key : !handleID.test(parts[5])))
+    throw Error("素材会话地址无效");
+  return path;
+}
+async function sha256Of(bytes) {
+  const hash = await crypto.subtle.digest("SHA-256",bytes);
+  return Array.from(new Uint8Array(hash),x=>x.toString(16).padStart(2,"0")).join("");
+}
+async function boundedBytes(response, max) {
+  if (!response.ok || response.redirected || !response.body) throw Error("素材传输中断，请重试");
+  const reader=response.body.getReader(), bytes=new Uint8Array(max);
+  let offset=0;
+  try {
+    for (;;) {
+      const {done,value}=await reader.read();
+      if (done) return bytes.subarray(0,offset);
+      if (offset+value.length>max) { await reader.cancel(); throw Error("素材长度不一致"); }
+      bytes.set(value,offset);
+      offset+=value.length;
+    }
+  } finally { reader.releaseLock(); }
+}
 const loading = new Map();
 // Studio allows 16 in-flight calls per dashboard. Share eight slots across
 // gallery previews, recent videos and task inputs, leaving room for user actions.
 const mediaQueue = [];
 let activeMedia = 0;
-async function readMovie(taskId, role = "") {
+async function readMovie(taskId, role = "output", fixed) {
+  const scope=mediaScope();
+  const row=[task,viewed,...tasks].find(t=>t?.taskId===taskId && t.projectId===selectedProject);
+  const id=fixed || (role==="output" ? row?.outputArtifactId : row?.fixedInputs?.[role]);
+  if (!fixedID.test(id)) throw Error("缺少固定素材版本");
   if (activeMedia < 8) activeMedia++;
   else await new Promise(resolve => mediaQueue.push(resolve));
   try {
-    return await readMediaParts(taskId, role);
+    checkScope(scope);
+    return await readArtifact(taskId, role, id, scope);
   } finally {
     const next = mediaQueue.shift();
     if (next) next();
     else activeMedia--;
   }
 }
-async function readMediaParts(taskId, role) {
-  let type;
-  let bytes, hash, offset = 0;
-  for (let part = 0; ; part++) {
-    const chunk = await api("tasks/" + encodeURIComponent(taskId) + (role ? "/inputs/" + role + "/" : "/content/") + part);
-    if (!bytes) {
-      if (!Number.isSafeInteger(chunk.size) || chunk.size <= 0 || chunk.size > 128 * 1024 * 1024)
-        throw Error("成片大小超出预览范围");
-      bytes = new Uint8Array(chunk.size);
-      hash = chunk.sha256;
-      type = chunk.type || "video/mp4";
-    }
-    if (chunk.size !== bytes.length || hash !== chunk.sha256 || !chunk.data)
-      throw Error("成片分段不一致");
-    const raw = atob(chunk.data);
-    if (offset + raw.length > bytes.length) throw Error("成片长度不一致");
-    for (let j = 0; j < raw.length; j++) bytes[offset++] = raw.charCodeAt(j);
-    if (offset === bytes.length) break;
-  }
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-  if (Array.from(digest, x => x.toString(16).padStart(2, "0")).join("") !== hash)
-    throw Error("成片校验失败");
+async function readArtifact(taskId, role, id, scope) {
+  const receipt=await sdk.capabilities.call("artifact.read",{
+    mode:"download",project_id:selectedProject,tela_task_id:taskId,role,artifact_id:id
+  });
+  checkScope(scope);
+  const type=receipt?.mime;
+  if (receipt?.status!=="hit" || receipt.artifact_id!==id || !mediaTypes.includes(type) ||
+      !Number.isSafeInteger(receipt.size) || receipt.size<=0 || receipt.size>128*1024*1024 ||
+      !/^[a-f0-9]{64}$/.test(receipt.sha256)) throw Error("素材回执无效或超出预览范围");
+  const response=await fetch(sessionPath(receipt.content_path,"content"),{
+    credentials:"same-origin",redirect:"error",cache:"no-store"
+  });
+  if (response.headers.get("Content-Type")?.split(";")[0]!==type) throw Error("素材类型不一致");
+  const bytes=await boundedBytes(response,receipt.size);
+  if (bytes.length!==receipt.size || await sha256Of(bytes)!==receipt.sha256) throw Error("素材校验失败");
+  checkScope(scope);
   const blob = new Blob([bytes], { type });
   if (role === "source" && type === "video/mp4") {
     // ISO BMFF hdlr: type, version/flags, pre_defined, handler_type.
@@ -167,9 +201,10 @@ window.addEventListener("pagehide", () => {
 });
 async function showMovie(v, taskId) {
   try {
-    if (!loading.has(taskId))
-      loading.set(taskId, readMovie(taskId).finally(() => loading.delete(taskId)));
-    const blob = await loading.get(taskId);
+    const key = mediaScope()+taskId;
+    if (!loading.has(key))
+      loading.set(key, readMovie(taskId).finally(() => loading.delete(key)));
+    const blob = await loading.get(key);
     if (!v.isConnected) return;
     const src = URL.createObjectURL(blob);
     urls.set(v, src);
@@ -193,8 +228,7 @@ function video(id, controls = false, taskId = "") {
   v.controls = controls;
   v.preload = "metadata";
   v.muted = !controls;
-  if (!taskId) v.src = url(id);
-  else if (controls || !window.IntersectionObserver) showMovie(v, taskId);
+  if (controls || !window.IntersectionObserver) showMovie(v, taskId);
   else {
     const observer = new IntersectionObserver(entries => {
       if (!entries.some(entry => entry.isIntersecting)) return;
@@ -335,13 +369,8 @@ async function pickMaterial(k) {
     if (profile.projectRequired) throw Error("当前未关联项目，无法读取素材。");
     const { items } = await api("materials");
     if (!grid.isConnected) return;
-    const list = items.filter((x) =>
-      k === "source"
-        ? x.mediaType === "video/mp4"
-        : k === "mask"
-          ? ["image/png", "video/mp4"].includes(x.mediaType)
-          : x.mediaType.startsWith("image/"),
-    );
+    const list = items.filter(x=> k==="source" ? x.kind==="tela-video"
+      : k==="mask" ? ["tela-mask","tela-video","image"].includes(x.kind) : x.kind==="image");
     function show() {
       const q = search.value.trim().toLowerCase();
       const matched = list.filter((x) =>
@@ -353,14 +382,18 @@ async function pickMaterial(k) {
       grid.replaceChildren(
         ...matched.slice(0, 24).map((x) => {
           const card = btn("", () => choose(x.id), "material-card");
-          const thumb = x.mediaType.startsWith("image/")
-            ? el("img")
-            : video(x.id);
-          if (thumb.tagName === "IMG") {
-            thumb.src = url(x.id);
-            thumb.loading = "lazy";
-            thumb.alt = x.name;
-          }
+          const thumb = el("span","加载中…");
+          readMovie(x.taskId,x.role,x.id).then(blob=>{
+            if(!card.isConnected) return;
+            if (k==="mask" && !["video/mp4","image/png"].includes(blob.type)) {
+              card.remove(); return;
+            }
+            const node=el(blob.type==="video/mp4"?"video":"img");
+            const src=URL.createObjectURL(blob);
+            urls.set(node,src);
+            node.src=src;
+            thumb.replaceWith(node);
+          }).catch(()=>{thumb.textContent="预览不可用";card.disabled=true});
           card.title = x.id;
           card.append(thumb, el("span", x.name), el("small", x.id.slice(-8)));
           return card;
@@ -416,7 +449,7 @@ function previewAsset(k,i){
  const list=[...assets(k)],order=list.map((_,j)=>j)
  modal('参考'+types[k][0]+' '+(i+1),el('div',null,'actions'))
  const bar=$('inside').firstChild,media=document.createElement(types[k][2])
- media.className='assetPreview';media.controls=true;media.src=clip(list[i])
+ media.className='assetPreview';media.controls=true;if(clip(list[i]))media.src=clip(list[i])
  media.onerror=()=>media.replaceWith('无法预览，请替换素材')
  bar.before(media)
  $('modal').addEventListener('close',()=>media.pause?.(),{once:true})
@@ -457,12 +490,12 @@ function referenceRow(k){
   if(k==='source')b.className='videoRef'
   b.title='预览与管理'+label+(i+1);caption.textContent=label+(i+1)
   if(k==='audio'){
-   b.className='sound';const canvas=document.createElement('canvas');b.append(canvas);waveform(url,canvas)
+   b.className='sound';const canvas=document.createElement('canvas');b.append(canvas);if(url)waveform(url,canvas)
   }else b.append(media)
   media.muted=true;media.preload='metadata'
   media.onloadedmetadata=()=>{if(k==='source'&&i===0&&media.isConnected)sourceInfo={pixels:media.videoWidth+'×'+media.videoHeight};caption.textContent='▶ '+label+(i+1)+' · '+Math.round(media.duration)+'s'}
   media.onerror=()=>caption.textContent='请替换'
-  media.src=k==='source'?url+'#t=0.1':url;b.append(caption)
+  if(url)media.src=k==='source'?url+'#t=0.1':url;b.append(caption)
  })
  if(list.length<max){
   const add=action(tray,'＋',()=>chooseFiles(k))
@@ -588,7 +621,7 @@ function resetReferences(t){
   }).catch(()=>warn('部分参考素材无法预览，请替换后再生成'))
  }
 }
-function clip(v){return fileRefs.has(v)?v:url(v)}
+function clip(v){return fileRefs.has(v)?v:null}
 async function wavFile(file){
  if(['audio/wav','audio/x-wav','audio/wave'].includes(file.type))return file
  const audio=await new OfflineAudioContext(1,1,44100).decodeAudioData(await file.arrayBuffer())
@@ -604,26 +637,49 @@ async function wavFile(file){
  }
  return new Blob([out],{type:'audio/wav'})
 }
-async function uploadRef(src){
- const entry=fileRefs.get(src)
- if(!entry)return src
- if(entry.id)return entry.id
- const file=entry.file.type.startsWith('audio/')?await wavFile(entry.file):entry.file
- const bytes=new Uint8Array(await file.arrayBuffer())
- const sha256=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),x=>x.toString(16).padStart(2,'0')).join('')
- let session=''
- const block=384*1024
- for(let offset=0;offset<bytes.length;offset+=block){
-  const slice=bytes.subarray(offset,offset+block)
-  let raw=''
-  for(let i=0;i<slice.length;i+=8192)raw+=String.fromCharCode(...slice.subarray(i,i+8192))
-  $('submit').textContent='上传素材 '+Math.ceil((offset+slice.length)*100/bytes.length)+'%'
-  const result=await api('materials',{session,offset,size:file.size,sha256,data:btoa(raw)})
-  if(result.id&&offset+slice.length===file.size){entry.id=result.id;return entry.id}
-  if(!result.session)throw Error('上传不完整，请重试')
-  session=result.session
- }
- throw Error('素材上传失败')
+function writeID() {
+  const seed=crypto.randomUUID();
+  const now=Date.now().toString(16).padStart(12,"0");
+  return now.slice(0,8)+"-"+now.slice(8)+"-7"+seed.slice(15);
+}
+async function uploadRef(src) {
+  const entry=fileRefs.get(src);
+  if(fixedID.test(src))return src;
+  if(entry?.id && fixedID.test(entry.id))return entry.id;
+  if(!entry?.file)throw Error("请重新选择素材");
+  const scope=mediaScope();
+  const file=entry.file.type.startsWith("audio/") ? await wavFile(entry.file) : entry.file;
+  const mime=["audio/wave","audio/x-wav"].includes(file.type)?"audio/wav":file.type;
+  const size=file.size;
+  if(!mediaTypes.includes(mime)||!size||size>128*1024*1024)throw Error("素材类型或大小不支持");
+  const sha256=await sha256Of(await file.arrayBuffer());
+  checkScope(scope);
+  const slot="tela.upload."+JSON.stringify([scope,sha256,size,mime]);
+  let key=sessionStorage.getItem(slot);
+  if(!key){
+    key=writeID();
+    sessionStorage.setItem(slot,key);
+  }
+  if(!fixedID.test("vfa1_"+key))throw Error("上传记录无效");
+  const intent={mode:"prepare_media",write_id:key,source:{kind:"user_import",project_id:selectedProject},mime,size,sha256};
+  let receipt=await sdk.capabilities.call("artifact.write",intent);
+  checkScope(scope);
+  if(receipt?.status==="prepared"){
+    $("submit").textContent="上传素材…";
+    const response=await fetch(sessionPath(receipt.content_path,"uploads",key),{
+      method:"PUT",credentials:"same-origin",redirect:"error",cache:"no-store",
+      headers:{"Content-Type":"application/octet-stream","X-Artifact-Metadata":JSON.stringify(intent)},body:file
+    });
+    receipt=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(await boundedBytes(response,65536)));
+    checkScope(scope);
+  }
+  if(receipt?.status==="pending")throw Error("素材正在登记，请稍后重试");
+  if(receipt?.status==="ambiguous")throw Error("素材存在多个匹配版本，请先确认");
+  if(receipt?.status!=="hit"||!fixedID.test(receipt.artifact_id)||receipt.sha256!==sha256||
+     receipt.mime!==mime||receipt.size!==size)throw Error("请重新选择同一文件以恢复上传");
+  entry.id=receipt.artifact_id;
+  sessionStorage.removeItem(slot);
+  return entry.id;
 }
 
 function material() {
@@ -894,7 +950,7 @@ $("layout").onclick = () => {
 };
 function stateCard(t, date) {
   const failed = t.status === "failed";
-  const active = ["queued", "warming", "running"].includes(t.status);
+  const active = ["queued", "warming", "running", "archiving"].includes(t.status);
   const card = el("article", null, "work state " + (active ? "active" : failed ? "failed" : "cancelled"));
   const shot = el("div", null, "shot");
   const tags = el("div", null, "tags");
@@ -1066,7 +1122,10 @@ async function submit() {
   warn("");
   try {
     $("studio").inert=true
-    if(m==="REF2VA")for(const key of roleList(data))data[key]=await uploadRef(data[key])
+    const project=selectedProject;
+    const keys=m==="REF2VA"?roleList(data):slotList[m].filter(key=>data[key]);
+    for(const key of keys)data[key]=await uploadRef(data[key]);
+    if(project!==selectedProject)throw Error("项目已变化，请重新选择素材");
     $("submit").textContent = "提交中…";
     task = await api("tasks", {
       tool: "tela.render",
@@ -1540,7 +1599,7 @@ const poll = setInterval(() => {
   if (
     !document.hidden &&
     page !== "engine" &&
-    tasks.some((t) => ["queued", "warming", "running"].includes(t.status))
+    tasks.some((t) => ["queued", "warming", "running", "archiving"].includes(t.status))
   )
     refresh();
 }, 4000);

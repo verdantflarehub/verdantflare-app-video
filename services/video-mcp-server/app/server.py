@@ -915,7 +915,13 @@ def video_tela_revalidate(project_id: str, task_id: str, fixed_inputs: dict[str,
     if not (CALLER.get() or {}).get("tela_bridge") or not re.fullmatch(r"tela-[0-9]{14}-[0-9]{4,19}", task_id):
         raise ValueError("Tela is unavailable")
     actor = authorize(executor.client, require_project_id(project_id))
-    resolve(artifacts, actor, project_id, fixed_inputs, admitted=admitted, restore=restore)
+    from .tela_project import bind
+    versions = []
+    resolve(artifacts, actor, project_id, fixed_inputs, admitted=admitted, restore=restore,
+            resolved_versions=versions)
+    if not versions:
+        raise ValueError("missing_tela_bindings")
+    bind(executor.client, artifacts, actor, project_id, task_id, "inputs", versions, check_only=not restore)
     return _result(dict(task_id=task_id, project_id=project_id, **fixed_inputs))
 
 
@@ -942,6 +948,8 @@ def video_tela_archive(project_id: str, task_id: str, idempotency_key: str) -> t
         raise ValueError("invalid Tela output")
     job = dict(project=project_id, task=task_id, write_id=film_archive.uuid7())
     saved = film_archive.archive(artifacts, actor, job, result, tela=True)
+    from .tela_project import bind
+    bind(executor.client, artifacts, actor, project_id, task_id, "output", [dict(saved["media"], mime="video/mp4")])
     return _result(dict(task_id=task_id, project_id=project_id, sha256=saved["sha256"],
                         artifact_id="vfa1_" + saved["media"]["version_id"]))
 
@@ -956,12 +964,10 @@ def video_tela_render(project_id: str, arguments: dict, idempotency_key: str,
     if not project_id.strip() or source not in ("ui", "mcp") or arguments.get("project_id", project_id) != project_id:
         raise ValueError("invalid Tela scope")
     actor = authorize(executor.client, project_id)
-    fixed_inputs = {}
-    if source == "mcp":
-        from .tela_inputs import resolve
-        resolved = resolve(artifacts, actor, project_id, arguments)
-        fixed_inputs = {k: v for k, v in arguments.items() if resolved[k] != v}
-        arguments = resolved
+    from .tela_inputs import resolve
+    resolved = resolve(artifacts, actor, project_id, arguments)
+    fixed_inputs = {k: v for k, v in arguments.items() if resolved[k] != v}
+    arguments = resolved
     response = httpx.post(
         "http://tela-control:8080/internal/video/render",
         headers={"Authorization": "Bearer " + token, "X-User-Id": actor["user_id"],

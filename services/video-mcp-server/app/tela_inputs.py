@@ -17,7 +17,7 @@ for role, count, types in (("reference", 8, _IMAGES), ("source", 16, {"video/mp4
         _ROLES[role if index == 1 else f"{role}_{index}"] = types
 
 
-def resolve(store, actor, project, arguments, *, admitted=None, restore=True):
+def resolve(store, actor, project, arguments, *, admitted=None, restore=True, resolved_versions=None):
     if admitted is not None and (set(admitted) != set(arguments) or not set(arguments) <= _ROLES.keys()):
         raise ValueError("invalid_tela_roles")
     args = dict(arguments)
@@ -65,6 +65,8 @@ def resolve(store, actor, project, arguments, *, admitted=None, restore=True):
                       if restore else _native_id(project, v))
             for key in refs[fixed]:
                 args[key] = native
+    if resolved_versions is not None:
+        resolved_versions.extend(versions.values())
     return args
 
 

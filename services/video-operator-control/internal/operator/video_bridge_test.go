@@ -26,8 +26,32 @@ func (m videoMock) RoundTrip(r *http.Request) (*http.Response, error) {
 			Arguments json.RawMessage
 		}
 	}
-	if json.NewDecoder(r.Body).Decode(&rpc) != nil || rpc.Params.Name != "video.tela.render" || r.Header.Get("Authorization") != "Bearer submit" {
+	if json.NewDecoder(r.Body).Decode(&rpc) != nil || r.Header.Get("Authorization") != "Bearer submit" {
 		m.t.Fatal("invalid Video MCP call")
+	}
+	if rpc.Params.Name == "video.tela.revalidate" {
+		var args struct {
+			Project string            `json:"project_id"`
+			Task    string            `json:"task_id"`
+			Fixed   map[string]string `json:"fixed_inputs"`
+		}
+		json.Unmarshal(rpc.Params.Arguments, &args)
+		args.Fixed["project_id"] = args.Project
+		args.Fixed["task_id"] = args.Task
+		result := httptest.NewRecorder()
+		json.NewEncoder(result).Encode(map[string]any{"result": map[string]any{"structuredContent": args.Fixed}})
+		return result.Result(), nil
+	}
+	if rpc.Params.Name != "video.tela.render" {
+		m.t.Fatal("unexpected tool")
+	}
+	var call map[string]any
+	json.Unmarshal(rpc.Params.Arguments, &call)
+	args := call["arguments"].(map[string]any)
+	if id, ok := args["source"].(string); ok {
+		call["fixed_inputs"] = map[string]string{"source": id}
+		args["source"] = "clip"
+		rpc.Params.Arguments, _ = json.Marshal(call)
 	}
 	var scope struct {
 		Project string `json:"project_id"`

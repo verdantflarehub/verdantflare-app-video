@@ -20,7 +20,6 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -337,12 +336,12 @@ type Server struct {
 	Exec                    Executor
 	Controller              WorkloadController
 	ProjectACL              ProjectVerifier
-	Materials               func(context.Context, string) ([]engine.Material, error)
-	VerifyTelaCache         func(project, artifactID, kind string) (string, error)
-	VerifyInput             func(project, artifactID, kind string) (string, error)
-	ProbeTela               func(context.Context, string, string) (int, bool, error)
-	ProbeMotion             func(context.Context, string, string) (map[string]any, error)
-	IsStopped               func(ctx context.Context) bool
+
+	VerifyTelaCache func(project, artifactID, kind string) (string, error)
+	VerifyInput     func(project, artifactID, kind string) (string, error)
+	ProbeTela       func(context.Context, string, string) (int, bool, error)
+	ProbeMotion     func(context.Context, string, string) (map[string]any, error)
+	IsStopped       func(ctx context.Context) bool
 	// Async runs Execute in a goroutine (production); tests may run inline.
 	Async bool
 	// Studio serves /studio/* (declaration, asset index, assets). Its Token is
@@ -412,7 +411,7 @@ func (s *Server) stopped(ctx context.Context) bool {
 	return false
 }
 
-var telaScopedPath = regexp.MustCompile(`^/api/v1/projects/([a-zA-Z0-9_-]{1,128})/(materials|tasks(?:/[a-zA-Z0-9_-]+(?:/cancel|/content/[0-9]+|/inputs/[a-zA-Z0-9_-]+/[0-9]+)?)?)$`)
+var telaScopedPath = regexp.MustCompile(`^/api/v1/projects/([a-zA-Z0-9_-]{1,128})/(materials|tasks(?:/[a-zA-Z0-9_-]+(?:/cancel)?)?)$`)
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
@@ -455,35 +454,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, code, errCode(err), err.Error())
 			return
 		}
-		if r.Method == http.MethodPost {
-			if project == "" || s.ProjectACL == nil || !s.Profile.ProjectScopedReads || s.stopped(r.Context()) {
-				writeErr(w, 403, "FORBIDDEN", "项目不可用")
-				return
-			}
-			var chunk engine.TelaChunk
-			if json.NewDecoder(http.MaxBytesReader(w, r.Body, 600<<10)).Decode(&chunk) != nil {
-				writeErr(w, 400, "INVALID_ARGUMENT", "上传分段无效")
-				return
-			}
-			session, id, err := s.uploads.Append(p.OrgID+"\x00"+p.UserID, project, chunk)
-			if err != nil {
-				writeErr(w, 400, "INVALID_ARGUMENT", err.Error())
-				return
-			}
-			writeJSON(w, 200, map[string]string{"session": session, "id": id})
-			return
-		}
-		if s.Materials == nil {
-			writeErr(w, 503, "UNAVAILABLE", "项目素材服务不可用")
-			return
-		}
-		items, err := s.Materials(r.Context(), project)
-		if err != nil {
-			writeErr(w, 503, "UNAVAILABLE", "项目素材读取失败")
+		if r.Method != http.MethodGet {
+			writeErr(w, 405, "METHOD_NOT_ALLOWED", "Use Artifact for media uploads")
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, 200, map[string]any{"items": items})
+		writeJSON(w, 200, map[string]any{"items": telaMaterials(s.Ledger.List(p.OrgID, project))})
 	case path == "/api/v1/profile" && r.Method == http.MethodGet:
 		s.handleProfile(w, r)
 	case strings.HasPrefix(path, "/api/v1/engine/"):
@@ -554,6 +530,7 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, code, errCode(err), err.Error())
 			return
 		}
+		delete(payload, "artifactBase")
 		payload["projectRequired"] = project == ""
 		payload["boundProjectId"] = p.ProjectID
 		if project != "" {
@@ -789,6 +766,10 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		resp := map[string]any{"items": s.Ledger.List(p.OrgID, project)}
 		if s.Profile.AppID == "tela" {
+			items := resp["items"].([]Task)
+			for i := range items {
+				items[i] = dashboardTask(items[i])
+			}
 			resp["projectId"] = project
 			resp["projectRequired"] = false
 		}
@@ -827,55 +808,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		if replayed {
 			status = http.StatusOK
 		}
-		writeJSON(w, status, task)
-	case s.Profile.AppID == "tela" && r.Method == http.MethodGet && (strings.Contains(rest, "/content/") || strings.Contains(rest, "/inputs/")):
-		id, part, _ := strings.Cut(rest, "/content/")
-		input := strings.Contains(rest, "/inputs/")
-		role := ""
-		if input {
-			id, part, _ = strings.Cut(rest, "/inputs/")
-			role, part, _ = strings.Cut(part, "/")
-		}
-		requested, code, scopeErr := s.telaProjectScope(r, p)
-		if scopeErr != nil {
-			writeErr(w, code, errCode(scopeErr), scopeErr.Error())
-			return
-		}
-		index, err := strconv.Atoi(part)
-		if err != nil || index < 0 || strings.Contains(id, "/") {
-			writeErr(w, 404, "NOT_FOUND", "content unavailable")
-			return
-		}
-		t, err := s.Ledger.Get(p.OrgID, id)
-		if err != nil || t.Hidden || (!input && t.Status != "succeeded") {
-			writeErr(w, 404, "NOT_FOUND", "content unavailable")
-			return
-		}
-		if code, err := s.taskProjectAccess(r.Context(), p, t.ProjectID, requested); err != nil {
-			writeErr(w, code, errCode(err), err.Error())
-			return
-		}
-		var chunk map[string]any
-		client := &engine.HTTPClient{}
-		if input {
-			spec, _ := s.Profile.tool(t.Tool)
-			hashes, _ := t.Params["input_sha256"].(map[string]any)
-			digest, _ := hashes[role].(string)
-			asset, _ := t.Params[role].(string)
-			if spec.InputKinds[role] == "" || len(digest) != 64 {
-				writeErr(w, 404, "NOT_FOUND", "input unavailable")
-				return
-			}
-			chunk, err = client.TelaMediaPart(t.ProjectID, asset, index, digest)
-		} else {
-			chunk, err = client.TelaOutputPart(t.ProjectID, t.OutputArtifact, index)
-		}
-		if err != nil {
-			writeErr(w, 404, "NOT_FOUND", "content unavailable")
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, 200, chunk)
+		writeJSON(w, status, dashboardTask(task))
 	case rest != "" && !strings.Contains(rest, "/") && r.Method == http.MethodGet:
 		requested, code, scopeErr := s.telaProjectScope(r, p)
 		if scopeErr != nil {
@@ -891,7 +824,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, code, errCode(err), err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, t)
+		writeJSON(w, http.StatusOK, dashboardTask(t))
 	case strings.HasSuffix(rest, "/cancel") && r.Method == http.MethodPost:
 		id := strings.TrimSuffix(rest, "/cancel")
 		if s.Profile.ProjectScopedReads {
@@ -914,7 +847,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusServiceUnavailable, "LEDGER_UNAVAILABLE", "cancel intent could not be saved")
 				return
 			}
-			writeJSON(w, http.StatusOK, t)
+			writeJSON(w, http.StatusOK, dashboardTask(t))
 			return
 		}
 		if s.Profile.StatusTool == "videoh3.status" && s.ProjectACL != nil {
@@ -992,7 +925,11 @@ func (s *Server) validateInputs(ctx context.Context, p principal, source, toolNa
 	if s.Profile.AppID == "tela" && s.ProjectACL == nil {
 		return ToolSpec{}, "", nil, "", http.StatusServiceUnavailable, errors.New("PROJECT_UNAVAILABLE: project verifier unavailable")
 	}
-	if len(tool.InputKinds) > 0 && (s.ProjectACL == nil || s.VerifyInput == nil) {
+	verify := s.VerifyInput
+	if s.Profile.AppID == "tela" {
+		verify = s.VerifyTelaCache
+	}
+	if len(tool.InputKinds) > 0 && (s.ProjectACL == nil || verify == nil) {
 		return ToolSpec{}, "", nil, "", http.StatusServiceUnavailable, errors.New("PROJECT_UNAVAILABLE: input verifier unavailable")
 	}
 	if s.ProjectACL != nil {
@@ -1017,10 +954,6 @@ func (s *Server) validateInputs(ctx context.Context, p principal, source, toolNa
 	digests := map[string]any{}
 	for field, kind := range tool.InputKinds {
 		if id, present := params[field].(string); present {
-			verify := s.VerifyInput
-			if s.Profile.AppID == "tela" && source == "mcp" && s.VerifyTelaCache != nil {
-				verify = s.VerifyTelaCache
-			}
 			digest, err := verify(projectID, id, kind)
 			if err != nil {
 				code := http.StatusBadRequest
@@ -1309,23 +1242,6 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			idem = strings.TrimSpace(r.Header.Get("X-Idempotency-Key"))
 		}
 		if s.Profile.AppID == "tela" && call.Name == "tela.render" {
-			// Never forward client-supplied native cache handles or nested media.
-			kinds := tela.InputKinds()
-			for field, value := range call.Arguments {
-				switch value.(type) {
-				case string, float64:
-				default:
-					writeMCPToolError(w, 400, rpc.ID, "INVALID_ARGUMENT", "expected scalar Tela arguments")
-					return
-				}
-				if _, ok := kinds[field]; ok {
-					id, _ := value.(string)
-					if !fixedMedia.MatchString(id) {
-						writeMCPToolError(w, 400, rpc.ID, "INVALID_ARGUMENT", "fixed Artifact version required")
-						return
-					}
-				}
-			}
 			// Request identity belongs to the ledger, not to model parameters.
 			if raw, ok := call.Arguments["idempotency_key"]; ok {
 				key, valid := raw.(string)
@@ -1378,6 +1294,9 @@ func publicTask(t Task) map[string]any {
 		"request_id": t.IdempotencyKey, "project_id": t.ProjectID, "created_at": t.CreatedAt, "updated_at": t.UpdatedAt,
 	}
 	if t.AppID == "tela" {
+		if len(t.FixedInputs) > 0 {
+			out["fixed_inputs"] = t.FixedInputs
+		}
 		if t.Status == "succeeded" {
 			if fixedMedia.MatchString(t.FixedMediaID) {
 				out["artifact_id"] = t.FixedMediaID

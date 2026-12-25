@@ -9,10 +9,7 @@ import (
 )
 
 func validTelaBindings(source string, params map[string]any, fixed map[string]string) bool {
-	if source == "ui" {
-		return len(fixed) == 0
-	}
-	if source != "mcp" {
+	if source != "mcp" && source != "ui" {
 		return false
 	}
 	count := 0

@@ -163,6 +163,13 @@ func MCPEndpoint(service string) string { return Origin(service) + "/mcp" }
 // Grants requested by the dashboard (must be within the Hub capability policy).
 var Grants = []string{"app.request"}
 
+func dashboardGrants(app string) []string {
+	if app == "tela" {
+		return []string{"app.request", "artifact.read", "artifact.write"}
+	}
+	return Grants
+}
+
 // Declaration returns the canonical dashboard-declaration.json bytes.
 func Declaration(r Release) []byte {
 	type page struct {
@@ -183,7 +190,7 @@ func Declaration(r Release) []byte {
 		Dashboard     page   `json:"dashboard"`
 	}{1, r.AppID, r.AppVersion, page{
 		EntryRef: EntryRef, ArtifactDigest: "sha256:" + hexSum(assetIndex(r.AppID)), Adapter: "wujie", SDKMajor: 1, MinimumSDKVersion: "1.1.0",
-		RequiredCapabilities: Grants, OptionalCapabilities: []string{}, AppAPIPolicyRef: PolicyRef(r.AppID), KeepAlive: true,
+		RequiredCapabilities: dashboardGrants(r.AppID), OptionalCapabilities: []string{}, AppAPIPolicyRef: PolicyRef(r.AppID), KeepAlive: true,
 	}})
 	if err != nil {
 		panic(err)
@@ -239,7 +246,7 @@ func Registration(r Release) []byte {
 	}
 	rules := Rules()
 	if r.AppID == "tela" {
-		rules = append(rules, same("GET", "/api/v1/projects", 0, 15, false), same("POST", "/api/v1/tasks/remove", 65536, 30, false), same("GET", "/api/v1/tasks/:taskId/inputs/:role/:part", 0, 30, false), same("GET", "/api/v1/tasks/:taskId/content/:part", 0, 30, false), same("GET", "/api/v1/materials", 0, 15, false), same("POST", "/api/v1/materials", 600<<10, 30, false))
+		rules = append(rules, same("GET", "/api/v1/projects", 0, 15, false), same("POST", "/api/v1/tasks/remove", 65536, 30, false), same("GET", "/api/v1/materials", 0, 15, false))
 		// Studio app.request only accepts paths, never query strings.
 		for _, rule := range rules {
 			suffix := strings.TrimPrefix(rule.Path, "/api/v1/")
@@ -264,7 +271,7 @@ func Registration(r Release) []byte {
 		AppAPIPolicyRef: PolicyRef(r.AppID),
 		Backend: backend{Origin: Origin(r.ServiceName), TokenEnv: TokenEnv(r.AppID), DeclarationPath: DeclarationPath,
 			IndexPath: IndexPath, AssetPath: AssetPath, AssetPrefix: AssetPrefix},
-		Grants: Grants,
+		Grants: dashboardGrants(r.AppID),
 		Rules:  rules,
 		MCP:    mcp{Service: r.ServiceName, Tools: r.Tools},
 	})
