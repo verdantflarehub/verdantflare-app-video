@@ -123,3 +123,11 @@ def test_jimeng_quote_never_exposes_balance_or_source_task():
             assert "private" not in json.dumps(result) and "315" not in str(result["items"])
             assert adapter.client.post.call_args.kwargs["json"] == dict(model_id=model, operation=operation)
         assert adapter.client.post.call_count == 2
+        # Jimeng 0.1.11 has no budget endpoint. Never fall back to a submit or sample call.
+        adapter.client.post.reset_mock()
+        adapter.client.post.return_value = httpx.Response(
+            404, request=httpx.Request("POST", "https://gateway.invalid/v1/budget"))
+        result = query("video.create", project_id="p", route="jimeng", model="seedance_2_6", prompt="private")
+        assert result["status"] == "unknown" and result["items"][0]["amount"] is None
+        assert adapter.client.post.call_count == 1
+        assert adapter.client.post.call_args.args[0].endswith("/v1/budget")

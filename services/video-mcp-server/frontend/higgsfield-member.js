@@ -1,7 +1,8 @@
 "use strict";
 (() => {
   const modes = { reference_to_video: ['R2V', '参考生视频'], text_to_video: ['T2V', '文生视频'], image_to_video: ['I2V', '图生视频'], first_last_frame_to_video: ['F2V', '首尾帧视频'] };
-  const errors = { permission_denied: '当前项目不可访问，请选择其他项目。', account_budget_exceeded: '团队可用额度或条数不足，请联系维护人员。', account_concurrency_exceeded: '当前已有任务运行，请稍后报价。', account_reconciliation_required: '渠道有待确认的提交，请先查询原任务。', insufficient_credits: '渠道可用 Credits 不足。', authorization_required: '会员授权需要维护，请联系维护人员。', invalid_request: '请检查提示词、规格和参考素材是否满足当前模式要求。', image_to_video_not_verified: '该图生组合暂不可用。', channel_unavailable: '渠道暂不可用，请稍后重试。', not_found: '未找到任务或素材。' };
+  // Older servers may still return these codes for existing attempts.
+  const errors = { quote_required: '旧版服务要求报价，请核对原任务。', quote_changed: '旧版报价已变化，请核对原任务后重新报价。', quote_expired: '旧版报价已过期，请核对原任务后重新报价。', permission_denied: '当前项目不可访问，请选择其他项目。', account_budget_exceeded: '团队可用额度或条数不足，请联系维护人员。', account_concurrency_exceeded: '当前已有任务运行，请稍后报价。', account_reconciliation_required: '渠道有待确认的提交，请先查询原任务。', insufficient_credits: '渠道可用 Credits 不足。', authorization_required: '会员授权需要维护，请联系维护人员。', invalid_request: '请检查提示词、规格和参考素材是否满足当前模式要求。', image_to_video_not_verified: '该图生组合暂不可用。', channel_unavailable: '渠道暂不可用，请稍后重试。', not_found: '未找到任务或素材。' };
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]);
   const root = document.createElement('section'); root.className = 'hf-member'; root.hidden = true;
   document.querySelector('.market-page').append(root);
