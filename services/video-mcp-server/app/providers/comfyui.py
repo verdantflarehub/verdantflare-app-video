@@ -21,7 +21,8 @@ import uuid
 
 import httpx
 
-from ..artifacts import ArtifactNotFound
+from ..artifacts import ArtifactNotFound, MAX_ARTIFACT_BYTES
+from ..imports import UUID7, SHA256
 from ..channel_errors import ChannelError
 from ..delivery import CALLER, authorize, request_id
 from ..tasks import TaskConflict, TaskRecord
@@ -403,6 +404,7 @@ class ComfyUIVideoAdapter:
         references: dict[str, list[dict[str, str]]] | None,
         workflow_params: dict[str, Any] | None,
         spec: dict[str, Any],
+        actor: dict[str, str],
     ) -> tuple[dict[str, Any], list[dict[str, str]], dict[str, list[dict[str, str]]]]:
         if workflow_params is not None and not isinstance(workflow_params, dict):
             raise ValueError("workflow_params must be an object")
@@ -439,19 +441,13 @@ class ComfyUIVideoAdapter:
             for entry in raw_list:
                 if not isinstance(entry, dict) or set(entry) != {"artifact_id", "purpose"}:
                     raise ValueError("invalid_reference")
-                art_id = str(entry.get("artifact_id") or "").strip()
+                art_id = entry.get("artifact_id")
                 purpose = str(entry.get("purpose") or "").strip()
                 if not art_id or not purpose:
                     raise ValueError("invalid_reference")
-                if _is_uuid(art_id):
-                    local_by_kind[kind].append(art_id.lower())
-                    normalized_refs[kind].append({"artifact_id": art_id.lower(), "purpose": purpose})
-                else:
-                    art = self.executor.artifacts.get(art_id, project_id)
-                    if not art.media_type.startswith(expected_prefix):
-                        raise ValueError("invalid_reference")
-                    local_by_kind[kind].append(art.artifact_id)
-                    normalized_refs[kind].append({"artifact_id": art.artifact_id, "purpose": purpose})
+                fixed = self._resolve_media(project_id, actor, art_id, expected_prefix)
+                local_by_kind[kind].append(fixed)
+                normalized_refs[kind].append({"artifact_id": fixed, "purpose": purpose})
 
         # Auto-bind standard MCP parameters into exposed workflow slots when not explicitly supplied.
         if "prompt" in exposed_by_name and "prompt" not in supplied and isinstance(prompt, str) and prompt.strip():
@@ -475,6 +471,9 @@ class ComfyUIVideoAdapter:
                 chosen = local_by_kind["videos"][vid_cursor]
                 vid_cursor += 1
                 supplied[name] = chosen
+
+        if img_cursor != len(local_by_kind["images"]) or vid_cursor != len(local_by_kind["videos"]):
+            raise ValueError("unsupported_references")
 
         resolved_params: dict[str, Any] = {}
         for name, slot in exposed_by_name.items():
@@ -529,15 +528,10 @@ class ComfyUIVideoAdapter:
             elif ptype in {"artifact_image", "artifact_mask", "artifact_video"}:
                 if not isinstance(val, str) or not val.strip():
                     raise ValueError(f"invalid_workflow_artifact:{name}")
-                sval = val.strip()
-                if _is_uuid(sval):
-                    resolved_params[name] = sval.lower()
-                else:
-                    art = self.executor.artifacts.get(sval, project_id)
-                    expected_prefix = "video/" if ptype == "artifact_video" else "image/"
-                    if not art.media_type.startswith(expected_prefix):
-                        raise ValueError(f"invalid_workflow_artifact_media:{name}")
-                    resolved_params[name] = art.artifact_id
+                prefix = "video/" if ptype == "artifact_video" else "image/"
+                kind = "videos" if prefix == "video/" else "images"
+                resolved_params[name] = (val if val in local_by_kind[kind]
+                                         else self._resolve_media(project_id, actor, val, prefix))
                 reference_mapping.append({"slot": name, "artifact_id": resolved_params[name], "kind": ptype})
             else:
                 raise ValueError(f"unsupported_workflow_slot_type:{ptype}")
@@ -587,6 +581,7 @@ class ComfyUIVideoAdapter:
             references=references,
             workflow_params=workflow_params,
             spec=entry["spec"],
+            actor=actor,
         )
         request = {
             "project_id": project_id,
@@ -675,95 +670,64 @@ class ComfyUIVideoAdapter:
         else:
             yield self.executor.client
 
-    def _upload_local_artifact_to_studio(
-        self,
-        *,
-        local_artifact_id: str,
-        local_project_id: str,
-        studio_project_id: str,
-        actor: dict[str, str],
-    ) -> str:
-        if _is_uuid(local_artifact_id):
-            return local_artifact_id.lower()
+    def _resolve_media(self, project_id, actor, value, prefix):
+        if (not UUID7.fullmatch(project_id) or actor.get("caller_verified") != "true"
+                or not all(UUID7.fullmatch(actor[k]) for k in ("organization_id", "user_id"))):
+            raise PermissionError("project_access_denied")
         if not self.artifact_service_url or not self.artifact_service_token:
             raise ChannelError("provider_not_configured", source="comfyui", accepted=False)
-        art = self.executor.artifacts.get(local_artifact_id, local_project_id)
-        raw = self.executor.artifacts.content_path(art).read_bytes()
-        clean_mime = (art.media_type.split(";")[0].strip() or "image/png")
-        handle_id = request_id()
-        headers = {
-            "Authorization": f"Bearer {self.artifact_service_token}",
-            "X-Organization-Id": actor["organization_id"],
-            "X-User-Id": actor["user_id"],
-            "X-Request-Id": request_id(),
-        }
-        with self._artifact_http_client() as art_client:
-            init_resp = art_client.post(
-                f"{self.artifact_service_url}/v2/artifacts/uploads",
-                headers=headers,
-                json={
-                    "write_id": request_id(),
-                    "source": {
-                        "kind": "legacy_import",
-                        "project_id": studio_project_id,
-                        "original_ref": {
-                            "service_id": "comfyui-input",
-                            "artifact_id": handle_id,
-                            "version_id": "v1",
-                        },
-                    },
-                    "sha256": art.sha256,
-                    "size": len(raw),
-                    "mime": clean_mime,
-                },
-                timeout=30,
-            )
-            if init_resp.status_code not in {200, 201}:
-                raise ChannelError("reference_upload_failed", source="comfyui", accepted=False)
-            init_data = init_resp.json()
-            upload_id = str(init_data.get("upload_id") or "").strip()
-            if not upload_id:
-                raise ChannelError("upload_protocol_error", source="comfyui", accepted=False)
-            is_v2_native = bool(init_data.get("content_path"))
+        if not isinstance(value, str):
+            raise ValueError("invalid_reference")
+        expected = {}
+        if value.startswith("vfa1_"):
+            fixed = value
+        else:
+            meta = self.executor.imports.managed_binding(project_id, value)
+            ref = meta["source_content_ref"]
+            fixed = meta.get("station_id", "vfa1_" + ref["version_id"])
+            expected.update(ref, sha256=meta["sha256"], size=meta["size"], mime=meta["media_type"])
+            if "image_task_id" in meta:
+                expected["source"] = dict(kind="task_output", service_id="image",
+                                          project_id=project_id, run_id=meta["image_task_id"])
+        if not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:]):
+            raise ValueError("invalid_reference")
+        headers = {"Authorization": "Bearer " + self.artifact_service_token, "X-Project-Id": project_id,
+                   "X-User-Id": actor["user_id"], "X-Organization-Id": actor["organization_id"],
+                   "X-Request-Id": request_id()}
+        with self._artifact_http_client() as client:
+            resp = client.post(self.artifact_service_url + "/v2/artifacts/media/resolve",
+                               headers=headers, json={"project_id": project_id, "artifact_id": fixed},
+                               follow_redirects=False)
+        if resp.status_code in (401, 403):
+            raise PermissionError("project_access_denied")
+        if resp.status_code != 200:
+            raise ChannelError("reference_unavailable", source="comfyui", accepted=False)
+        ver = resp.json()
+        if not isinstance(ver, dict):
+            raise ValueError("invalid_reference")
+        source, mime, size = ver.get("source"), ver.get("mime"), ver.get("size")
+        if (not all(isinstance(ver.get(k), str) and UUID7.fullmatch(ver[k])
+                    for k in ("store_id", "artifact_id", "version_id"))
+                or fixed != "vfa1_" + ver["version_id"] or ver.get("organization_id") != actor["organization_id"]
+                or not isinstance(source, dict) or source.get("project_id") != project_id
+                or mime not in ("image/png", "image/jpeg", "image/webp", "video/mp4", "video/webm")
+                or not mime.startswith(prefix) or type(size) is not int or not 0 < size <= min(MAX_ARTIFACT_BYTES, 256 << 20)
+                or not isinstance(ver.get("sha256"), str) or not SHA256.fullmatch(ver["sha256"])
+                or any(ver.get(k) != v for k, v in expected.items())):
+            raise ValueError("invalid_reference")
+        return fixed
 
-            if str(init_data.get("state") or "prepared") == "prepared":
-                put_resp = art_client.put(
-                    f"{self.artifact_service_url}/v2/artifacts/uploads/{quote(upload_id, safe='')}/content",
-                    headers={
-                        **headers,
-                        "Content-Type": clean_mime,
-                        "Content-Length": str(len(raw)),
-                        "X-Request-Id": request_id(),
-                    },
-                    content=raw,
-                    timeout=120,
-                )
-                if put_resp.status_code not in {200, 201, 204}:
-                    raise ChannelError("reference_upload_failed", source="comfyui", accepted=False)
-
-            if is_v2_native:
-                commit_resp = art_client.post(
-                    f"{self.artifact_service_url}/v2/artifacts/uploads/{quote(upload_id, safe='')}/commit",
-                    headers={**headers, "X-Request-Id": request_id()},
-                    timeout=30,
-                )
-                if commit_resp.status_code not in {200, 201}:
-                    raise ChannelError("reference_upload_failed", source="comfyui", accepted=False)
-                return handle_id.lower()
-
-            commit_resp = art_client.post(
-                f"{self.artifact_service_url}/v2/artifacts/uploads/{quote(upload_id, safe='')}/commit",
-                headers={**headers, "X-Request-Id": request_id()},
-                json={"project_id": studio_project_id},
-                timeout=30,
-            )
-            if commit_resp.status_code not in {200, 201}:
-                raise ChannelError("reference_upload_failed", source="comfyui", accepted=False)
-            commit_data = commit_resp.json()
-            studio_id = str(commit_data.get("artifact_id") or "").strip().lower()
-            if not _is_uuid(studio_id):
-                raise ChannelError("upload_protocol_error", source="comfyui", accepted=False)
-            return studio_id
+    def _invoke_params(self, rec, actor):
+        spec = rec.provider_state["_comfyui_entry"]["spec"]
+        params = dict(rec.request.get("workflow_params") or {})
+        authorize(self.executor.client, rec.project_id, actor, require_write=True)
+        for slot in spec["exposed_inputs"]:
+            kind = slot.get("param_type") or slot.get("type")
+            name = slot["name"]
+            if name in params and kind in ("artifact_image", "artifact_mask", "artifact_video"):
+                prefix = "video/" if kind == "artifact_video" else "image/"
+                params[name] = self._resolve_media(rec.project_id, actor, params[name], prefix)
+        return params
 
     def _call_headless(
         self,
@@ -810,6 +774,9 @@ class ComfyUIVideoAdapter:
             if existing is not None:
                 cached_entry = (existing.provider_state or {}).get("_comfyui_entry")
                 if existing.service == "comfyui" and isinstance(cached_entry, dict):
+                    current = self.authorize_record(existing)
+                    if current["user_id"] != existing.authority.get("user_id"):
+                        raise PermissionError("project_access_denied")
                     _, digest, _, _ = self.normalize(
                         project_id=project_id,
                         prompt=prompt,
@@ -847,7 +814,6 @@ class ComfyUIVideoAdapter:
                 "endpoint_slug": entry["endpoint_slug"],
                 "version": entry["version"],
                 "workflow_project_id": entry["project_id"],
-                "uploaded_refs": {},
                 "_comfyui_entry": entry,
             }
             rec = self.executor.tasks.create(
@@ -874,38 +840,7 @@ class ComfyUIVideoAdapter:
         state = dict(rec.provider_state or {})
         actor = self._resolve_actor(rec.project_id, saved_authority=rec.authority)
         studio_project_id = self._effective_comfy_project_id(rec, state)
-        entry = state.get("_comfyui_entry") or {}
-        spec = entry.get("spec") or {}
-        exposed_types = {
-            str(s.get("name")): str(s.get("param_type") or s.get("type") or "")
-            for s in (spec.get("exposed_inputs") or [])
-            if isinstance(s, dict) and s.get("name")
-        }
-        uploaded_refs: dict[str, str] = dict(state.get("uploaded_refs") or {})
-        invoke_params: dict[str, Any] = {}
-        try:
-            for key, val in (rec.request.get("workflow_params") or {}).items():
-                if exposed_types.get(key) in {"artifact_image", "artifact_mask", "artifact_video"} and isinstance(val, str):
-                    if val not in uploaded_refs:
-                        uploaded_refs[val] = self._upload_local_artifact_to_studio(
-                            local_artifact_id=val,
-                            local_project_id=rec.project_id,
-                            studio_project_id=studio_project_id,
-                            actor=actor,
-                        )
-                        state["uploaded_refs"] = dict(uploaded_refs)
-                        rec = self.executor.tasks.update(rec, provider_state=state)
-                    invoke_params[key] = uploaded_refs[val]
-                else:
-                    invoke_params[key] = val
-        except ChannelError as exc:
-            return self.executor.tasks.update(
-                rec,
-                status="failed",
-                runtime_stage="failed",
-                error={"code": exc.code, "message": str(exc)},
-                provider_state=state,
-            )
+        invoke_params = self._invoke_params(rec, actor)
 
         already_dispatched = bool(state.get("invoke_dispatched"))
 
@@ -1344,10 +1279,7 @@ class ComfyUIVideoAdapter:
                             "idempotency_key": f"vid-{rec.video_task_id}",
                             "endpoint_slug": state["endpoint_slug"],
                             "version": state["version"],
-                            "params": {
-                                k: state.get("uploaded_refs", {}).get(v, v)
-                                for k, v in (rec.request.get("workflow_params") or {}).items()
-                            },
+                            "params": self._invoke_params(rec, actor),
                         },
                         actor=actor,
                         timeout=20.0,

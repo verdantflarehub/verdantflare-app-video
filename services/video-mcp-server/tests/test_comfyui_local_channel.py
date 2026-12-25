@@ -167,6 +167,10 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                         ]
                     },
                 )
+            if path == "/v2/artifacts/media/resolve":
+                self.assertEqual(req.headers["X-Project-Id"], PROJ_A)
+                self.assertEqual(json.loads(req.content), {"project_id": PROJ_A, "artifact_id": self.media_id})
+                return httpx.Response(self.resolve_status, json=self.version)
             if path == "/v2/artifacts/uploads" and req.method == "POST":
                 return httpx.Response(201, json={"upload_id": "upl-001"})
             if path == "/v2/artifacts/uploads/upl-001/content" and req.method == "PUT":
@@ -260,6 +264,11 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
 
         buf = io.BytesIO()
         Image.new("RGB", (64, 36), "navy").save(buf, "PNG")
+        self.media_id = "vfa1_" + STUDIO_IN_ART
+        self.resolve_status = 200
+        self.version = dict(store_id=INSTANCE_ID, artifact_id=REMOTE_TASK_ID, version_id=STUDIO_IN_ART,
+                            organization_id=ORG_A, source={"project_id": PROJ_A}, mime="image/png",
+                            size=len(buf.getvalue()), sha256=hashlib.sha256(buf.getvalue()).hexdigest())
         self.ref_image = self.executor.artifacts.create_from_chunks(
             project_id=PROJ_A,
             operation="video.import",
@@ -267,6 +276,51 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
             media_type="image/png",
             chunks=(buf.getvalue(),),
         )
+
+    def test_only_committed_station_bindings_can_replace_fixed_ids(self):
+        provider = self.executor.comfyui
+        actor = dict(organization_id=ORG_A, user_id=USER_A, caller_verified="true")
+        resolve = lambda value: provider._resolve_media(PROJ_A, actor, value, "image/")
+        for bad in (self.ref_image.artifact_id, STUDIO_IN_ART, self.media_id + " ", "vfa1_invalid"):
+            with self.assertRaises(ValueError):
+                resolve(bad)
+        store = self.executor.imports
+        ref = {k: self.version[k] for k in ("store_id", "artifact_id", "version_id")}
+        prepared = store.prepare(project_id=PROJ_A, idempotency_key="station", filename="test.png",
+                                 size=self.version["size"], sha256=self.version["sha256"], purpose="frame",
+                                 source_content_ref=ref, station_id=self.media_id)
+        saved = store.commit_image(PROJ_A, prepared["import_id"], self.executor.artifacts.content_path(self.ref_image),
+                                   {"type": "image"})
+        local = saved["artifact"]["artifact_id"]
+        with mock.patch.object(self.executor.artifacts, "get", side_effect=AssertionError("cache read")):
+            self.assertEqual(resolve(local), self.media_id)
+            with self.assertRaises(ValueError):
+                provider._resolve_media(ORG_B, actor, local, "image/")
+            for key, value in (("sha256", "0" * 64), ("size", 123), ("artifact_id", ORG_B),
+                               ("source", {"project_id": ORG_B}), ("organization_id", ORG_B)):
+                with mock.patch.dict(self.version, {key: value}), self.assertRaises(ValueError):
+                    resolve(local)
+        self.assertEqual(self.upload_commits, [])
+
+    def test_fixed_mask_video_and_revocation(self):
+        provider = self.executor.comfyui
+        actor = dict(organization_id=ORG_A, user_id=USER_A, caller_verified="true")
+
+        def bind(kind):
+            return provider._validate_and_map_inputs(
+                project_id=PROJ_A, actor=actor, prompt="test", duration_seconds=5, aspect_ratio=None,
+                references={}, workflow_params={"media": self.media_id},
+                spec={"exposed_inputs": [dict(name="media", param_type=kind, required=True)]})[0]
+
+        self.assertEqual(bind("artifact_mask"), {"media": self.media_id})
+        with self.assertRaises(ValueError):
+            bind("artifact_video")
+        self.version["mime"] = "video/mp4"
+        self.assertEqual(bind("artifact_video"), {"media": self.media_id})
+        self.resolve_status = 403
+        with self.assertRaises(PermissionError):
+            bind("artifact_video")
+        self.assertEqual(self.upload_commits, [])
 
     def test_origin_allowlist_enforces_internal_cluster_boundary(self) -> None:
         self.assertTrue(
@@ -326,7 +380,7 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                 model="comfyui:wan-i2v-local@1.0.0",
                 route="local",
                 prompt="A lantern drifting across dusk water",
-                references={"images": [{"artifact_id": self.ref_image.artifact_id, "purpose": "first_frame"}]},
+                references={"images": [{"artifact_id": self.media_id, "purpose": "first_frame"}]},
                 workflow_params={"steps": 28, "motion_bucket": "dynamic"},
             ).structured_content
             self.assertEqual(pre["status"], "validated")
@@ -338,12 +392,12 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                 model="comfyui:wan-i2v-local@1.0.0",
                 route="local",
                 prompt="A lantern drifting across dusk water",
-                references={"images": [{"artifact_id": self.ref_image.artifact_id, "purpose": "first_frame"}]},
+                references={"images": [{"artifact_id": self.media_id, "purpose": "first_frame"}]},
                 workflow_params={"steps": 28, "motion_bucket": "dynamic"},
             ).structured_content
             task_id = created["video_task_id"]
-            self.assertEqual(len(self.upload_commits), 1)
-            self.assertEqual(self.invoke_calls[0]["params"]["first_frame"], STUDIO_IN_ART)
+            self.assertEqual(len(self.upload_commits), 0)
+            self.assertEqual(self.invoke_calls[0]["params"]["first_frame"], self.media_id)
             self.assertEqual(self.invoke_calls[0]["params"]["steps"], 28)
 
             # Idempotent replay returns same task without re-invoking
@@ -353,7 +407,7 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                 model="comfyui:wan-i2v-local@1.0.0",
                 route="local",
                 prompt="A lantern drifting across dusk water",
-                references={"images": [{"artifact_id": self.ref_image.artifact_id, "purpose": "first_frame"}]},
+                references={"images": [{"artifact_id": self.media_id, "purpose": "first_frame"}]},
                 workflow_params={"steps": 28, "motion_bucket": "dynamic"},
             ).structured_content
             self.assertEqual(replayed["video_task_id"], task_id)
@@ -371,7 +425,7 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                     prompt="New submission after archive",
                     duration_seconds=5,
                     aspect_ratio="16:9",
-                    references={"images": [{"artifact_id": self.ref_image.artifact_id, "purpose": "first_frame"}]},
+                    references={"images": [{"artifact_id": self.media_id, "purpose": "first_frame"}]},
                 )
             self.assertEqual(ctx.exception.code, "channel_unavailable")
 
@@ -412,7 +466,7 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                         model="comfyui:wan-i2v-local@1.0.0",
                         route="comfyui",
                         prompt="Valid prompt",
-                        references={"images": [{"artifact_id": self.ref_image.artifact_id, "purpose": "first_frame"}]},
+                        references={"images": [{"artifact_id": self.media_id, "purpose": "first_frame"}]},
                         workflow_params=bad_params,
                     ).model_dump(by_alias=True)
                     self.assertTrue(err_res["isError"])
@@ -424,7 +478,7 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                 model="comfyui:wan-i2v-local@1.0.0",
                 route="comfyui",
                 prompt="Cancelable task",
-                references={"images": [{"artifact_id": self.ref_image.artifact_id, "purpose": "first_frame"}]},
+                references={"images": [{"artifact_id": self.media_id, "purpose": "first_frame"}]},
             ).structured_content
             with self.assertRaises(TaskConflict):
                 self.executor.generate(
@@ -435,7 +489,7 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                     prompt="Mutated prompt",
                     duration_seconds=5,
                     aspect_ratio="16:9",
-                    references={"images": [{"artifact_id": self.ref_image.artifact_id, "purpose": "first_frame"}]},
+                    references={"images": [{"artifact_id": self.media_id, "purpose": "first_frame"}]},
                 )
 
             cancelled = server.video_cancel(video_task_id=created["video_task_id"]).structured_content
@@ -474,7 +528,7 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                 model="comfyui:wan-i2v-local@1.0.0",
                 route="comfyui",
                 prompt="Auth check task",
-                references={"images": [{"artifact_id": self.ref_image.artifact_id, "purpose": "first_frame"}]},
+                references={"images": [{"artifact_id": self.media_id, "purpose": "first_frame"}]},
             ).structured_content
             task_id = created["video_task_id"]
         finally:
@@ -547,21 +601,31 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                 model="comfyui:wan-i2v-local@1.0.0",
                 route="comfyui",
                 prompt="Recover and unconfirmed cancel",
-                references={"images": [{"artifact_id": self.ref_image.artifact_id, "purpose": "first_frame"}]},
+                references={"images": [{"artifact_id": self.media_id, "purpose": "first_frame"}]},
             ).structured_content
             task_id = created["video_task_id"]
-            self.assertEqual(len(self.upload_commits), 1)
+            self.assertEqual(len(self.upload_commits), 0)
             self.assertEqual(len(self.invoke_calls), 1)
 
             # 1. Simulate crash in 'prepared' before runtime_task_id was saved -> status() replays _submit without re-uploading!
             rec = self.executor.tasks.get(task_id)
             pstate = dict(rec.provider_state or {})
+            pstate["uploaded_refs"] = {self.media_id: STUDIO_OUT_ART}
             pstate["invoke_dispatched"] = False
             rec = self.executor.tasks.update(rec, runtime_task_id="", status="queued", runtime_stage="prepared", provider_state=pstate)
+            with mock.patch("app.providers.comfyui.authorize", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    self.executor.comfyui._submit(rec)
+            self.resolve_status = 403
+            with self.assertRaises(PermissionError):
+                self.executor.comfyui._submit(rec)
+            self.assertEqual(len(self.invoke_calls), 1)
+            self.resolve_status = 200
             st_recovered = server.video_status(video_task_id=task_id).structured_content
             self.assertIn(st_recovered["status"], {"queued", "running"})
-            self.assertEqual(len(self.upload_commits), 1)
+            self.assertEqual(len(self.upload_commits), 0)
             self.assertEqual(len(self.invoke_calls), 2)
+            self.assertEqual(self.invoke_calls[-1]["params"]["first_frame"], self.media_id)
 
             # 2. Simulate timeout during api.invoke (invoke_dispatched=True, runtime_task_id="")
             #    followed by 409 OPERATION_IN_PROGRESS on replay (R2-H02) + remote reconciling on cancel

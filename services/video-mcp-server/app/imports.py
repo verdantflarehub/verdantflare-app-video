@@ -60,6 +60,16 @@ class ImportStore:
         finally:
             db.close()
 
+    def managed_binding(self, project_id, artifact_id):
+        """Only committed server-verified imports can substitute for a fixed ID."""
+        with self._transaction(write=False) as db:
+            row = db.execute("SELECT metadata FROM imports WHERE project=? AND artifact_id=? "
+                             "AND status='committed'", (project_id, artifact_id)).fetchone()
+        meta = json.loads(row["metadata"]) if row else {}
+        if not _managed(meta) or not meta.get("source_content_ref"):
+            raise ValueError("invalid_reference")
+        return meta
+
     def _read(self, db, project_id, import_id):
         project_id = require_project_id(project_id)
         if not isinstance(import_id, str) or not IMPORT_ID.fullmatch(import_id):
