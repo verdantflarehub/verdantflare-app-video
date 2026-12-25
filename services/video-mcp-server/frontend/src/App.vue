@@ -35,7 +35,7 @@ type VideoOrder = {
   generation: string; collection: string; integrity: string; validation: string; delivery: string
   measured: {width?: number; height?: number; ratio_error_px?: number; ratio_tolerance_px?: number; sha256?: string}
   expected: {width_at_measured_height?: number; aspect_ratio?: string; resolution?: string}
-  quoted_credits?: number; charged_credits?: number; refunded_credits?: number; price_ceiling?: number; budget_limit?: number
+  quoted_credits?: number; charged_credits?: number; refunded_credits?: number
   events: {kind: string; at: string; rule?: string; validation?: string}[]
 }
 type Task = {
@@ -1178,7 +1178,7 @@ onBeforeUnmount(() => {
                   <span v-if="detailTask.order.expected.width_at_measured_height">（按实测高度应宽 {{ detailTask.order.expected.width_at_measured_height }} px）</span>
                   · 实测 {{ detailTask.order.measured.width ?? '—' }} × {{ detailTask.order.measured.height ?? '—' }}
                   · 宽度偏差 {{ detailTask.order.measured.ratio_error_px ?? '未知' }} px · 容差 {{ detailTask.order.measured.ratio_tolerance_px ?? (detailTask.service==='higgsfield' && detailTask.model!=='grok_video_v15_lite' ? 2 : '未知') }} px</p>
-                <p class="order-credits">积分 · 报价 {{ detailTask.order.quoted_credits ?? '未知' }} · 上限 {{ detailTask.order.price_ceiling ?? detailTask.order.budget_limit ?? '未知' }} · 实扣 {{ detailTask.order.charged_credits ?? '未知' }} · 退款 {{ detailTask.order.refunded_credits ?? '未知' }}</p>
+                <p class="order-credits">积分 · 报价 {{ detailTask.order.quoted_credits ?? '未知' }} · 实扣 {{ detailTask.order.charged_credits ?? '未知' }} · 退款 {{ detailTask.order.refunded_credits ?? '未知' }}</p>
                 <details v-if="detailTask.order.events.length"><summary>阶段与验收历史</summary>
                   <p v-for="(e,i) in detailTask.order.events" :key="i">{{ date(e.at) }} · {{ e.rule || e.kind }} {{ e.validation ? orderStage(e.validation) : '' }}</p>
                 </details>

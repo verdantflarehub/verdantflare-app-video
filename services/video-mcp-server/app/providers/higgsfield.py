@@ -256,6 +256,8 @@ class HiggsfieldAdapter(MembershipAccess):
         check_response(response, "higgsfield", accepted=False)
         data = response.json()
         value = data.get("credits")
+        if "credits" in data and value is None:
+            return data
         import math
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError("invalid_cost")

@@ -101,8 +101,7 @@ def snapshot(record):
                 delivery=delivery, content_ref=ref, events=record.order_events,
                 **({"estimate_usd": state.get("estimate_usd"), "rate_version": state.get("rate_version")}
                    if record.service == "apimart" else {}),
-                quoted_credits=state.get("quoted_credits"), price_ceiling=record.request.get("price_ceiling"),
-                budget_limit=state.get("budget_limit", record.request.get("budget_limit")),
+                quoted_credits=state.get("quoted_credits"),
                 settlement={k: v for k, v in settlement.items()
                             if k in {"amount", "source", "unit"}},
                 charged_credits=facts.get("charged_credits"), refunded_credits=facts.get("refunded_credits"),

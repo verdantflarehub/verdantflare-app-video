@@ -79,7 +79,8 @@ def price(executor, actor, route, args, basis):
     if route == "higgsfield":
         if not adapter.enabled or not adapter.configured() or request.get("sources"):
             return None
-        return adapter.quote(request).get("credits")
+        adapter.authorize_member(actor)
+        return adapter.quote(dict(request, prompt="budget")).get("credits")
     if route == "grok":
         return adapter.budget(request)
     # Omni prices video output by duration and resolution. Text charges remain unknown.
