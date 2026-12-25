@@ -53,3 +53,25 @@ def test_free_and_rejections():
     assert query("video.generate")["error"]["code"] == "invalid_argument"
     with patch.object(server, "authorize", side_effect=ValueError("private")):
         assert query("video.create", project_id="p", prompt="secret") == {"error": {"code": "project_access_denied"}}
+
+
+def test_shared_channel_rates():
+    executor = Mock()
+    executor.google.normalize.return_value = (dict(prompt="secret"), "digest")
+    executor.grok.normalize.return_value = (dict(model="grok-imagine-video"), "digest")
+    executor.grok.budget.return_value = dict(unit="USD", amount=None, reason="rate_unknown")
+    with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}):
+        args = dict(prompt="secret", project_id="p", duration_seconds=5)
+        assert query("video.create", route="grok", **args)["reason"] == "rate_unknown"
+        executor.grok.preflight.assert_not_called()
+        price = dict(unit="USD", complete=False, amount=None, known_amount="0.051")
+        executor.google.preflight.return_value = dict(quote=price)
+        result = query("video.create", route="google", **args)
+        assert result["status"] == "partial"
+        assert [item["amount"] for item in result["items"]] == ["0.051", None]
+        assert "secret" not in str(executor.google.preflight.call_args)
+        price.update(reason_code="price_table_expired")
+        result = query("video.create", route="google", **args)
+        assert result["status"] == "unknown" and result["reason"] == "price_table_expired"
+        assert result["items"][0]["amount"] is None
+        executor.generate.assert_not_called()

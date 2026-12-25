@@ -152,6 +152,17 @@ class GrokVideoAdapter:
         from ..delivery import authorize
         return authorize(self.executor.client, project_id)
 
+    def budget(self, request):
+        if not self.channel_mode or not self.configured():
+            return {}
+        actor = self._resolve_actor(request["project_id"])
+        response = self.executor.client.post(self.channel_url + "/v1/budget",
+            headers={"Authorization": "Bearer " + self.channel_token,
+                     "X-Organization-Id": actor["organization_id"], "X-Caller-Id": "video-mcp"},
+            json={"model_id": request["model"], "capability": "video"}, timeout=3)
+        check_response(response, "grok", accepted=False)
+        return response.json()
+
     def preflight(self, request, channel_account_id=None):
         actor = self._resolve_actor(request['project_id'])
         if not self.channel_mode:

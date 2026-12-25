@@ -78,8 +78,10 @@ def price(executor, actor, route, args, basis):
         if not adapter.enabled or not adapter.configured() or request.get("sources"):
             return None
         return adapter.quote(request).get("credits")
-    quote = adapter.preflight(request, channel_account_id=args.get("channel_account_id")).get("quote") or {}
-    return quote.get("amount") if quote.get("unit") == "USD" else None
+    if route == "grok":
+        return adapter.budget(request)
+    # Omni prices video output by duration and resolution. Text charges remain unknown.
+    return adapter.preflight(dict(request, prompt="budget"), channel_account_id=args.get("channel_account_id")).get("quote")
 
 
 def estimate(executor, authorize, tool, args, schema):
@@ -132,7 +134,23 @@ def estimate(executor, authorize, tool, args, schema):
     item = dict(source=route, unit=UNITS.get(route), amount=None)
     result["items"] = [item]
     try:
-        item["amount"] = decimal_amount(price(executor, actor, route, args, basis))
+        quote = price(executor, actor, route, args, basis)
+        if route in {"google", "grok"}:
+            if not isinstance(quote, dict) or quote.get("unit") != "USD":
+                return result
+            reason = quote.get("reason_code") or quote.get("reason")
+            if reason in ("price_table_expired", "price_unknown", "rate_unknown"):
+                result["reason"] = reason
+                return result
+            if route == "google" and quote.get("complete") is False:
+                subtotal = decimal_amount(quote.get("known_amount"))
+                if subtotal is not None:
+                    item.update(source="google.video_output", amount=subtotal)
+                    result["items"].append(dict(source="google.other_tokens", unit="USD", amount=None))
+                    result.update(status="partial", reason="token_usage_unknown")
+                return result
+            quote = quote.get("amount")
+        item["amount"] = decimal_amount(quote)
     except ChannelError as exc:
         if exc.code in {"project_access_denied", "authorization_required", "forbidden"}:
             return {"error": {"code": exc.code}}
