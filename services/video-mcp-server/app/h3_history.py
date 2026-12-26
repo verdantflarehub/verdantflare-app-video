@@ -8,6 +8,7 @@ import httpx
 
 from . import operator_forward as op, motion_fixed
 from .delivery import CALLER, ExecutionError, project_head
+from .imports import UUID7
 from .tasks import TaskRecord, TaskNotFound
 
 _ID = re.compile(r"vec-[0-9]{14}-[0-9]{4,}")
@@ -213,6 +214,24 @@ def output_owner(artifact, *, read_client):
     rows = records(artifact.project_id, read_client=read_client, output_id=artifact.artifact_id)
     matches = [row for row in rows if row.artifact_id == artifact.artifact_id and row.status == "succeeded"]
     return matches[0] if len(matches) == 1 else None
+
+
+def processing_result(record):
+    state = record.provider_state or {}
+    return ("fixed_inputs" in state or "motion_inputs" in state) and any(
+        pattern.fullmatch(record.video_task_id) for pattern in (_ID, LIP_ID, motion_fixed.ID, motion_fixed.SWAP_ID))
+
+
+def dashboard_ready(record):
+    if not processing_result(record):
+        return True
+    state = record.provider_state
+    ids = [state.get("fixed_media_id")]
+    if "motion_inputs" in state:
+        ids.append(state.get("comparison_fixed"))
+    return bool(state.get("archive_on_result") and not state.get("archive_pending")
+                and all(isinstance(v, str) and v.startswith("vfa1_") and UUID7.fullmatch(v[5:]) for v in ids)
+                and len(set(ids)) == len(ids))
 
 
 def get(store, task_id, *, read_client=None, processing=False):

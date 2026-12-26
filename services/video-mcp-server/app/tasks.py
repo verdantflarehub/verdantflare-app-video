@@ -354,6 +354,8 @@ class TaskStore:
         media = record.media or {}
         provider_state = record.provider_state or {}
         content_ref = provider_state.get("content_ref") if isinstance(provider_state.get("content_ref"), dict) else {}
+        fixed_media = provider_state.get("fixed_media_id")
+        fixed_version = fixed_media[5:] if isinstance(fixed_media, str) and fixed_media.startswith("vfa1_") else None
         collection = record.collection or {}
         col_artifacts = collection.get("artifacts") if isinstance(collection.get("artifacts"), dict) else {}
 
@@ -361,6 +363,8 @@ class TaskStore:
             delivery.get("final_artifact_id"),
             delivery.get("regenerate_2k_artifact_id"),
             record.artifact_id,
+            fixed_media if fixed_version else None,
+            fixed_version,
             content_ref.get("version_id") if isinstance(content_ref, dict) else None,
             content_ref.get("artifact_id") if isinstance(content_ref, dict) else None,
             delivery.get("preview_artifact_id"),

@@ -339,10 +339,9 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="gen
         digests = {"vfa1_" + v["version_id"]: v["sha256"] for v in versions}
         if any(digests.get(fixed) != state[role + "_sha256"] for role, fixed in state["fixed_inputs"].items()):
             raise ValueError("film_source_mismatch")
-        if stage in ("lipsync", "sr", "sr_preview"):
-            from .lipsync_fixed import check_ratings
-            from .server import _active_ratings
-            check_ratings(_active_ratings(), versions)
+        from .lipsync_fixed import check_ratings
+        from .server import _active_ratings
+        check_ratings(_active_ratings(), versions)
     fixed = state.get("fixed_media_id")
     if fixed:
         # A completed operator receipt survives the loss of the entire local cache.

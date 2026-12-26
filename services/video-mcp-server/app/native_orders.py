@@ -180,7 +180,10 @@ def fixed_result(executor, record):
 
 
 def station_shot(record):
+    from .h3_history import processing_result
     state = record.provider_state or {}
+    if processing_result(record):
+        return True
     if record.service == "comfyui":
         # Even a missing or invalid receipt cannot make a local copy public.
         return True

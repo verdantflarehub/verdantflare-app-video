@@ -89,11 +89,24 @@ def get(store, task_id, *, read_client):
     return rows[0]
 
 
+def read_task(store, task_id, *, read_client):
+    if task_id.startswith("tela-"):
+        return get(store, task_id, read_client=read_client)
+    record = h3_history.get(store, task_id, read_client=read_client, processing=True)
+    if not h3_history.dashboard_ready(record):
+        raise TaskNotFound("not_found")
+    return record
+
+
 def merge(local, project="", *, read_client, search=""):
     records = h3_history.merge(local, project, best_effort=True, read_client=read_client)
     try:
         # Exact IDs and scoped views also work against older Tela releases.
         exact = str(search or "").strip().lower()
+        if (exact.startswith(("vec-", "vls-", "hcs-", "hmt-"))
+                and not any(r.video_task_id == exact for r in records)):
+            rows = h3_history.records(project, task_id=exact, read_client=read_client, processing=True)
+            records = [*records, *(r for r in rows if h3_history.processing_result(r) and h3_history.dashboard_ready(r))]
         remote = _read(project, exact if _ID.fullmatch(exact) else "")
     except RuntimeError:
         # A stopped operator must not hide other providers' tasks.

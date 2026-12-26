@@ -52,7 +52,17 @@ test('order playback requires the fixed task version and a verified dashboard do
   await assert.rejects(readOrderFilm(task),/校验/)
   body='tiny'
   await assert.rejects(readOrderFilm(task),/长度/)
+  const videoHost=globalThis.$wujie
   globalThis.$wujie=undefined
   await assert.rejects(readOrderFilm(task),/权限/)
   assert.equal(reads,9)
+  globalThis.$wujie = videoHost
+  body='movie'
+  for (const prefix of ['vls','hcs','hmt']) {
+    task.video_task_id=prefix+'-20261226000000-0001'
+    assert.equal(await (await readOrderFilm(task)).text(),'movie')
+    await assert.rejects(readOrderFilm(task,'original'),/权限/)
+    await assert.rejects(readOrderFilm(task,'corrected'),/权限/)
+  }
+  assert.equal(reads,12)
 })

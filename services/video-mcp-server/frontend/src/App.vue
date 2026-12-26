@@ -249,7 +249,7 @@ const videoCapabilityCatalog = [
 const labels: Record<string, string> = { queued: '排队中', running: '渲染中', succeeded: '已完成', failed: '失败', cancelled: '已取消' }
 const canRemoveTask = (task: Task) => !operatorTask(task.video_task_id) ||
   (task.service === 'tela' && task.video_task_id.startsWith('tela-') && task.status === 'failed')
-const operatorTask = (id: string) => id.startsWith('vec-') || id.startsWith('tela-')
+const operatorTask = (id: string) => /^(vec|vls|hcs|hmt|tela)-/.test(id)
 const generation = new Set(['tela', 'h3', 'h3-sol', 'h3-vdn', 'h3-fasth3', 'h3-singularity', 'regenerate_2k', 'character_swap', 'lipsync', 'world_reconstruct', 'fal', 'grok', 'google', 'google-flow', 'higgsfield', 'apimart', 'jimeng'])
 const localProcessing = new Set(['h3-latent-upscale', 'sr', 'interpolate', 'depth', 'world_reconstruct'])
 const operations: Record<string, string> = { h3: '视频生成', 'h3-sol': '视频生成', 'h3-vdn': '视频生成', 'h3-fasth3': '视频生成', 'h3-singularity': '视频生成', regenerate_2k: '2K 潜空间重生成', character_swap: '视频角色替换', lipsync: '视频口型同步', world_reconstruct: '3D 场景重建（WorldMirror 2.0）', fal: '视频生成', apimart: '视频生成', jimeng: '视频生成', 'h3-latent-upscale': 'H3 潜空间超分', sr: '视频超分', interpolate: '视频补帧', depth: '深度视频' }

@@ -482,7 +482,8 @@ def public_task(record, store=None, ratings_store=None, catalog=None, *, naming=
         naming = titles.project(store, record) if store is not None else {'title': titles.fallback(record), 'title_source': 'fallback', 'title_revision': 0, 'title_updated_at': None}
     if ui_fields is None:
         ui_fields = store.record_ui_fields(record, ratings_store, can_write=True) if store is not None else {"content_rating": "unrated", "can_clear_rating": False, "can_mark_rating": True}
-    if _shared_result(record) and (record.authority or {}).get("user_id") != (CALLER.get() or {}).get("user_id"):
+    processing = h3_history.processing_result(record)
+    if processing or (_shared_result(record) and (record.authority or {}).get("user_id") != (CALLER.get() or {}).get("user_id")):
         ui_fields = {"content_rating": ui_fields.get("content_rating"), "can_clear_rating": False, "can_mark_rating": False}
     sanitized_delivery = (
         {k: v for k, v in record.delivery.items() if not str(k).startswith("_")}
@@ -490,6 +491,9 @@ def public_task(record, store=None, ratings_store=None, catalog=None, *, naming=
         else None
     )
     media = record.media
+    if processing and media:
+        media = {k: media[k] for k in ("width", "height", "frames", "duration_seconds", "fps", "sha256", "size")
+                 if type(media.get(k)) in (int, float, str)}
     if record.service in ("sr", "h3-latent-upscale") and station_shot(record) and media:
         media = {k: v for k, v in media.items() if k != "preview_artifact_id"}
     if isinstance(sanitized_delivery, dict) and sanitized_delivery.get("status") == "succeeded":
@@ -504,13 +508,13 @@ def public_task(record, store=None, ratings_store=None, catalog=None, *, naming=
     gpu_queue = public_gpu_queue(record)
     admission_reconciliation = public_admission_reconciliation(record)
     swap_fields = {}
-    if record.service == "lipsync":
+    if record.service == "lipsync" and not processing:
         swap_fields = {key: record.request.get(key) for key in (
             "source_video_artifact_id", "source_video_sha256", "audio_artifact_id", "audio_sha256")}
         for key, default in (("inference_steps", 20), ("guidance_scale", 1.5),
                              ("seed", 1247), ("audio_mix_mode", "driver_wav")):
             swap_fields[key] = record.request.get(key, default)
-    if record.service == "character_swap":
+    if record.service == "character_swap" and not processing:
         swap_fields = {key: record.request.get(key) for key in (
             "source_artifact_id", "source_sha256", "character_image_artifact_id", "character_image_sha256")}
         for key, default in (("character_lora_version", "v1.5"), ("lora_strength", 1.0),
@@ -717,6 +721,11 @@ class Dashboard:
             if CALLER.get() is not None and (caller_org or os.getenv("VIDEO_PROJECT_SERVICE_URL", "").strip()):
                 self.executor.comfyui.authorize_record(record, require_write=require_write)
             return
+        if h3_history.processing_result(record):
+            if require_write:
+                raise PermissionError("operator_result_read_only")
+            delivery_authorize(self.executor.client, record.project_id, require_write=False)
+            return
         if uses_order_film(record) and not record.video_task_id.startswith(("vec-", "tela-")):
             check_actor(self.executor, record, write=require_write)
             if record.service == "fal":
@@ -766,6 +775,10 @@ class Dashboard:
             if record.service in {"higgsfield", "google-flow"}:
                 org_id = (record.authority or {}).get("organization_id") if isinstance(record.authority, dict) else rec_org or None
                 key = (record.service, record.project_id, org_id)
+                auth_groups.setdefault(key, record)
+                record_keys.append((record, key))
+            elif h3_history.processing_result(record):
+                key = ("operator_result", record.project_id, caller_org, caller_user)
                 auth_groups.setdefault(key, record)
                 record_keys.append((record, key))
             elif record.service != "comfyui" and uses_order_film(record) and not record.video_task_id.startswith(("vec-", "tela-")):
@@ -1253,7 +1266,7 @@ class Dashboard:
     def detail(self, task_id, request=None):
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers) if request is not None else False
-        record = tela_history.get(tasks_store, task_id, read_client=self.executor.client)
+        record = tela_history.read_task(tasks_store, task_id, read_client=self.executor.client)
         if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)
@@ -1262,18 +1275,18 @@ class Dashboard:
         if order_payload is not None:
             value["order"] = order_payload
         value["task_id"] = record.video_task_id
-        if not _shared_result(record):
+        if not _shared_result(record) and not h3_history.processing_result(record):
             value.update(tasks_store.record_ui_fields(record, ratings_store, can_write=True))
         value["runtime_version"] = record.runtime_version or self.executor.runtime_version
         value["references"] = []
         references = record.request.get("references") or {}
-        if record.service == "lipsync":
+        if record.service == "lipsync" and not h3_history.processing_result(record):
             references = {
                 "videos": [{"artifact_id": record.request["source_video_artifact_id"], "purpose": "源视频"}],
                 "audios": [{"artifact_id": record.request["audio_artifact_id"], "purpose": "驱动干声 WAV"}],
             }
             value["reference_limits"] = {"images": 0, "videos": 1, "audios": 1}
-        if record.service == "character_swap":
+        if record.service == "character_swap" and not h3_history.processing_result(record):
             references = {"images": [{"artifact_id": record.request["character_image_artifact_id"],
                                       "purpose": "目标角色参考图 <Picture 1>"}],
                           "videos": [{"artifact_id": record.request["source_artifact_id"],
@@ -1327,7 +1340,7 @@ class Dashboard:
     ) -> tuple[Path | None, str, dict[str, str], JSONResponse | None]:
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers) if request is not None else False
-        record = tela_history.get(tasks_store, task_id, read_client=self.executor.client)
+        record = tela_history.read_task(tasks_store, task_id, read_client=self.executor.client)
         if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)
@@ -1486,7 +1499,7 @@ class Dashboard:
     def video_chunk_json(self, task_id: str, chunk_index: int, request: Request) -> JSONResponse:
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers)
-        record = tela_history.get(tasks_store, task_id, read_client=self.executor.client)
+        record = tela_history.read_task(tasks_store, task_id, read_client=self.executor.client)
         if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)
@@ -1919,7 +1932,7 @@ class Dashboard:
                 value = dashboard_order(value)
             elif action.endswith(("/content", "/receipt")):
                 tasks_store, _, ratings_store = self._stores(request)
-                record = await run_in_threadpool(tela_history.get, tasks_store, request.path_params["task_id"],
+                record = await run_in_threadpool(tela_history.read_task, tasks_store, request.path_params["task_id"],
                                                  read_client=self.executor.client)
                 include_nsfw = include_nsfw_from_headers(request.headers)
                 if (not uses_order_film(record) or
