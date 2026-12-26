@@ -508,6 +508,163 @@ class ImageImportTest(unittest.TestCase):
         self.assertTrue(all(images == published[0] for images in published))
         self.assertEqual(self.calls.count("content"), 1)
 
+    def test_fixed_frames_to_archived_result_with_lost_replies(self):
+        import asyncio
+        import subprocess
+        from app import film_archive
+        from app.artifact_output import uuid7
+        from app.frame_inputs import MODE
+
+        output = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "color=blue:s=1280x720:d=4:r=24", "-c:v", "libx264", "-threads", "1",
+            "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"])
+        digest = hashlib.sha256(output).hexdigest()
+        inputs, frames = {}, []
+        for color, role in (("red", "first_frame"), ("blue", "last_frame")):
+            buf = io.BytesIO()
+            Image.new("RGB", (1280, 720), color).save(buf, "PNG")
+            raw = buf.getvalue()
+            version = dict(self.version, artifact_id=uuid7(), version_id=uuid7(), size=len(raw),
+                           sha256=hashlib.sha256(raw).hexdigest())
+            fixed = "vfa1_" + version["version_id"]
+            inputs[fixed] = (version, raw)
+            frames.append(dict(artifact_id=fixed, purpose=role))
+
+        submissions, downloads, lookups = [], [], []
+        reads, writes, puts, commits = [], [], [], []
+        receipt = dict(call_id="jm_0123456789abcdef", accepted=1)
+
+        def gateway(req):
+            path = req.url.path
+            if path == "/health":
+                return httpx.Response(200, json=dict(status="ok", authorized=True))
+            if path == "/v1/calls" and req.method == "POST":
+                submissions.append(json.loads(req.content))
+                raise httpx.ReadTimeout("accepted but reply lost", request=req)
+            if path == "/v1/calls/by-idempotency/fixed-pair":
+                lookups.append(path)
+                return httpx.Response(200, json=dict(receipt, state="accepted"))
+            if path == "/v1/calls/" + receipt["call_id"]:
+                return httpx.Response(200, json=dict(receipt, state="succeeded", resource_id="res-1"))
+            self.assertEqual(path, "/v1/calls/" + receipt["call_id"] + "/result")
+            downloads.append(path)
+            return httpx.Response(200, content=output, headers={"Content-Type": "video/mp4"})
+
+        upload = dict(upload_id=uuid7(), version_id=uuid7(), artifact_id=uuid7())
+        final = dict(store_id=uuid7(), version_id=upload["version_id"], artifact_id=upload["artifact_id"],
+                     organization_id=ACTOR["organization_id"], created_by=ACTOR["user_id"],
+                     sha256=digest, size=len(output), mime="video/mp4")
+
+        def station(req):
+            path = req.url.path
+            self.assertEqual(req.headers["X-User-Id"], ACTOR["user_id"])
+            if path.endswith("/resolve"):
+                fixed = json.loads(req.content)["artifact_id"]
+                if fixed in inputs:
+                    return httpx.Response(200, json=inputs[fixed][0])
+                self.assertEqual(fixed, "vfa1_" + final["version_id"])
+                return httpx.Response(200, json=final)
+            if req.method == "GET":
+                fixed = path.split("/")[-2]
+                reads.append(fixed)
+                if fixed in inputs:
+                    return httpx.Response(200, content=inputs[fixed][1], headers={"Content-Type": "image/png"})
+                self.assertEqual(fixed, "vfa1_" + final["version_id"])
+                return httpx.Response(200, content=output, headers={"Content-Type": "video/mp4"})
+            if path.endswith("/generation-originals"):
+                meta = json.loads(req.content)["upload"]
+                writes.append(meta["write_id"])
+                final["source"] = meta["source"]
+                return httpx.Response(200, json=dict(upload, state="committed" if commits else "prepared"))
+            if req.method == "PUT":
+                self.assertEqual(req.read(), output)
+                puts.append(path)
+                return httpx.Response(204)
+            self.assertTrue(path.endswith("/commit"))
+            if not puts:
+                return httpx.Response(409, json=dict(code="CONTENT_NOT_READY"))
+            commits.append(path)
+            if len(commits) == 1:
+                raise httpx.ReadTimeout("committed but reply lost", request=req)
+            return httpx.Response(200, json=final)
+
+        send = httpx.Client.send
+        blocked = []
+
+        def guarded_send(client, request, **kwargs):
+            req = request
+            if (req.url.path.startswith(("/artifacts/", "/video/artifacts/", "/runtime-artifacts/"))
+                    or "/video-chunk/" in req.url.path or "/chunk/" in req.url.path):
+                blocked.append(req.url.path)
+                raise AssertionError("business media transfer forbidden")
+            return send(client, req, **kwargs)
+
+        async def verify_tools():
+            tools = await server.mcp.list_tools()
+            self.assertFalse(any(t.name.startswith("video.import") for t in tools))
+
+        asyncio.run(verify_tools())
+
+        def call(name, **args):
+            reply = asyncio.run(server.mcp.call_tool("video." + name, args))
+            text = reply.content[0].text
+            self.assertEqual(json.loads(text), reply.structured_content)
+            for private in ("art_", "download_path", "base64", "https://", "content_ref", "upload_id"):
+                self.assertNotIn(private, text)
+            return reply
+
+        args = dict(project_id=PROJECT, route="jimeng", model="seedance_2_6", prompt="move", mode=MODE,
+                    resolution="720p", aspect_ratio="16:9", duration_seconds=4)
+        adapter = self.executor.jimeng
+        self.station = station
+        with (httpx.Client(transport=httpx.MockTransport(gateway)) as client,
+              patch.object(adapter, "client", client), patch.object(self.executor, "require_channel"),
+              patch.object(adapter, "_resolve_endpoint", return_value=("https://jimeng.test", "test")),
+              patch.object(server, "_active_tasks", return_value=self.executor.tasks),
+              patch.object(server, "_active_artifacts", return_value=self.asset_store),
+              patch.object(server, "_is_task_nsfw", return_value=False),
+              patch.object(httpx.Client, "send", guarded_send),
+              patch.object(self.asset_store, "download_path", side_effect=AssertionError("native download forbidden")),
+              patch.object(film_archive, "_client", side_effect=image_source._client)):
+            quotes = []
+            for order in (frames, frames[::-1]):
+                preflight = call("preflight", **args, references=dict(images=order))
+                self.assertFalse(preflight.is_error, preflight.content)
+                quotes.append(preflight.structured_content)
+                self.assertEqual(quotes[-1]["reference_mapping"]["images"], frames)
+            self.assertEqual(quotes[0]["input_digest"], quotes[1]["input_digest"])
+            self.assertFalse(submissions)
+            tasks = []
+            for order in (frames[::-1], frames):
+                created = call("create", **args, references=dict(images=order), idempotency_key="fixed-pair")
+                self.assertFalse(created.is_error, created.content)
+                tasks.append(created.structured_content["task_id"])
+            task = tasks[0]
+            self.assertEqual(task, tasks[1])
+            self.assertEqual(self.executor.tasks.get(task).input_digest, quotes[0]["input_digest"])
+            self.assertEqual(len(lookups), 1)
+            sent = submissions[0]
+            self.assertEqual(sent["domain_task_id"], task)
+            self.assertEqual(sent["parameters"]["mode"], MODE)
+            self.assertEqual([(item["purpose"], base64.b64decode(item["data_base64"]))
+                              for item in sent["references"]["images"]],
+                             [(f["purpose"], inputs[f["artifact_id"]][1]) for f in frames])
+            self.assertTrue(call("result", task_id=task).is_error)
+            self.assertEqual(len(commits), 1)
+            record = self.executor.tasks.get(task)
+            path = self.asset_store.content_path(self.asset_store.get(record.artifact_id, PROJECT))
+            path.rename(path.with_suffix(".offline"))
+            for _ in range(2):
+                result = call("result", task_id=task)
+                self.assertFalse(result.is_error, result.content)
+                self.assertEqual(result.structured_content["artifact_id"], "vfa1_" + final["version_id"])
+                self.assertEqual(result.structured_content["media"]["sha256"], digest)
+            self.assertEqual(blocked, [])
+            self.assertEqual(final["source"]["run_id"], task)
+            self.assertEqual(reads, [*inputs, "vfa1_" + final["version_id"]])
+            self.assertEqual((len(submissions), len(downloads), len(puts)), (1, 1, 1))
+            self.assertEqual((len(writes), len(set(writes)), len(set(commits))), (2, 1, 1))
+
     def test_fixed_pair_preflight_and_create_reverse_order(self):
         import asyncio
         from types import SimpleNamespace
