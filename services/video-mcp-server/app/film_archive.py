@@ -169,13 +169,30 @@ def h3_receipt(store, org, project, task):
                           (org, project, task)).fetchone()
 
 
-def h3_result(executor, task, restricted, *, expected=None):
+def h3_result(executor, task, restricted, *, expected=None, pending=None):
+    from .tasks import TaskStore
+    # Operator IDs are not native task IDs. Use a separate lock namespace for both readers.
+    lock_id = "video_task_" + hashlib.sha256(task.encode()).hexdigest()[:32]
+    with TaskStore(executor.artifacts.root).task_lock(lock_id, purpose="archive"):
+        return _h3_result(executor, task, restricted, expected, pending)
+
+
+def _h3_result(executor, task, restricted, expected, pending):
     """Read previously verified results or collect only eligible new, owned single shots."""
     from . import h3_history
     record = h3_history.get(executor.tasks, task, read_client=executor.client, processing=True)
     if expected and record.service != expected:
         raise ValueError("result_not_ready")
     state = record.provider_state or {}
+    if pending is not None:
+        from .delivery import CALLER
+        caller = CALLER.get() or {}
+        if (not state.get("archive_pending") or not state.get("archive_on_result") or state.get("fixed_media_id")
+                or record.runtime_stage != "completed" or record.project_id != pending["project_id"]
+                or (record.media or {}).get("sha256") != pending["sha256"]
+                or any(not caller.get(k) or caller[k] != (record.authority or {}).get(k)
+                       for k in ("user_id", "organization_id"))):
+            raise PermissionError("archive_unavailable")
     stage = state.get("archive_stage")
     if state.get("postprocessed") and not stage:
         raise ValueError("film_result_mismatch")
@@ -248,24 +265,36 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="gen
                 admitted={"source": record.request["source_artifact_id"]})
         if len(versions) != 1 or versions[0]["sha256"] != state["source_sha256"]:
             raise ValueError("film_source_mismatch")
-    row = h3_receipt(store, *key)
-    if row is None:
-        if (not (record.provider_state or {}).get("archive_on_result")
-                or owner.get("user_id") != actor["user_id"]):
-            raise ValueError("result_not_ready")
-        if authorize(executor.client, project, require_write=True, **auth) != actor:
-            raise PermissionError("project_access_denied")
-        result = dict(task_id=task, project_id=project, output_sha256=digest, media=media,
-                      artifact_id=record.artifact_id, output_artifact_id=record.artifact_id)
-        archive(store, actor, dict(project=project, task=task, write_id=uuid7()), result, jimeng=jimeng, stage=stage)
+    fixed = state.get("fixed_media_id")
+    if fixed:
+        # A completed operator receipt survives the loss of the entire local cache.
+        if (jimeng or not state.get("archive_on_result") or state.get("archive_pending")
+                or not isinstance(fixed, str) or not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:])):
+            raise ValueError("film_result_mismatch")
+        ref = {"version_id": fixed[5:]}
+        size = media.get("size")
+    else:
         row = h3_receipt(store, *key)
-    if (not row or row["owner"] != owner.get("user_id") or row["native"] != record.artifact_id
-            or row["sha256"] != digest or media.get("size", row["size"]) != row["size"]):
+        if row is None:
+            if (not (record.provider_state or {}).get("archive_on_result")
+                    or owner.get("user_id") != actor["user_id"]):
+                raise ValueError("result_not_ready")
+            if authorize(executor.client, project, require_write=True, **auth) != actor:
+                raise PermissionError("project_access_denied")
+            result = dict(task_id=task, project_id=project, output_sha256=digest, media=media,
+                          artifact_id=record.artifact_id, output_artifact_id=record.artifact_id)
+            archive(store, actor, dict(project=project, task=task, write_id=uuid7()), result, jimeng=jimeng, stage=stage)
+            row = h3_receipt(store, *key)
+        if (not row or row["owner"] != owner.get("user_id") or row["native"] != record.artifact_id
+                or row["sha256"] != digest or media.get("size", row["size"]) != row["size"]):
+            raise ValueError("film_result_mismatch")
+        ref = {k: row[k] for k in ("store_id", "artifact_id", "version_id")}
+        if not all(UUID7.fullmatch(v) for v in ref.values()):
+            raise ValueError("film_result_mismatch")
+        fixed = "vfa1_" + ref["version_id"]
+        size = row["size"]
+    if type(size) is not int or not 0 < size <= 1 << 30:
         raise ValueError("film_result_mismatch")
-    ref = {k: row[k] for k in ("store_id", "artifact_id", "version_id")}
-    if not all(UUID7.fullmatch(v) for v in ref.values()):
-        raise ValueError("film_result_mismatch")
-    fixed = "vfa1_" + ref["version_id"]
     headers = {"Authorization": "Bearer " + os.environ["VIDEO_ARTIFACT_SERVICE_TOKEN"],
                "X-User-Id": actor["user_id"], "X-Organization-Id": key[0],
                "X-Project-Id": project, "X-Request-Id": uuid7()}
@@ -277,9 +306,11 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="gen
         response.raise_for_status()
         version = response.json()
     source = dict(kind="task_output", service_id="video", project_id=project, run_id=task)
-    expected = dict(ref, source=source, created_by=row["owner"], organization_id=key[0], sha256=digest, size=row["size"], mime="video/mp4")
-    if not isinstance(version, dict) or any(version.get(k) != v for k, v in expected.items()):
+    expected = dict(ref, source=source, created_by=owner["user_id"], organization_id=key[0], sha256=digest, size=size, mime="video/mp4")
+    if (not isinstance(version, dict) or any(version.get(k) != v for k, v in expected.items())
+            or not all(isinstance(version.get(k), str) and UUID7.fullmatch(version[k])
+                       for k in ("store_id", "artifact_id", "version_id"))):
         raise ValueError("film_result_mismatch")
     return dict(project_id=project, task_id=task, video_task_id=task, route=record.runtime_route,
                 status="succeeded", artifact_id=fixed, output_artifact_id=fixed,
-                media=dict(sha256=digest, size=row["size"], mime="video/mp4"))
+                media=dict(sha256=digest, size=size, mime="video/mp4"))

@@ -15,7 +15,7 @@ from app.artifacts import ArtifactStore
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
-@pytest.mark.parametrize("channel", ["h3", "jimeng", "2k", "rife", "2k-rife"])
+@pytest.mark.parametrize("channel", ["h3", "jimeng", "2k", "rife", "2k-rife", "auto-2k-rife"])
 def test_result_resumes_original_and_rechecks_scope(tmp_path, monkeypatch, channel):
     jimeng = channel == "jimeng"
     regen, rife = "2k" in channel, "rife" in channel
@@ -138,11 +138,43 @@ def test_result_resumes_original_and_rechecks_scope(tmp_path, monkeypatch, chann
                 old, stages[key] = stages[key], bad
                 assert read().is_error
                 stages[key] = old
-    assert not writes
-    assert read().is_error  # Commit reached Station, reply lost.
+    automatic = channel.startswith("auto-")
+    if automatic:
+        secret = "h"*48
+        monkeypatch.setenv("VIDEO_H3_ARCHIVE_TOKEN", secret)
+        monkeypatch.setenv("VIDEO_MCP_BEARER_TOKEN", "m"*48)
+        data["stage"] = "completed"
+
+        async def archive(token=secret, owner=user, **patch):
+            headers = {"Authorization": "Bearer "+token, "X-User-Id": owner, "X-Organization-Id": org}
+            body = dict(task_id=task, project_id=project, sha256=digest)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as c:
+                return await c.post("/internal/h3/archive", json={**body, **patch}, headers=headers)
+
+        assert asyncio.run(archive(token="m"*48)).status_code == 403
+        assert asyncio.run(archive()).status_code == 409  # Historical foreground-only order.
+        data["archivePending"] = True
+        for bad in [dict(owner=uuid7()), dict(project_id=uuid7()), dict(sha256="a"*64),
+                    dict(artifact_id=asset.artifact_id)]:
+            assert asyncio.run(archive(**bad)).status_code == 409
+        assert not writes
+        assert asyncio.run(archive()).status_code == 409
+    else:
+        assert not writes
+        assert read().is_error  # Commit reached Station, reply lost.
     assert len(puts) == 1
     store.content_path(asset).rename(tmp_path / "offline.mp4")
-    result = read()
+    if automatic:
+        async def concurrent():
+            return await asyncio.gather(archive(), asyncio.to_thread(read))
+        receipt, result = asyncio.run(concurrent())
+        assert receipt.status_code == 200
+        assert receipt.json() == dict(task_id=task, project_id=project, sha256=digest, artifact_id=fixed)
+        data.update(archivePending=False, fixedMediaId=fixed)
+        monkeypatch.setattr(server.executor, "artifacts", ArtifactStore(tmp_path / "cold"))
+        assert asyncio.run(archive()).status_code == 409
+    else:
+        result = read()
     assert not result.is_error, result.structured_content
     out = result.structured_content
     assert out["artifact_id"] == out["output_artifact_id"] == fixed
@@ -163,6 +195,6 @@ def test_result_resumes_original_and_rechecks_scope(tmp_path, monkeypatch, chann
     version["source"]["project_id"] = uuid7()
     assert read().is_error
     assert len(writes) == 2 and writes[0] == writes[1]
-    assert len(puts) == len(gets) == 1 and len(resolutions) == 5
+    assert len(puts) == len(gets) == 1 and len(resolutions) == (6 if automatic else 5)
     if jimeng:
         assert len(downloads) == 1

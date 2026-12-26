@@ -21,6 +21,7 @@ import (
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/mcpreg"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/operator"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/pgledger"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/profiles"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/runtimeengine"
 )
 
@@ -165,6 +166,8 @@ func Run(profile operator.Profile, plan func([]engine.Workload) cluster.Planner)
 
 	if appID == "tela" {
 		go srv.RunTelaArchive(ctx)
+	} else if appID == profiles.EngineClusterAppID {
+		go srv.RunH3Archive(ctx)
 	}
 	addr := env("LISTEN_ADDR", ":8080")
 	httpSrv := &http.Server{Addr: addr, Handler: srv, ReadHeaderTimeout: 10 * time.Second}

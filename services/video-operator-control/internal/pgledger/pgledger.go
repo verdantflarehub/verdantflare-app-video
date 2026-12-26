@@ -330,9 +330,15 @@ func (l *Ledger) Get(orgID, id string) (operator.Task, error) {
 
 // PendingArchives selects only tasks explicitly enrolled at creation.
 func (l *Ledger) PendingArchives(parent context.Context) ([]operator.Task, error) {
+	return l.pendingArchives(parent, "tela")
+}
+func (l *Ledger) PendingH3Archives(parent context.Context) ([]operator.Task, error) {
+	return l.pendingArchives(parent, "video-engine-cluster")
+}
+func (l *Ledger) pendingArchives(parent context.Context, app string) ([]operator.Task, error) {
 	ctx, cancel := l.ctx(parent)
 	defer cancel()
-	rows, err := l.db.QueryContext(ctx, `SELECT doc FROM `+l.table()+` WHERE app_id='tela' AND status='succeeded' AND doc->>'archivePending'='true' AND (doc->>'hidden') IS DISTINCT FROM 'true' ORDER BY created_at`)
+	rows, err := l.db.QueryContext(ctx, `SELECT doc FROM `+l.table()+` WHERE app_id=$1 AND status='succeeded' AND doc->>'archivePending'='true' AND (doc->>'hidden') IS DISTINCT FROM 'true' ORDER BY created_at`, app)
 	if err != nil {
 		return nil, err
 	}

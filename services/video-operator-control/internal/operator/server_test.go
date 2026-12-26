@@ -346,7 +346,7 @@ func TestAppProjectVerifierSendsAllFourRequiredHeaders(t *testing.T) {
 	if wOK.Code != http.StatusOK || !strings.Contains(wOK.Body.String(), `"status":"succeeded"`) {
 		t.Fatalf("expected 200 succeeded, got %d %s", wOK.Code, wOK.Body.String())
 	}
-	if rows := srv.Ledger.List("org-1", "prj-ok"); len(rows) != 1 || !rows[0].ArchiveOnResult {
+	if rows := srv.Ledger.List("org-1", "prj-ok"); len(rows) != 1 || !rows[0].ArchiveOnResult || !rows[0].ArchivePending {
 		t.Fatal("new H3 MCP task missing result archive eligibility")
 	}
 	if len(seenReqIDs) != 2 || seenReqIDs[0] == seenReqIDs[1] {
@@ -688,7 +688,7 @@ func TestFixedProcessingReplay(t *testing.T) {
 				t.Fatal("source removed")
 			}
 			rows := s.Ledger.List("org-1", "mine")
-			if len(rows) != 1 || !rows[0].ArchiveOnResult || rows[0].FixedInputs["source"] != src ||
+			if len(rows) != 1 || !rows[0].ArchiveOnResult || !rows[0].ArchivePending || rows[0].FixedInputs["source"] != src ||
 				rows[0].InputArtifact != args["source_artifact_id"] {
 				t.Fatal("fixed source missing")
 			}

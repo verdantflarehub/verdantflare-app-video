@@ -98,9 +98,10 @@ def _project(t, org, user, project, task_id, *, links=None, processing=False):
                 or set(fixed) != {"source"} or native == t.get("outputArtifactId")):
             return None
         return TaskRecord(video_task_id=tid, runtime_task_id=tid, project_id=pid, service=initial,
-            runtime_route=initial, status="succeeded", request={"source_artifact_id": native},
+            runtime_route=initial, runtime_stage=t["stage"], status="succeeded", request={"source_artifact_id": native},
             authority={"organization_id": org, "user_id": owner}, idempotency_key="", input_digest="",
             provider_state={"archive_on_result": True, "archive_stage": stage, "fixed_inputs": fixed,
+                            "archive_pending": t.get("archivePending") is True, "fixed_media_id": t.get("fixedMediaId"),
                             "source_sha256": stages.get(initial + "_input_sha256")},
             created_at=t["createdAt"], updated_at=t["updatedAt"], artifact_id=t["outputArtifactId"],
             media=stages["media"])
@@ -122,6 +123,7 @@ def _project(t, org, user, project, task_id, *, links=None, processing=False):
     return TaskRecord(
         video_task_id=tid, runtime_task_id=tid, project_id=pid, service=route, runtime_route=route,
         provider_state={"archive_on_result": bool(stage), "archive_stage": stage,
+                        "archive_pending": t.get("archivePending") is True, "fixed_media_id": t.get("fixedMediaId"),
                         "postprocessed": bool(params.get("postprocess")) or
                         "regenerate_2k" in stages or "postprocess_rife" in stages},
         request=request, authority={"organization_id": org, "user_id": owner},

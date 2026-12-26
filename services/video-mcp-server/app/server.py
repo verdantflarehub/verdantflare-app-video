@@ -2222,9 +2222,51 @@ def expected_video_bearer_tokens() -> list[str]:
     return tokens
 
 
+async def internal_h3_archive(request: Request):
+    from .film_archive import h3_result
+    from .imports import SHA256
+    import subprocess
+    import sqlite3
+
+    token = os.getenv("VIDEO_H3_ARCHIVE_TOKEN", "")
+    auth = request.headers.getlist("authorization")
+    if (len(token) < 32 or not token.isascii() or any(c.isspace() for c in token)
+            or token in expected_video_bearer_tokens() or token == os.getenv("TELA_SUBMIT_TOKEN")
+            or len(auth) != 1 or not hmac.compare_digest(auth[0].encode(), ("Bearer " + token).encode())):
+        return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
+    actor = {}
+    for header, key in (("x-user-id", "user_id"), ("x-organization-id", "organization_id")):
+        values = request.headers.getlist(header)
+        if len(values) != 1 or not values[0]:
+            return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
+        actor[key] = values[0]
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > 4096:
+            return JSONResponse({"code": "INVALID_REQUEST"}, status_code=400)
+        data.extend(chunk)
+    ctx = CALLER.set(actor)
+    try:
+        args = json.loads(data)
+        if (not isinstance(args, dict) or set(args) != {"task_id", "project_id", "sha256"}
+                or not all(isinstance(v, str) and v for v in args.values())
+                or not h3_history._ID.fullmatch(args["task_id"]) or not SHA256.fullmatch(args["sha256"])):
+            raise ValueError("invalid_request")
+        result = await asyncio.to_thread(h3_result, executor, args["task_id"], _is_task_nsfw, pending=args)
+        return JSONResponse(dict(task_id=result["task_id"], project_id=result["project_id"],
+                                 artifact_id=result["artifact_id"], sha256=result["media"]["sha256"]),
+                            headers={"Cache-Control": "no-store"})
+    except (ValueError, KeyError, OSError, RuntimeError, httpx.HTTPError, sqlite3.Error, subprocess.SubprocessError):
+        return JSONResponse({"code": "ARCHIVE_UNAVAILABLE"}, status_code=409)
+    finally:
+        CALLER.reset(ctx)
+
+
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         raw_path = request.url.path
+        if raw_path == "/internal/h3/archive" and request.method == "POST":
+            return await internal_h3_archive(request)
         norm_path = raw_path[len("/video"):] if raw_path.startswith("/video/") else raw_path
         if (norm_path == "/health" or raw_path.startswith("/runtime-artifacts/") or
                 (norm_path.startswith("/artifacts/") and not _project_auth_enabled())):

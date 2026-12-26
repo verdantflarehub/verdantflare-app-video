@@ -857,7 +857,7 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 				}
 			}
 			if asStr(result["content_sha256"]) == actual {
-				verified := map[string]any{"sha256": actual}
+				verified := map[string]any{"sha256": actual, "size": len(mp4)}
 				for _, key := range []string{"duration_seconds", "video_duration_seconds", "frames", "width", "height"} {
 					if v, ok := media[key].(float64); ok && v > 0 {
 						verified[key] = v

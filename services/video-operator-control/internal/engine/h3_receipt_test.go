@@ -39,7 +39,7 @@ func TestH3ResultBindsActualFileAndDuration(t *testing.T) {
 			continue
 		}
 		media, _ := res.Output["media"].(map[string]any)
-		if media["duration_seconds"] != 5.167 || media["path"] != nil || res.Output["output_sha256"] != sum || res.ArtifactID == "" {
+		if media["size"] != len(data) || media["duration_seconds"] != 5.167 || media["path"] != nil || res.Output["output_sha256"] != sum || res.ArtifactID == "" {
 			t.Fatalf("invalid metadata: %+v", res)
 		}
 	}

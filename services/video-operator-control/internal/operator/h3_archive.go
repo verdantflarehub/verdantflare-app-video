@@ -1,0 +1,92 @@
+package operator
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+func (t Task) pendingH3() bool {
+	digest, _ := t.StageOutputs["output_sha256"].(string)
+	return t.AppID == "video-engine-cluster" && (t.Tool == "videoh3.generate" || t.ProcessesVideo()) &&
+		t.Source == "mcp" && t.ArchiveOnResult && t.ArchivePending && t.FixedMediaID == "" &&
+		!t.Hidden && t.Status == "succeeded" && t.Stage == "completed" && t.OutputArtifact != "" &&
+		t.UserID != "" && t.OrganizationID != "" && t.ProjectID != "" && outputDigest.MatchString(digest)
+}
+
+// The ledger owns enrollment. Video resolves the same task independently before writing.
+func (s *Server) RunH3Archive(ctx context.Context) {
+	ledger, ok := s.Ledger.(interface {
+		PendingH3Archives(context.Context) ([]Task, error)
+	})
+	token := os.Getenv("VIDEO_H3_ARCHIVE_TOKEN")
+	if !ok || len(token) < 32 || strings.ContainsAny(token, " \t\n\r") {
+		log.Print("H3 automatic archive not configured")
+		return
+	}
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pending, err := ledger.PendingH3Archives(ctx)
+			if err != nil {
+				log.Print("H3 archive query deferred")
+				continue
+			}
+			for _, t := range pending {
+				if ctx.Err() != nil {
+					return
+				}
+				if t.pendingH3() && !s.archiveH3(ctx, t, token) {
+					log.Printf("H3 archive deferred for %s", t.TaskID)
+				}
+			}
+		}
+	}
+}
+
+func (s *Server) archiveH3(ctx context.Context, t Task, token string) bool {
+	if !t.pendingH3() || len(token) < 32 {
+		return false
+	}
+	digest := t.StageOutputs["output_sha256"].(string)
+	body, _ := json.Marshal(map[string]string{"task_id": t.TaskID, "project_id": t.ProjectID, "sha256": digest})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://video-mcp-server:8000/internal/h3/archive", bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-User-Id", t.UserID)
+	req.Header.Set("X-Organization-Id", t.OrganizationID)
+	client := http.Client{Transport: s.VideoTransport, Timeout: 3 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	var rec map[string]string
+	if err != nil || resp.StatusCode != 200 || len(raw) > 4096 || json.Unmarshal(raw, &rec) != nil || len(rec) != 4 ||
+		rec["task_id"] != t.TaskID || rec["project_id"] != t.ProjectID || rec["sha256"] != digest || !fixedMedia.MatchString(rec["artifact_id"]) {
+		return false
+	}
+	saved, err := s.Ledger.Update(t.TaskID, func(cur *Task) {
+		if cur.pendingH3() && cur.OrganizationID == t.OrganizationID && cur.UserID == t.UserID &&
+			cur.ProjectID == t.ProjectID && cur.ParamsDigest == t.ParamsDigest && cur.Tool == t.Tool &&
+			cur.OutputArtifact == t.OutputArtifact && cur.StageOutputs["output_sha256"] == digest {
+			cur.FixedMediaID = rec["artifact_id"]
+			cur.ArchivePending = false
+		}
+	})
+	return err == nil && !saved.Hidden && saved.FixedMediaID == rec["artifact_id"]
+}

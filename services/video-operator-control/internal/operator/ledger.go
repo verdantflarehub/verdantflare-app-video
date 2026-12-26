@@ -249,11 +249,17 @@ func (l *Ledger) List(orgID, projectID string) []Task {
 }
 
 func (l *Ledger) PendingArchives(ctx context.Context) ([]Task, error) {
+	return l.pendingArchives(ctx, "tela")
+}
+func (l *Ledger) PendingH3Archives(ctx context.Context) ([]Task, error) {
+	return l.pendingArchives(ctx, "video-engine-cluster")
+}
+func (l *Ledger) pendingArchives(ctx context.Context, app string) ([]Task, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var out []Task
 	for _, t := range l.tasks {
-		if t.ArchivePending && !t.Hidden && t.Status == "succeeded" {
+		if t.AppID == app && t.ArchivePending && !t.Hidden && t.Status == "succeeded" {
 			out = append(out, clone(t))
 		}
 	}

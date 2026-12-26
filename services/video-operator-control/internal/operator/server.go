@@ -1097,7 +1097,7 @@ func (s *Server) submitLocal(ctx context.Context, source string, p principal, to
 	task, replayed, err := s.Ledger.CreateOrReplay(Task{
 		FixedInputs:     fixedInputs,
 		ArchiveOnResult: source == "mcp" && archive,
-		ArchivePending:  tool.Name == "tela.render", ParentTaskID: parentID, Relation: relation,
+		ArchivePending:  tool.Name == "tela.render" || (source == "mcp" && archive), ParentTaskID: parentID, Relation: relation,
 		AppID: s.Profile.AppID, Tool: tool.Name, Source: source, UserID: p.UserID, OrganizationID: p.OrgID,
 		ProjectID: projectID, IdempotencyKey: idemKey, ParamsDigest: Digest(tool.Name, params), Params: params,
 		InputArtifact: input, Route: route,
