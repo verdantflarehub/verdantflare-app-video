@@ -5,14 +5,32 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-from contextlib import closing
+import subprocess
+from contextlib import closing, ExitStack
 import httpx
 from .channel_errors import MESSAGES
-from .executor import ExecutionError, serialized, task_serialized
+from .executor import ExecutionError, task_serialized
 from .gpu_lease import LeaseBusy
 from .tasks import TaskConflict
 from .archive import ArchiveError, S3Archive
 from .artifacts import ArtifactError
+from .content_rating import ContentRatingStore
+from .delivery import authorize
+from . import film_archive
+
+
+def _station_ready():
+    from .image_source import _client
+    url = os.getenv("VIDEO_ARTIFACT_SERVICE_URL", "").rstrip("/")
+    if not url or not os.getenv("VIDEO_ARTIFACT_SERVICE_TOKEN"):
+        raise ExecutionError("archive_unavailable")
+    try:
+        with _client() as client:
+            health = client.get(url + "/health", timeout=5).raise_for_status().json()
+            if not isinstance(health, dict) or health.get("service") != "station-artifact" or health.get("status") != "ok":
+                raise ExecutionError("archive_unavailable")
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        raise ExecutionError("archive_unavailable") from exc
 
 
 class H3LatentExecutor:
@@ -21,6 +39,7 @@ class H3LatentExecutor:
     def __init__(self, executor):
         self.executor = executor
         self.tasks, self.artifacts = executor.tasks, executor.artifacts
+        self.ratings = ContentRatingStore(self.tasks.db_path, domain="video")
         self._client_override = None
         self._lock = executor._lock
         self.url = os.environ.get('H3_LATENT_RUNTIME_URL', 'http://video-h3-latent-upscaler:8000').rstrip('/')
@@ -38,6 +57,33 @@ class H3LatentExecutor:
 
     def archive(self):
         return S3Archive.from_environment()
+
+    def _source(self, task, project, actor):
+        from .dashboard import _record_organization_id
+        source = self.tasks.get(task)
+        org = _record_organization_id(source)
+        if (source.video_task_id != task or source.project_id != project or (org and org != actor["organization_id"])
+                or self.tasks.is_record_nsfw(source, self.ratings)):
+            raise ExecutionError("source_not_found")
+        if source.service not in ("h3-vdn", "h3-singularity"):
+            raise ExecutionError("unsupported_source_route")
+        return source
+
+    def check_access(self, record, *, dispatch=False):
+        state = record.provider_state or {}
+        if (record.service != self.service or state.get("archive_stage") != "latent"
+                or state.get("archive_on_result") is not True or not record.authority
+                or self.tasks.is_record_nsfw(record, self.ratings)):
+            raise PermissionError("task_not_found")
+        actor = authorize(self.executor.client, record.project_id, require_write=dispatch,
+                          authority=record.authority if dispatch else None)
+        if any(actor[k] != record.authority.get(k) for k in ("organization_id", "user_id")):
+            raise PermissionError("task_not_found")
+        source = self._source(record.request["source_video_task_id"], record.project_id, actor)
+        if (source.status != "succeeded" or source.input_digest != state.get("source_digest")
+                or source.runtime_task_id != state.get("source_runtime_id")):
+            raise ExecutionError("source_identity_mismatch")
+        return source
 
     @property
     def headers(self):
@@ -80,22 +126,17 @@ class H3LatentExecutor:
             if old is not None and old != values:
                 raise ExecutionError('source_changed_after_registration')
             db.execute('INSERT OR IGNORE INTO h3_sources VALUES (?,?,?,?,?,?)', values)
+            if db.execute('SELECT * FROM h3_sources WHERE project_id=? AND task_id=?', values[:2]).fetchone() != values:
+                raise ExecutionError('source_changed_after_registration')
         return digest
 
-    @serialized
     def generate(self, source_video_task_id, *, project_id=None, idempotency_key=None,
                  profile_id=None, target_width=None, target_height=None, seed=None):
-        # Existing MCP bearer authorization is workspace-wide. An explicitly
-        # selected project further restricts this lookup; never guess file paths.
         source = self.tasks.get(source_video_task_id)
         if project_id is not None and source.project_id != project_id:
             raise ExecutionError('source_not_found')
-        if source.service not in ('h3-vdn', 'h3-singularity'):
-            raise ExecutionError('unsupported_source_route')
-        source = self.executor.status(source_video_task_id)
-        if source.status != 'succeeded':
-            raise ExecutionError('source_not_ready')
-        self.headers
+        actor = authorize(self.executor.client, source.project_id)
+        source = self._source(source_video_task_id, source.project_id, actor)
         parameters = {}
         if (target_width is None) != (target_height is None):
             raise ValueError('provide both target dimensions')
@@ -122,12 +163,16 @@ class H3LatentExecutor:
         if old:
             if old.input_digest != digest:
                 raise TaskConflict('idempotency key has different input')
+            self.check_access(old)
             return old
-        self.register_source(source)
-        try:
-            self.archive().preflight()
-        except ArchiveError as exc:
-            raise ExecutionError('archive_unavailable: result archival must be ready before processing') from exc
+        self.headers
+        if source.status != 'succeeded':
+            self.executor.status(source_video_task_id)
+            source = self._source(source_video_task_id, source.project_id, actor)
+        if source.status != 'succeeded':
+            raise ExecutionError('source_not_ready')
+        manifest = self.register_source(source)
+        _station_ready()
         # Reject known unavailability before creating a queued task. Once a POST
         # is attempted, keep the existing ambiguous-submission recovery rules.
         try:
@@ -141,11 +186,25 @@ class H3LatentExecutor:
                 raise ValueError('runtime_not_ready')
         except (httpx.HTTPError, ValueError, TypeError) as exc:
             raise ExecutionError('runtime_not_ready: no processing task was submitted') from exc
-        record = self.tasks.create(project_id=source.project_id, idempotency_key=key, input_digest=digest,
-                                   request=request, runtime_task_id=None, status='queued',
-                                   error={'code': 'submission_unconfirmed', 'message': 'Submission is pending confirmation'})
-        record = self.tasks.update(record, service=self.service)
-        return self.submit(record)
+        # Ratings share the coordination database. Never open them or perform
+        # network I/O while the cross-process identity transaction is held.
+        with ExitStack() as locks:
+            with self._lock, self.tasks.exclusive():
+                old = self.tasks.find_idempotency(source.project_id, key)
+                if not old:
+                    record = self.tasks.create(project_id=source.project_id, idempotency_key=key, input_digest=digest,
+                        request=request, runtime_task_id=None, status='queued', authority=actor,
+                        provider_state=dict(archive_stage="latent", archive_on_result=True,
+                            source_digest=source.input_digest, source_runtime_id=source.runtime_task_id,
+                            manifest_sha256=manifest, node=self.node),
+                        error={'code': 'submission_unconfirmed', 'message': 'Submission is pending confirmation'})
+                    locks.enter_context(self.tasks.task_lock(record.video_task_id))
+            if old:
+                if old.input_digest != digest:
+                    raise TaskConflict('idempotency key has different input')
+                self.check_access(old)
+                return old
+            return self.submit(record)
 
     def _fail_record(self, record, error):
         pstate = {
@@ -159,6 +218,11 @@ class H3LatentExecutor:
         return self.executor.maybe_release_scheduler_lease(updated)
 
     def submit(self, record):
+        state = record.provider_state or {}
+        if state.get("archive_stage") == "latent":
+            source = self.check_access(record, dispatch=True)
+            if state.get("node") != self.node or self.register_source(source) != state.get("manifest_sha256"):
+                raise ExecutionError("source_changed_after_registration")
         payload = {key: value for key, value in record.request.items() if key != 'service'}
         payload['idempotency_key'] = record.video_task_id
         acquired = False
@@ -273,9 +337,15 @@ class H3LatentExecutor:
         record = self.tasks.update(record, status='running', runtime_stage='archiving',
                                    collection=state, error=None)
         try:
-            archive = self.archive()
+            fixed = (record.provider_state or {}).get("archive_stage") == "latent"
+            if fixed:
+                self.check_access(record, dispatch=True)
+            else:
+                archive = self.archive()  # Previously submitted jobs retain their original recovery protocol.
             for name in ('content', 'preview'):
                 digest = result[name + '_sha256']
+                if fixed and name in state['archives']:
+                    continue
                 artifact_id = state['artifacts'].get(name)
                 if artifact_id:
                     artifact = self.artifacts.get(artifact_id, record.project_id)
@@ -284,20 +354,35 @@ class H3LatentExecutor:
                 else:
                     with self.client.stream('GET', f'{self.url}/v1/upscales/{record.video_task_id}/{name}', headers=self.headers, timeout=180) as response:
                         response.raise_for_status()
-                        artifact = self.artifacts.create_from_chunks(project_id=record.project_id, operation=f'video.h3.latent.upscale.{name}',
+                        operation = f'video.h3.latent.fixed.{name}' if fixed else f'video.h3.latent.upscale.{name}'
+                        artifact = self.artifacts.create_from_chunks(project_id=record.project_id, operation=operation,
                             filename=f'{record.video_task_id}-{name}.mp4', media_type='video/mp4',
                             chunks=response.iter_bytes(), expected_sha256=digest)
                     state['artifacts'][name] = artifact.artifact_id
                     record = self.tasks.update(record, collection=state)
                 if name not in state['archives']:
-                    state['archives'][name] = archive.store(artifact, self.artifacts.content_path(artifact), record.video_task_id, name)
+                    if fixed:
+                        self.check_access(record, dispatch=True)
+                        receipt = film_archive.archive(self.artifacts, record.authority,
+                            dict(task=record.video_task_id, project=record.project_id, write_id=film_archive.uuid7()),
+                            dict(artifact_id=artifact.artifact_id, output_artifact_id=artifact.artifact_id,
+                                 media=dict(sha256=digest, size=artifact.size)),
+                            stage="latent" if name == "content" else "latent_preview")
+                        state["archives"][name] = dict(receipt, size=artifact.size)
+                    else:
+                        state['archives'][name] = archive.store(artifact, self.artifacts.content_path(artifact), record.video_task_id, name)
                     record = self.tasks.update(record, collection=state)
-        except (ArchiveError, ArtifactError, httpx.HTTPError, OSError):
+        except (ArchiveError, ArtifactError, httpx.HTTPError, OSError, sqlite3.Error, subprocess.SubprocessError, ExecutionError, ValueError):
             return self.tasks.update(record, error={'code': 'archive_pending',
                 'message': 'Result delivery is pending; query this task to retry without repeating inference'})
+        media = result["media"]
+        if fixed:
+            media = {k: media[k] for k in ("width", "height", "frames", "frame_rate", "duration_seconds", "video_codec")
+                     if type(media.get(k)) in (int, float, str)}
+            media.update(sha256=result["content_sha256"], size=state["archives"]["content"]["size"])
         updated = self.tasks.update(record, status='succeeded', runtime_stage='completed',
             artifact_id=state['artifacts']['content'], error=None,
-            media={**result['media'], 'preview_artifact_id': state['artifacts']['preview'], 'source_video_task_id': result['source_video_task_id']},
+            media={**media, 'preview_artifact_id': state['artifacts']['preview'], 'source_video_task_id': result['source_video_task_id']},
             runtime_metrics=result.get('runtime_metrics'))
         self.executor.release_local_slots(updated.video_task_id)
         return self.executor.maybe_release_scheduler_lease(updated)
@@ -348,8 +433,19 @@ class H3LatentExecutor:
         return value
 
     def public_result(self, record, preview=False):
-        artifact_id = record.media['preview_artifact_id'] if preview else record.artifact_id
-        artifact = self.artifacts.get(artifact_id, record.project_id)
-        return {**self.public_status(record), 'artifact_id': artifact_id, 'download_path': self.artifacts.download_path(artifact_id),
-                'sha256': artifact.sha256, 'media': record.media,
-                'download_url': record.collection['archives']['preview' if preview else 'content']['download_url']}
+        self.check_access(record)
+        if record.status != "succeeded":
+            raise ExecutionError("result_not_ready")
+        name = "preview" if preview else "content"
+        state = record.collection
+        saved = state["archives"][name]
+        version = saved["media"]["version_id"]
+        if self.ratings.is_nsfw(version) or self.ratings.is_nsfw("vfa1_" + version):
+            raise PermissionError("task_not_found")
+        selected = record.model_copy(update=dict(artifact_id=state["artifacts"][name],
+            media=dict(sha256=state["result"][name+"_sha256"], size=saved["size"])))
+        out = film_archive._shot_result(self.executor, record.video_task_id, selected, self.tasks.is_record_nsfw,
+                                       stage="latent_preview" if preview else "latent", read_only=True)
+        if out["artifact_id"] != "vfa1_" + version:
+            raise ExecutionError("source_identity_mismatch")
+        return out

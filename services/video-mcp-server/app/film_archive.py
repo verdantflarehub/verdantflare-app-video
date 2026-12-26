@@ -85,11 +85,12 @@ def _verified_file(store, project, aid, expected, operation):
     return asset, path
 
 
-_SECONDARY = {"comparison", "swap_preview", "sr_preview"}
+_SECONDARY = {"comparison", "swap_preview", "sr_preview", "latent_preview"}
 
 
 def archive(store, actor, job, result, *, tela=False, jimeng=False, stage="generation"):
-    if stage not in {"generation", "regenerate_2k", "postprocess_rife", "depth", "lipsync", "motion_transfer", "comparison", "character_swap", "swap_preview", "sr", "sr_preview"}:
+    if stage not in {"generation", "regenerate_2k", "postprocess_rife", "depth", "lipsync", "motion_transfer",
+                     "comparison", "character_swap", "swap_preview", "sr", "sr_preview", "latent", "latent_preview"}:
         raise ValueError("invalid_archive_stage")
     operation = "tela.output" if tela else ("video.result" if jimeng else "videoh3." + stage)
     if stage == "lipsync":
@@ -100,6 +101,8 @@ def archive(store, actor, job, result, *, tela=False, jimeng=False, stage="gener
         operation = "h3charswap.output" if stage == "character_swap" else "h3charswap.comparison"
     if stage in ("sr", "sr_preview"):
         operation = "video.sr.fixed.content" if stage == "sr" else "video.sr.fixed.preview"
+    if stage in ("latent", "latent_preview"):
+        operation = "video.h3.latent.fixed.content" if stage == "latent" else "video.h3.latent.fixed.preview"
     # Keep the existing single-shot tables. vec- and video_task_ keys are disjoint.
     table = "tela_originals" if tela else "h3_originals"
     job = dict(job)  # Automatic collection passes a sqlite3.Row.
@@ -284,8 +287,11 @@ def dashboard_shot(executor, record):
         raise ShotPending("result_not_ready")
     # The dashboard checked visibility and ratings on this exact record.
     task = record.video_task_id
-    result = _shot_result(executor, task, record, lambda _: False, jimeng=jimeng, read_only=True,
-                          stage=state.get("archive_stage") or "generation")
+    if record.service == "h3-latent-upscale":
+        result = executor.processing[record.service].public_result(record)
+    else:
+        result = _shot_result(executor, task, record, lambda _: False, jimeng=jimeng, read_only=True,
+                              stage=state.get("archive_stage") or "generation")
     return dict(task_id=task, project_id=record.project_id, artifact_id=result["artifact_id"],
                 source=dict(kind="task_output", service_id="video", project_id=record.project_id, run_id=task),
                 sha256=result["media"]["sha256"], size=result["media"]["size"])

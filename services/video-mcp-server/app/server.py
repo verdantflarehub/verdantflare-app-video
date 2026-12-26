@@ -143,6 +143,13 @@ class VideoServer(MCPServer):
 
     async def call_tool(self, name, arguments, context=None):
         if isinstance(arguments, dict):
+            if name.startswith("video.h3.latent.upscale."):
+                allowed = ({"source_video_task_id", "project_id", "idempotency_key", "profile_id",
+                            "target_width", "target_height", "seed"} if name.endswith(".generate") else {"video_task_id"})
+                if set(arguments) - allowed:
+                    reply = _result({"error": {"code": "unsupported_parameter"}})
+                    reply.is_error = True
+                    return reply
             if name == "video.result" and set(arguments) - {"video_task_id", "task_id", "execution_proof_only"}:
                 reply = _result({"error": {"code": "unsupported_parameter"}})
                 reply.is_error = True
@@ -537,9 +544,11 @@ def _latent_errors(function):
     def guarded(*args, **kwargs):
         try:
             return function(*args, **kwargs)
-        except (TaskNotFound, TaskConflict, ValueError, ExecutionError, ArtifactError, httpx.HTTPError) as exc:
+        except (TaskNotFound, TaskConflict, ValueError, ExecutionError, ArtifactError, httpx.HTTPError, PermissionError) as exc:
             retryable = False
-            if isinstance(exc, TaskNotFound):
+            if isinstance(exc, PermissionError):
+                code, message = 'project_access_denied', 'Project access denied.'
+            elif isinstance(exc, TaskNotFound):
                 code, message = 'task_not_found', 'The task is unavailable in the authorized scope.'
             elif isinstance(exc, TaskConflict):
                 code, message = 'idempotency_conflict', 'The idempotency key belongs to different inputs.'
@@ -584,43 +593,49 @@ def video_h3_latent_generate(source_video_task_id: str, project_id: str | None =
     adapter = executor.processing["h3-latent-upscale"]
     record = adapter.generate(source_video_task_id, project_id=project_id, idempotency_key=idempotency_key,
                               profile_id=profile_id, target_width=target_width, target_height=target_height, seed=seed)
-    return _result({**adapter.public_status(record), **titles.project(executor.tasks, record)})
+    return _result(_task_summary(dict(adapter.public_status(record), task_id=record.video_task_id)))
 
 
 @mcp.tool(name="video.h3.latent.upscale.status")
 @_latent_errors
 def video_h3_latent_status(video_task_id: str) -> types.CallToolResult:
+    """Read the current status without transferring output files."""
     if _is_task_nsfw(_active_tasks().get(video_task_id)):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
     adapter = executor.processing["h3-latent-upscale"]
+    adapter.check_access(executor.tasks.get(video_task_id))
     record = adapter.status(video_task_id)
     if _is_task_nsfw(record):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
-    return _result({**adapter.public_status(record), **titles.project(executor.tasks, record)})
+    return _result(_task_summary(dict(adapter.public_status(record), task_id=record.video_task_id)))
 
 
 @mcp.tool(name="video.h3.latent.upscale.result")
 @_latent_errors
 def video_h3_latent_result(video_task_id: str) -> types.CallToolResult:
+    """Read the verified fixed version of the latent upscale film."""
     if _is_task_nsfw(_active_tasks().get(video_task_id)):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
     adapter = executor.processing["h3-latent-upscale"]
+    adapter.check_access(executor.tasks.get(video_task_id))
     record = adapter.result(video_task_id)
     if _is_task_nsfw(record):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
-    return _result({**adapter.public_result(record), **titles.project(executor.tasks, record)})
+    return _result(adapter.public_result(record))
 
 
 @mcp.tool(name="video.h3.latent.upscale.preview")
 @_latent_errors
 def video_h3_latent_preview(video_task_id: str) -> types.CallToolResult:
+    """Read the fixed version of the latent upscale preview."""
     if _is_task_nsfw(_active_tasks().get(video_task_id)):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
     adapter = executor.processing["h3-latent-upscale"]
+    adapter.check_access(executor.tasks.get(video_task_id))
     record = adapter.result(video_task_id)
     if _is_task_nsfw(record):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
-    return _result({**adapter.public_result(record, preview=True), **titles.project(executor.tasks, record)})
+    return _result(adapter.public_result(record, preview=True))
 
 
 @mcp.tool(name="video.depth.generate")
@@ -1992,6 +2007,8 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
         return _result({'execution_proof': proof(existing, a_store)})
     if existing.service == "sr":
         return _result(sr_fixed.result(executor, tid, _is_task_nsfw))
+    if existing.service == "h3-latent-upscale":
+        return video_h3_latent_result(tid)
     if getattr(existing, "order_id", None) and (existing.provider_state or {}).get("content_ref"):
         from .native_orders import fixed_result
         return _result(fixed_result(executor, existing))
@@ -2232,7 +2249,9 @@ def video_title_update(video_task_id: str, title: str, expected_title_revision: 
 
 for _name in ('video.archive_candidate', 'video.production_shoot', 'video.shot_preview', 'video.shot_generate',
               'video.title_update', 'video.list', 'video.rate_content', 'video.cancel',
-              'video.sr.generate', 'video.sr.status', 'video.sr.result', 'video.sr.preview'):
+              'video.sr.generate', 'video.sr.status', 'video.sr.result', 'video.sr.preview',
+              'video.h3.latent.upscale.generate', 'video.h3.latent.upscale.status',
+              'video.h3.latent.upscale.result', 'video.h3.latent.upscale.preview'):
     _registered_tool = mcp._tool_manager.get_tool(_name)
     VIDEO_TOOLS_SCHEMA.append({'name': _name, 'description': _registered_tool.description,
                                'inputSchema': _registered_tool.parameters})
@@ -2267,7 +2286,7 @@ async def artifact_content(request: Request) -> Response:
         t_store = _active_tasks()
         r_store = _active_ratings()
         record = a_store.get(artifact_id)
-        if record.operation in {"tela.station_input", "tela.output"} or record.operation.startswith("video.sr.fixed."):
+        if record.operation in {"tela.station_input", "tela.output"} or record.operation.startswith(("video.sr.fixed.", "video.h3.latent.fixed.")):
             raise ArtifactNotFound("private execution cache")
         scoped = _project_auth_enabled() and not request.url.path.startswith("/runtime-artifacts/")
         if scoped:

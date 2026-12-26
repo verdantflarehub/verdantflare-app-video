@@ -490,7 +490,7 @@ def public_task(record, store=None, ratings_store=None, catalog=None, *, naming=
         else None
     )
     media = record.media
-    if record.service == "sr" and station_shot(record) and media:
+    if record.service in ("sr", "h3-latent-upscale") and station_shot(record) and media:
         media = {k: v for k, v in media.items() if k != "preview_artifact_id"}
     if isinstance(sanitized_delivery, dict) and sanitized_delivery.get("status") == "succeeded":
         delivery_media = (sanitized_delivery.get("result") or {}).get("media")
@@ -1564,7 +1564,7 @@ class Dashboard:
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers)
         artifact = artifacts_store.get(artifact_id)
-        if artifact.operation in {"tela.station_input", "tela.output"} or artifact.operation.startswith("video.sr.fixed."):
+        if artifact.operation in {"tela.station_input", "tela.output"} or artifact.operation.startswith(("video.sr.fixed.", "video.h3.latent.fixed.")):
             raise ArtifactNotFound("private execution cache")
         if artifact.operation.startswith("videoh3."):
             try:

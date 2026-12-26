@@ -23,6 +23,8 @@ class H3LatentTests(unittest.TestCase):
         archive_patch = patch('app.h3_latent.S3Archive.from_environment')
         self.archive = archive_patch.start().return_value
         self.addCleanup(archive_patch.stop)
+        self.ready = self.enterContext(patch("app.h3_latent._station_ready"))
+        self.enterContext(patch("app.h3_latent.authorize", return_value={"user_id": "owner", "organization_id": "org"}))
         self.tasks = TaskStore(self.root)
         self.source = self.tasks.create(project_id='project-a', idempotency_key='source', input_digest='source',
             request={'route': 'h3-vdn'}, runtime_task_id='vdn_' + 'b' * 32, status='succeeded')
@@ -91,8 +93,7 @@ class H3LatentTests(unittest.TestCase):
         self.assertFalse(self.posts)
 
     def test_archive_unavailable_rejects_before_gpu_submission(self):
-        from app.archive import ArchiveError
-        self.archive.preflight.side_effect = ArchiveError('unavailable')
+        self.ready.side_effect = ExecutionError('archive_unavailable')
         with self.assertRaisesRegex(ExecutionError, 'archive_unavailable'):
             self.adapter.generate(self.source.video_task_id)
         self.assertFalse(self.posts)
@@ -101,7 +102,9 @@ class H3LatentTests(unittest.TestCase):
     def test_restart_retries_archive_without_inference_or_redownload(self):
         import hashlib
         from app.archive import ArchiveError
+        # An in-flight legacy task keeps its original private S3 recovery protocol.
         record = self.adapter.generate(self.source.video_task_id)
+        record = self.tasks.update(record, provider_state=None, authority=None)
         payloads = {'content': b'content-bytes', 'preview': b'preview-bytes'}
         downloads = []
         def download(request):
@@ -134,8 +137,9 @@ class H3LatentTests(unittest.TestCase):
         self.assertEqual(archived, ['content', 'preview', 'preview'])
         self.assertEqual(len(self.posts), 1)
         self.assertEqual(len(list(self.executor.artifacts.artifacts_root.glob('art_*'))), 2)
-        public = restarted.processing['h3-latent-upscale'].public_result(completed)
-        self.assertEqual(public['download_url'], 'https://archive.invalid/content')
+        self.assertEqual(completed.collection['archives']['content']['download_url'], 'https://archive.invalid/content')
+        with self.assertRaises(PermissionError):
+            restarted.processing['h3-latent-upscale'].public_result(completed)
 
     def test_runtime_not_ready_does_not_create_a_phantom_task(self):
         for state in (None, {'ready': False}, {'ready': True, 'gpu_count': 2, 'cpu_offload': False, 'profile_id': 'test'},
