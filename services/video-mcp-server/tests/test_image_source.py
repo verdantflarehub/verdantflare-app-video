@@ -406,7 +406,8 @@ class ImageImportTest(unittest.TestCase):
             return reply
 
         with (patch.object(server.operator_forward, "operator_url", return_value="https://operator.test"),
-              patch.object(server.operator_forward, "h3_preflight_admission", return_value={}),
+              patch.object(server.operator_forward, "h3_preflight_admission", return_value=dict(
+                  operator_app_id="video-engine-cluster", submission_lookup=True, wake_on_task=True)),
               patch.object(server.operator_forward, "forward", side_effect=forward)):
             refs["audios"].append(dict(artifact_id="art_private", purpose="bad"))
             self.assertTrue(invoke("preflight").is_error)
@@ -414,6 +415,11 @@ class ImageImportTest(unittest.TestCase):
             refs["audios"].pop()
             reply = invoke("preflight")
             self.assertFalse(reply.is_error, reply.structured_content)
+            preflight = reply.structured_content
+            self.assertRegex(preflight["input_digest"], "^sha256:[a-f0-9]{64}$")
+            self.assertEqual(preflight["operator_app_id"], "video-engine-cluster")
+            self.assertIs(preflight["submission_lookup"], True)
+            self.assertIs(preflight["wake_on_task"], True)
             mapping = reply.structured_content["reference_mapping"]
             self.assertEqual([m["tag"] for m in mapping],
                              ["<Picture 1>", "<Picture 2>", "<Audio 1>", "<Video 1>", "<Audio 2>"])
@@ -450,10 +456,16 @@ class ImageImportTest(unittest.TestCase):
                         reference_mapping=[dict(ref, role="images", tag="<Picture 1>" if len(seen)==1 else "bad")])
 
         with (patch.object(server.operator_forward, "operator_url", return_value="https://operator.test"),
-              patch.object(server.operator_forward, "h3_preflight_admission", return_value={}),
+              patch.object(server.operator_forward, "h3_preflight_admission", return_value=dict(
+                  operator_app_id="video-engine-cluster", submission_lookup=True, wake_on_task=True)),
               patch.object(server.operator_forward, "forward", side_effect=forward)):
             quote = asyncio.run(server.mcp.call_tool("video.preflight", args))
             self.assertFalse(quote.is_error, quote.structured_content)
+            preflight = quote.structured_content
+            self.assertRegex(preflight["input_digest"], "^sha256:[a-f0-9]{64}$")
+            self.assertEqual(preflight["operator_app_id"], "video-engine-cluster")
+            self.assertIs(preflight["submission_lookup"], True)
+            self.assertIs(preflight["wake_on_task"], True)
             self.assertEqual(quote.structured_content["reference_mapping"], mapping)
             self.assertEqual(quote.structured_content["reference_media"]["images"][0]["width"], 1344)
             args["idempotency_key"] = "h3-fixed"

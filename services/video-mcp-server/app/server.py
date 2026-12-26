@@ -248,6 +248,9 @@ class VideoServer(MCPServer):
                 "input_digest", "quoted_credits", "quote_source", "can_submit", "blocked_reason",
                 "unit", "route", "reason_code", "generation_verified", "resolved_output", "price") if k in payload}
         if h3_start(arguments):
+            if name == "video.preflight":
+                data.pop("input_digest", None)
+                data.update(reference_inputs.admission_fields(payload))
             # Preserve the engine's actual tag and role. Never infer acceptance from input alone.
             local = bound["references"]["images"][0]
             mapping = payload.get("reference_mapping")

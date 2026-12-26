@@ -3,7 +3,7 @@ import hashlib
 import json
 
 from .image_source import import_station
-from .imports import UUID7
+from .imports import SHA256, UUID7
 
 KINDS = {"images": ("Picture", 9), "videos": ("Video", 3), "audios": ("Audio", 3)}
 
@@ -82,11 +82,26 @@ def bind(executor, authorize, args, *, cloud=False):
     return dict(args, references=local), expected
 
 
+def admission_fields(payload):
+    from .operator_forward import ENGINE_CLUSTER
+    fields = {}
+    digest = payload.get("input_digest")
+    if isinstance(digest, str) and digest.startswith("sha256:") and SHA256.fullmatch(digest[7:]):
+        fields["input_digest"] = digest
+    if payload.get("operator_app_id") == ENGINE_CLUSTER:
+        fields["operator_app_id"] = ENGINE_CLUSTER
+        for key in ("wake_on_task", "submission_lookup"):
+            if type(payload.get(key)) is bool:
+                fields[key] = payload[key]
+    return fields
+
+
 def project_reply(payload, expected, preflight):
     keys = ("status", "project_id", "task_id", "video_task_id", "request_id", "route", "created_at",
             "can_submit", "paid", "gpu_verified", "requires_channel_account", "image_guidance", "audio_guidance")
     data = {k: payload[k] for k in keys if isinstance(payload.get(k), (str, int, float, bool))}
     if preflight:
+        data.update(admission_fields(payload))
         # These fields are computed by the local H3 normalizer, never copied from a task receipt.
         for key in ("prompt", "reference_media", "resolved_output", "delivery_output", "postprocess",
                     "timeline_audio", "image_guides"):
