@@ -450,7 +450,12 @@ def project(executor):
                 'capability_id': cap_id,
             }
     groups, conflicts = group_entries(channels)
+    # Both dashboard and MCP project this catalog. A website notice is never a route.
+    notices = [] if any(c['id'] == 'muse' and c.get('models') for c in channels) else [
+        {'channel_id': 'muse', 'media': 'video', 'state': 'website_only'}
+    ]
     digest = hashlib.sha256(json.dumps([channels, directories, execution], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return {**catalog, 'state': 'ready' if groups else 'empty', 'snapshot_id': digest,
             'channels': channels, 'groups': groups, 'conflicts': conflicts, 'execution': execution,
+            'catalog_notices': notices,
             'channel_capabilities': directories, 'registry_state': 'unavailable' if registry_error else 'available'}

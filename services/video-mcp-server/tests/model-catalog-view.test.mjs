@@ -466,3 +466,32 @@ test('website notice is read-only, permission sensitive and replaced by the real
   }
   assert.equal(context.videoChannelBrand('unknown'),undefined);
 });
+
+test('a network error keeps the last snapshot but revocation clears it and supports recovery', async () => {
+  const context = vm.createContext({ URL });
+  vm.runInContext(readFileSync(new URL('../frontend/model-catalog.js', import.meta.url), 'utf8'), context);
+  const nodes = {};
+  const root = { addEventListener() {}, removeEventListener() {}, querySelectorAll: () => [],
+    querySelector: selector => selector === '[data-stale]' ? null : (nodes[selector] ??= {}),
+    insertAdjacentHTML: (_, html) => { root.innerHTML = html + root.innerHTML; } };
+  const base = {state:'ready', snapshot_id:'one', channels:[], groups:[], conflicts:[],
+    catalog_notices:[{channel_id:'muse',media:'video',state:'website_only'}]};
+  let status = 0;
+  const view = new context.VideoCatalogView(root, async () => {
+    if (status) throw Object.assign(new Error(), {status});
+    return base;
+  });
+  await view.load();
+  assert.match(root.innerHTML, /data-channel-filter="muse"/);
+  status = 503;
+  await view.load();
+  assert.ok(view.data);
+  assert.match(root.innerHTML, /data-stale/);
+  status = 403;
+  await view.load();
+  assert.equal(view.data, null);
+  assert.doesNotMatch(root.innerHTML, /data-channel-filter/);
+  status = 0;
+  await view.load();
+  assert.match(root.innerHTML, /data-channel-filter="muse"/);
+});

@@ -141,6 +141,11 @@ class DashboardTest(unittest.TestCase):
         response = self.client.get('/api/model-catalog',headers=self.headers)
         self.assertEqual(response.status_code,200)
         self.assertEqual(response.json(),self.executor.capabilities()['catalog'])
+        self.assertEqual(response.json()['catalog_notices'], [
+            {'channel_id': 'muse', 'media': 'video', 'state': 'website_only'}
+        ])
+        self.assertNotIn('muse', response.json()['execution'])
+        self.assertFalse(any(c['id'] == 'muse' for c in response.json()['channels']))
         self.assertEqual(self.client.get('/api/model-catalog').status_code,401)
         self.assertEqual(self.client.post('/api/model-catalog',headers=self.headers).status_code,405)
         self.assertEqual(self.client.get('/api/dashboard',headers=self.headers).status_code,200)
