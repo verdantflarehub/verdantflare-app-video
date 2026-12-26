@@ -459,3 +459,25 @@ func TestMotionCancelWaitsForWorkerSettlement(t *testing.T) {
 		}
 	}
 }
+
+type receiptEngine struct{ *testfakes.Engines }
+
+func (e receiptEngine) Poll(_ context.Context, w engine.Workload, id, projectID string) (engine.StageResult, error) {
+	prev := map[string]string{"regenerate_2k": "generation", "postprocess_rife": "regenerate_2k"}
+	return engine.StageResult{Status: "succeeded", WorkerSettled: true, ArtifactID: "art-" + w.StageID,
+		Output: map[string]any{"input_sha256": prev[w.StageID], "output_sha256": w.StageID,
+			"media": map[string]any{"sha256": w.StageID}}}, nil
+}
+
+func TestH3FinalStageEvidence(t *testing.T) {
+	r := clusterRig(nil)
+	r.runner.Engines = receiptEngine{r.eng}
+	task := r.run(t, "videoh3.generate", map[string]any{"project_id": "prj", "prompt": "rain", "postprocess": map[string]any{"regenerate_2k": true, "rife": true}})
+	s := task.StageOutputs
+	if task.Status != "succeeded" || s["output_sha256"] != "postprocess_rife" || s["media"].(map[string]any)["sha256"] != "postprocess_rife" ||
+		s["generation_sha256"] != "generation" || s["regenerate_2k_input_sha256"] != "generation" ||
+		s["regenerate_2k_sha256"] != "regenerate_2k" || s["postprocess_rife_input_sha256"] != "regenerate_2k" ||
+		s["postprocess_rife_sha256"] != "postprocess_rife" {
+		t.Fatal(s)
+	}
+}

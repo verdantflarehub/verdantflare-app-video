@@ -692,6 +692,14 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 			if t.Tool == "videoh3.generate" {
 				delete(t.StageOutputs, "output_sha256")
 				delete(t.StageOutputs, "media")
+				if w.Endpoint == "videos" || w.Endpoint == "regenerate-2k" || w.Endpoint == "interpolate" {
+					t.StageOutputs[w.StageID+"_sha256"] = res.Output["output_sha256"]
+					if w.Endpoint != "videos" {
+						t.StageOutputs[w.StageID+"_input_sha256"] = res.Output["input_sha256"]
+						t.StageOutputs["output_sha256"] = res.Output["output_sha256"]
+						t.StageOutputs["media"] = res.Output["media"]
+					}
+				}
 			}
 			if (w.Endpoint == "lipsync" || w.Endpoint == "videos") && res.Output != nil {
 				for _, k := range []string{"output_sha256", "runtime_metrics", "media"} {

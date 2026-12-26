@@ -83,8 +83,10 @@ def _verified_file(store, project, aid, expected, operation):
     return asset, path
 
 
-def archive(store, actor, job, result, *, tela=False, jimeng=False):
-    operation = "tela.output" if tela else ("video.result" if jimeng else "videoh3.generation")
+def archive(store, actor, job, result, *, tela=False, jimeng=False, stage="generation"):
+    if stage not in {"generation", "regenerate_2k", "postprocess_rife"}:
+        raise ValueError("invalid_archive_stage")
+    operation = "tela.output" if tela else ("video.result" if jimeng else "videoh3." + stage)
     # Keep the existing single-shot tables. vec- and video_task_ keys are disjoint.
     table = "tela_originals" if tela else "h3_originals"
     job = dict(job)  # Automatic collection passes a sqlite3.Row.
@@ -113,7 +115,7 @@ def archive(store, actor, job, result, *, tela=False, jimeng=False):
         row = lookup()
         if row is None:
             asset, local = _verified_file(store, project, aid, expected, operation)
-            if jimeng and asset.size != result["media"]["size"]:
+            if (jimeng or stage != "generation") and asset.size != result["media"]["size"]:
                 raise ValueError("film_media_mismatch")
             with db:
                 db.execute(f"""INSERT INTO {table} VALUES(?,?,?,?,?,?,?,?)
@@ -171,7 +173,11 @@ def h3_result(executor, task, restricted):
     """Read previously verified results or collect only eligible new, owned single shots."""
     from . import h3_history
     record = h3_history.get(executor.tasks, task, read_client=executor.client)
-    return _shot_result(executor, task, record, restricted)
+    state = record.provider_state or {}
+    stage = state.get("archive_stage")
+    if state.get("postprocessed") and not stage:
+        raise ValueError("film_result_mismatch")
+    return _shot_result(executor, task, record, restricted, stage=stage or "generation")
 
 
 def jimeng_result(executor, task, restricted):
@@ -205,7 +211,7 @@ def _validate_jimeng(record):
         raise ValueError("film_result_mismatch")
 
 
-def _shot_result(executor, task, record, restricted, *, jimeng=False):
+def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="generation"):
     from .delivery import authorize
     from .imports import SHA256
 
@@ -231,7 +237,7 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False):
             raise PermissionError("project_access_denied")
         result = dict(task_id=task, project_id=project, output_sha256=digest, media=media,
                       artifact_id=record.artifact_id, output_artifact_id=record.artifact_id)
-        archive(store, actor, dict(project=project, task=task, write_id=uuid7()), result, jimeng=jimeng)
+        archive(store, actor, dict(project=project, task=task, write_id=uuid7()), result, jimeng=jimeng, stage=stage)
         row = h3_receipt(store, *key)
     if (not row or row["owner"] != owner.get("user_id") or row["native"] != record.artifact_id
             or row["sha256"] != digest or media.get("size", row["size"]) != row["size"]):

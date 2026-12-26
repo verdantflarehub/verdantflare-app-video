@@ -93,6 +93,7 @@ type Client interface {
 }
 
 type trackedStage struct {
+	sourceSHA    string
 	remoteID     string
 	projectID    string
 	endpoint     string
@@ -661,7 +662,7 @@ func (c *HTTPClient) Submit(ctx context.Context, w Workload, taskID string, payl
 	if c.tracked == nil {
 		c.tracked = map[string]*trackedStage{}
 	}
-	c.tracked[taskID] = &trackedStage{remoteID: remoteID, projectID: proj, endpoint: w.Endpoint}
+	c.tracked[taskID] = &trackedStage{remoteID: remoteID, projectID: proj, endpoint: w.Endpoint, sourceSHA: asStr(body["source_sha256"])}
 	c.mu.Unlock()
 	return nil
 }
@@ -811,12 +812,35 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 		}
 		return res, nil
 	}
+	post := w.Endpoint == "interpolate" || w.Endpoint == "regenerate-2k"
+	if post && st == "succeeded" {
+		if asStr(raw["video_task_id"]) != remoteID {
+			return StageResult{Status: "failed", WorkerSettled: settled, ErrorCode: "ARTIFACT_IDENTITY_MISMATCH"}, nil
+		}
+		if !settled {
+			return StageResult{Status: "collecting"}, nil
+		}
+		// A runtime-local identifier is not a collected operator artifact.
+		res.ArtifactID = ""
+	}
 	if st == "succeeded" && res.ArtifactID == "" {
 		mp4, dlErr := c.downloadContent(ctx, w, remoteID)
 		if dlErr != nil {
 			return StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "CONTENT_DOWNLOAD_FAILED"}, nil
 		}
 		opPrefix := "videoh3."
+		if post {
+			result, _ := raw["result"].(map[string]any)
+			sum := sha256.Sum256(mp4)
+			actual := hex.EncodeToString(sum[:])
+			input := asStr(result["input_sha256"])
+			if len(mp4) == 0 || asStr(result["output_sha256"]) != actual || len(input) != 64 ||
+				(tr != nil && (tr.endpoint != w.Endpoint || tr.sourceSHA != input)) {
+				return StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "ARTIFACT_DIGEST_MISMATCH"}, nil
+			}
+			res.Output = map[string]any{"input_sha256": input, "output_sha256": actual,
+				"media": map[string]any{"sha256": actual, "size": len(mp4)}}
+		}
 		if w.Endpoint == "videos" {
 			// The generation runtime reports the muxed file under result,
 			// not at the outer task level. Never substitute the requested length.

@@ -15,8 +15,11 @@ from app.artifacts import ArtifactStore
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
-@pytest.mark.parametrize("jimeng", [False, True], ids=["h3", "jimeng"])
-def test_result_resumes_original_and_rechecks_scope(tmp_path, monkeypatch, jimeng):
+@pytest.mark.parametrize("channel", ["h3", "jimeng", "2k", "rife", "2k-rife"])
+def test_result_resumes_original_and_rechecks_scope(tmp_path, monkeypatch, channel):
+    jimeng = channel == "jimeng"
+    regen, rife = "2k" in channel, "rife" in channel
+    final = "postprocess_rife" if rife else "regenerate_2k" if regen else "generation"
     monkeypatch.setenv("VIDEO_ARTIFACT_SERVICE_URL", "https://station.invalid")
     monkeypatch.setenv("VIDEO_ARTIFACT_SERVICE_TOKEN", "x"*40)
     task = "vec-20261226000000-0001"
@@ -52,7 +55,7 @@ def test_result_resumes_original_and_rechecks_scope(tmp_path, monkeypatch, jimen
         assert record.status == "succeeded"
         asset = store.get(record.artifact_id, project)
     else:
-        asset = store.create_from_chunks(project_id=project, operation="videoh3.generation",
+        asset = store.create_from_chunks(project_id=project, operation="videoh3." + final,
             filename="shot.mp4", media_type="video/mp4", chunks=[raw])
         data = dict(taskId=task, projectId=project, userId=user, organizationId=org,
                     appId="video-engine-cluster", tool="videoh3.generate", source="mcp",
@@ -116,7 +119,25 @@ def test_result_resumes_original_and_rechecks_scope(tmp_path, monkeypatch, jimen
         data["archiveOnResult"] = True
         data["params"]["postprocess"] = {"rife": True}
         assert read().is_error
-        data["params"]["postprocess"] = {}
+        post = data["params"]["postprocess"] = {}
+        if regen or rife:
+            stages = data["stageOutputs"]
+            stages.update(generation="art_" + "1"*32, generation_sha256="a"*64,
+                          output_sha256=digest, media=dict(sha256=digest, size=len(raw)))
+            if regen:
+                post["regenerate_2k"] = dict(grid_mode="budget_1440p")
+                stages.update(regenerate_2k="art_" + "2"*32, regenerate_2k_input_sha256="a"*64,
+                              regenerate_2k_sha256="b"*64 if rife else digest)
+            if rife:
+                post["rife"] = dict(target_fps_num=48, target_fps_den=1)
+                stages.update(postprocess_rife_input_sha256="b"*64 if regen else "a"*64,
+                              postprocess_rife_sha256=digest)
+            stages[final] = asset.artifact_id
+            for key, bad in [(final, stages["generation"]), (final+"_input_sha256", "c"*64),
+                             ("output_sha256", "a"*64), ("media", dict(sha256=digest, size=len(raw)+1))]:
+                old, stages[key] = stages[key], bad
+                assert read().is_error
+                stages[key] = old
     assert not writes
     assert read().is_error  # Commit reached Station, reply lost.
     assert len(puts) == 1
@@ -129,6 +150,10 @@ def test_result_resumes_original_and_rechecks_scope(tmp_path, monkeypatch, jimen
     assert json.loads(result.content[0].text) == out
     assert asset.artifact_id not in str(out) and "download_path" not in out
     assert read().structured_content == out
+    if regen or rife:
+        stages[final+"_input_sha256"] = "d"*64
+        assert read().is_error
+        stages[final+"_input_sha256"] = "b"*64 if regen and rife else "a"*64
     denied = True
     assert read().is_error
     denied = False

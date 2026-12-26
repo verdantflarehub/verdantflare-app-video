@@ -20,6 +20,46 @@ def linked_runs(manifest):
             and isinstance(r.get("run_id"), str)}
 
 
+def _archive_stage(task, params, stages):
+    """Only the verified last output of a normalized generation chain is deliverable."""
+    if task.get("archiveOnResult") is not True or task.get("source") != "mcp":
+        return None
+    post = params.get("postprocess")
+    if post in (None, {}):
+        return None if "regenerate_2k" in stages or "postprocess_rife" in stages else "generation"
+    if not isinstance(post, dict) or set(post) - {"regenerate_2k", "rife"}:
+        return None
+    chain = ["generation"]
+    if "regenerate_2k" in post:
+        regen = post["regenerate_2k"]
+        if not isinstance(regen, dict) or regen.get("grid_mode") not in {"budget_1440p", "exact_2x"}:
+            return None
+        chain.append("regenerate_2k")
+    if "rife" in post:
+        if post["rife"] != {"target_fps_num": 48, "target_fps_den": 1}:
+            return None
+        chain.append("postprocess_rife")
+    if any(k in stages and k not in chain for k in ("regenerate_2k", "postprocess_rife")):
+        return None
+    previous = None
+    ids = set()
+    for stage in chain:
+        aid = stages.get(stage)
+        digest = stages.get(stage + "_sha256")
+        if (not isinstance(aid, str) or not re.fullmatch(r"art_[0-9a-f]{32}", aid) or aid in ids
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or (previous and stages.get(stage + "_input_sha256") != previous)):
+            return None
+        ids.add(aid)
+        previous = digest
+    media = stages.get("media")
+    if (task.get("outputArtifactId") != stages[chain[-1]] or stages.get("output_sha256") != previous
+            or not isinstance(media, dict) or media.get("sha256") != previous
+            or type(media.get("size")) is not int or media["size"] <= 0):
+        return None
+    return chain[-1]
+
+
 def _project(t, org, user, project, task_id, *, links=None):
     if not isinstance(t, dict) or t.get("organizationId") != org:
         return None
@@ -51,10 +91,12 @@ def _project(t, org, user, project, task_id, *, links=None):
         request = {"route": route, "model": "minimax-h3-ref2va"}
         media = {k: v for k, v in (media or {}).items()
                  if k in {"width", "height", "duration_seconds", "frames", "fps", "sha256", "size"}}
+    stage = _archive_stage(t, params, stages)
     return TaskRecord(
         video_task_id=tid, runtime_task_id=tid, project_id=pid, service=route, runtime_route=route,
-        provider_state={"archive_on_result": t.get("archiveOnResult") is True and t.get("source") == "mcp"
-                        and params.get("postprocess") in (None, {})},
+        provider_state={"archive_on_result": bool(stage), "archive_stage": stage,
+                        "postprocessed": bool(params.get("postprocess")) or
+                        "regenerate_2k" in stages or "postprocess_rife" in stages},
         request=request, authority={"organization_id": org, "user_id": owner},
         idempotency_key="", input_digest="" if shared else t.get("paramsDigest", ""), status=t["status"],
         runtime_stage=t.get("stage"), created_at=t["createdAt"], updated_at=t["updatedAt"],
