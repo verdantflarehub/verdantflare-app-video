@@ -1,0 +1,370 @@
+[
+  {
+    "tool": "video.create",
+    "operator": "videoh3.generate",
+    "source": "video-engine-cluster",
+    "args": {
+      "prompt": "private",
+      "duration_seconds": 5,
+      "route": "h3-fasth3"
+    },
+    "basis": {
+      "count": 1,
+      "duration_seconds": 5,
+      "route": "h3-fasth3",
+      "base_frames": 124,
+      "inference_steps": 8
+    }
+  },
+  {
+    "tool": "video.create",
+    "operator": "videoh3.generate",
+    "source": "video-engine-cluster",
+    "args": {
+      "prompt": "private",
+      "duration_seconds": 8,
+      "route": "h3-fasth3"
+    },
+    "basis": {
+      "count": 1,
+      "duration_seconds": 8,
+      "route": "h3-fasth3",
+      "base_frames": 192,
+      "inference_steps": 8
+    }
+  },
+  {
+    "tool": "video.create",
+    "operator": "videoh3.generate",
+    "source": "video-engine-cluster",
+    "args": {
+      "prompt": "private",
+      "duration_seconds": 5,
+      "route": "h3-singularity"
+    },
+    "basis": {
+      "count": 1,
+      "duration_seconds": 5,
+      "route": "h3-singularity",
+      "inference_steps": 4,
+      "base_frames": 124
+    }
+  },
+  {
+    "tool": "video.depth",
+    "operator": "videoh3.depth",
+    "source": "video-engine-cluster",
+    "args": {
+      "source_artifact_id": "vfa1_01990000-0000-7000-8000-000000000001"
+    },
+    "basis": {
+      "count": 1,
+      "output_format": "mp4"
+    }
+  },
+  {
+    "tool": "video.depth.generate",
+    "operator": "videoh3.depth",
+    "source": "video-engine-cluster",
+    "args": {
+      "source_artifact_id": "vfa1_01990000-0000-7000-8000-000000000001",
+      "output_format": "npz"
+    },
+    "basis": {
+      "count": 1,
+      "output_format": "npz"
+    }
+  },
+  {
+    "tool": "video.interpolate",
+    "operator": "videoh3.interpolate",
+    "source": "video-engine-cluster",
+    "args": {
+      "source_artifact_id": "vfa1_01990000-0000-7000-8000-000000000001"
+    },
+    "basis": {
+      "count": 1,
+      "target_fps_num": 48,
+      "target_fps_den": 1
+    }
+  },
+  {
+    "tool": "video.interpolate.generate",
+    "operator": "videoh3.interpolate",
+    "source": "video-engine-cluster",
+    "args": {
+      "source_artifact_id": "vfa1_01990000-0000-7000-8000-000000000001",
+      "target_fps_num": 60
+    },
+    "basis": {
+      "count": 1,
+      "target_fps_num": 60,
+      "target_fps_den": 1
+    }
+  },
+  {
+    "tool": "video.regenerate_2k",
+    "operator": "videoh3.regenerate2k",
+    "source": "video-engine-cluster",
+    "args": {
+      "source_artifact_id": "vfa1_01990000-0000-7000-8000-000000000001"
+    },
+    "basis": {
+      "count": 1,
+      "grid_mode": "budget_1440p"
+    }
+  },
+  {
+    "tool": "video.character_swap",
+    "operator": "h3charswap.swap",
+    "source": "video-minimax-h3-character-swap",
+    "args": {
+      "source_artifact_id": "vfa1_01990000-0000-7000-8000-000000000001",
+      "character_image_artifact_id": "vfa1_01990000-0000-7000-8000-000000000002",
+      "prompt": "private"
+    },
+    "basis": {
+      "count": 1,
+      "resolution_preset": "768p"
+    }
+  },
+  {
+    "tool": "video.lipsync",
+    "operator": "videolipsync.sync",
+    "source": "video-lipsync",
+    "args": {
+      "source_video_artifact_id": "vfa1_01990000-0000-7000-8000-000000000001",
+      "audio_artifact_id": "vfa1_01990000-0000-7000-8000-000000000002"
+    },
+    "basis": {
+      "count": 1,
+      "inference_steps": 20
+    }
+  },
+  {
+    "tool": "video.regenerate_2k.generate",
+    "operator": "videoh3.regenerate2k",
+    "source": "video-engine-cluster",
+    "args": {
+      "source_artifact_id": "vfa1_01990000-0000-7000-8000-000000000001",
+      "grid_mode": "exact_2x"
+    },
+    "basis": {
+      "count": 1,
+      "grid_mode": "exact_2x"
+    }
+  },
+  {
+    "tool": "video.character_swap.generate",
+    "operator": "h3charswap.swap",
+    "source": "video-minimax-h3-character-swap",
+    "args": {
+      "source_artifact_id": "vfa1_01990000-0000-7000-8000-000000000001",
+      "character_image_artifact_id": "vfa1_01990000-0000-7000-8000-000000000002",
+      "prompt": "private",
+      "resolution_preset": "480p"
+    },
+    "basis": {
+      "count": 1,
+      "resolution_preset": "480p"
+    }
+  },
+  {
+    "tool": "video.lipsync.generate",
+    "operator": "videolipsync.sync",
+    "source": "video-lipsync",
+    "args": {
+      "source_video_artifact_id": "vfa1_01990000-0000-7000-8000-000000000001",
+      "audio_artifact_id": "vfa1_01990000-0000-7000-8000-000000000002",
+      "inference_steps": 32
+    },
+    "basis": {
+      "count": 1,
+      "inference_steps": 32
+    }
+  },
+  {
+    "tool": "video.motion_transfer",
+    "operator": "h3motion.transfer",
+    "source": "video-minimax-h3-motion-transfer",
+    "args": {
+      "source_artifact_id": "vfa1_01990000-0000-7000-8000-000000000001",
+      "character_image_artifact_id": "vfa1_01990000-0000-7000-8000-000000000002",
+      "quality_preset": "draft"
+    },
+    "basis": {
+      "count": 1,
+      "quality_preset": "draft"
+    }
+  },
+  {
+    "tool": "video.tela.render",
+    "operator": "tela.render",
+    "source": "tela",
+    "args": {
+      "mode": "T2VA",
+      "prompt": "private",
+      "version": "0.5.22",
+      "revision": "local-test",
+      "seed": 7,
+      "width": 1344,
+      "height": 768,
+      "seconds": 5.25
+    },
+    "basis": {
+      "count": 1,
+      "mode": "T2VA",
+      "width": 1344,
+      "height": 768,
+      "seconds": 5.25,
+      "frames": 141
+    }
+  },
+  {
+    "tool": "video.tela.render",
+    "operator": "tela.render",
+    "source": "tela",
+    "args": {
+      "mode": "I2VA",
+      "prompt": "private",
+      "version": "0.5.22",
+      "revision": "local-test",
+      "seed": 7,
+      "first": "vfa1_01990000-0000-7000-8000-000000000001",
+      "width": 1344,
+      "height": 768,
+      "seconds": 5,
+      "window_frames": 209
+    },
+    "basis": {
+      "count": 1,
+      "mode": "I2VA",
+      "width": 1344,
+      "height": 768,
+      "seconds": 5,
+      "frames": 124,
+      "window_frames": 209
+    }
+  },
+  {
+    "tool": "video.tela.render",
+    "operator": "tela.render",
+    "source": "tela",
+    "args": {
+      "mode": "Dub",
+      "prompt": "private",
+      "version": "0.5.22",
+      "revision": "local-test",
+      "seed": 7,
+      "source": "vfa1_01990000-0000-7000-8000-000000000001"
+    },
+    "basis": {
+      "count": 1,
+      "mode": "Dub"
+    }
+  },
+  {
+    "tool": "video.tela.render",
+    "operator": "tela.render",
+    "source": "tela",
+    "args": {
+      "mode": "FL2VA",
+      "prompt": "private",
+      "version": "0.5.22",
+      "revision": "local-test",
+      "seed": 7,
+      "width": 1344,
+      "height": 768,
+      "seconds": 6,
+      "first": "vfa1_01990000-0000-7000-8000-000000000001",
+      "last": "vfa1_01990000-0000-7000-8000-000000000001"
+    },
+    "basis": {
+      "mode": "FL2VA",
+      "count": 1,
+      "width": 1344,
+      "height": 768,
+      "seconds": 6,
+      "frames": 158
+    }
+  },
+  {
+    "tool": "video.tela.render",
+    "operator": "tela.render",
+    "source": "tela",
+    "args": {
+      "mode": "Extend",
+      "prompt": "private",
+      "version": "0.5.22",
+      "revision": "local-test",
+      "seed": 7,
+      "width": 1344,
+      "height": 768,
+      "seconds": 6,
+      "source": "vfa1_01990000-0000-7000-8000-000000000001"
+    },
+    "basis": {
+      "mode": "Extend",
+      "count": 1,
+      "width": 1344,
+      "height": 768,
+      "seconds": 6,
+      "frames": 158
+    }
+  },
+  {
+    "tool": "video.tela.render",
+    "operator": "tela.render",
+    "source": "tela",
+    "args": {
+      "mode": "REF2VA",
+      "prompt": "private",
+      "version": "0.5.22",
+      "revision": "local-test",
+      "seed": 7,
+      "source": "vfa1_01990000-0000-7000-8000-000000000001"
+    },
+    "basis": {
+      "mode": "REF2VA",
+      "count": 1
+    }
+  },
+  {
+    "tool": "video.tela.render",
+    "operator": "tela.render",
+    "source": "tela",
+    "args": {
+      "mode": "Inpaint",
+      "prompt": "private",
+      "version": "0.5.22",
+      "revision": "local-test",
+      "seed": 7,
+      "source": "vfa1_01990000-0000-7000-8000-000000000001",
+      "mask": "vfa1_01990000-0000-7000-8000-000000000001",
+      "denoise": 0.55
+    },
+    "basis": {
+      "mode": "Inpaint",
+      "count": 1
+    }
+  },
+  {
+    "tool": "video.tela.render",
+    "operator": "tela.render",
+    "source": "tela",
+    "args": {
+      "mode": "FaceFix",
+      "prompt": "private",
+      "version": "0.5.22",
+      "revision": "local-test",
+      "seed": 7,
+      "source": "vfa1_01990000-0000-7000-8000-000000000001",
+      "mask": "vfa1_01990000-0000-7000-8000-000000000001",
+      "denoise": 0.55
+    },
+    "basis": {
+      "mode": "FaceFix",
+      "count": 1
+    }
+  }
+]
