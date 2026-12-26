@@ -124,6 +124,34 @@ class VideoServer(MCPServer):
                 reply = _result({"error": {"code": code}})
                 reply.is_error = True
                 return reply
+        if base == "video.lipsync" or (name == "video.preflight" and isinstance(arguments, dict) and (
+                "lipsync" in (arguments.get("route"), arguments.get("mode"), arguments.get("operation"))
+                or arguments.get("model") == "latentsync-1.6" or arguments.get("audio_artifact_id") is not None)):
+            from . import lipsync_fixed
+            from .film_archive import h3_result
+            try:
+                if not isinstance(arguments, dict):
+                    raise ValueError("invalid_lipsync")
+                if name in ("video.preflight", "video.lipsync", "video.lipsync.generate"):
+                    data = await asyncio.to_thread(lipsync_fixed.invoke, executor, authorize, _active_ratings(),
+                                                   arguments, name == "video.preflight")
+                    return _result(data if name == "video.preflight" else _task_summary(data))
+                task = arguments.get("video_task_id")
+                if (set(arguments) != {"video_task_id"} or not isinstance(task, str)
+                        or not h3_history.LIP_ID.fullmatch(task)):
+                    raise ValueError("invalid_task")
+                if name == "video.lipsync.result":
+                    return _result(await asyncio.to_thread(h3_result, executor, task, _is_task_nsfw,
+                                                           expected="lipsync"))
+                if name == "video.lipsync.status":
+                    result = await super().call_tool(name, arguments, context)
+                    if not result.is_error:
+                        return _result(_task_summary(result.structured_content or {}))
+                raise ValueError("lipsync_unavailable")
+            except (ValueError, KeyError, RuntimeError, OSError, httpx.HTTPError, ArtifactError):
+                reply = _result({"error": {"code": "lipsync_unavailable"}})
+                reply.is_error = True
+                return reply
         if (name == "video.preflight" and isinstance(arguments, dict)
                 and (arguments.get("source_artifact_id") is not None or arguments.get("route") == "regenerate_2k")
                 and not any(arguments.get(k) in ("motion_transfer", "character_swap", "lipsync")
@@ -1846,7 +1874,7 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
     if execution_proof_only:
         if operator_forward.operator_for_task(tid):
             raise ValueError("unsupported_result_mode")
-    elif h3_history._ID.fullmatch(tid):
+    elif h3_history._ID.fullmatch(tid) or h3_history.LIP_ID.fullmatch(tid):
         import sqlite3
         import subprocess
         from .film_archive import h3_result
@@ -2271,10 +2299,12 @@ async def internal_h3_archive(request: Request):
     import subprocess
     import sqlite3
 
-    token = os.getenv("VIDEO_H3_ARCHIVE_TOKEN", "")
+    lip = request.url.path == "/internal/lipsync/archive"
+    token = os.getenv("VIDEO_LIPSYNC_ARCHIVE_TOKEN" if lip else "VIDEO_H3_ARCHIVE_TOKEN", "")
+    other = os.getenv("VIDEO_H3_ARCHIVE_TOKEN" if lip else "VIDEO_LIPSYNC_ARCHIVE_TOKEN", "")
     auth = request.headers.getlist("authorization")
     if (len(token) < 32 or not token.isascii() or any(c.isspace() for c in token)
-            or token in expected_video_bearer_tokens() or token == os.getenv("TELA_SUBMIT_TOKEN")
+            or token == other or token in expected_video_bearer_tokens() or token == os.getenv("TELA_SUBMIT_TOKEN")
             or len(auth) != 1 or not hmac.compare_digest(auth[0].encode(), ("Bearer " + token).encode())):
         return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
     actor = {}
@@ -2293,7 +2323,7 @@ async def internal_h3_archive(request: Request):
         args = json.loads(data)
         if (not isinstance(args, dict) or set(args) != {"task_id", "project_id", "sha256"}
                 or not all(isinstance(v, str) and v for v in args.values())
-                or not h3_history._ID.fullmatch(args["task_id"]) or not SHA256.fullmatch(args["sha256"])):
+                or not (h3_history.LIP_ID if lip else h3_history._ID).fullmatch(args["task_id"]) or not SHA256.fullmatch(args["sha256"])):
             raise ValueError("invalid_request")
         result = await asyncio.to_thread(h3_result, executor, args["task_id"], _is_task_nsfw, pending=args)
         return JSONResponse(dict(task_id=result["task_id"], project_id=result["project_id"],
@@ -2308,7 +2338,7 @@ async def internal_h3_archive(request: Request):
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         raw_path = request.url.path
-        if raw_path == "/internal/h3/archive" and request.method == "POST":
+        if raw_path in ("/internal/h3/archive", "/internal/lipsync/archive") and request.method == "POST":
             return await internal_h3_archive(request)
         norm_path = raw_path[len("/video"):] if raw_path.startswith("/video/") else raw_path
         if (norm_path == "/health" or raw_path.startswith("/runtime-artifacts/") or

@@ -84,9 +84,11 @@ def _verified_file(store, project, aid, expected, operation):
 
 
 def archive(store, actor, job, result, *, tela=False, jimeng=False, stage="generation"):
-    if stage not in {"generation", "regenerate_2k", "postprocess_rife", "depth"}:
+    if stage not in {"generation", "regenerate_2k", "postprocess_rife", "depth", "lipsync"}:
         raise ValueError("invalid_archive_stage")
     operation = "tela.output" if tela else ("video.result" if jimeng else "videoh3." + stage)
+    if stage == "lipsync":
+        operation = "videolipsync.lipsync"
     # Keep the existing single-shot tables. vec- and video_task_ keys are disjoint.
     table = "tela_originals" if tela else "h3_originals"
     job = dict(job)  # Automatic collection passes a sqlite3.Row.
@@ -261,10 +263,18 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="gen
     if "fixed_inputs" in state:
         from .tela_inputs import resolve
         versions = []
+        admitted = {"source": record.request["source_artifact_id"]}
+        if stage == "lipsync":
+            admitted["audio"] = record.request["audio_artifact_id"]
         resolve(store, actor, project, state["fixed_inputs"], restore=False, resolved_versions=versions,
-                admitted={"source": record.request["source_artifact_id"]})
-        if len(versions) != 1 or versions[0]["sha256"] != state["source_sha256"]:
+                admitted=admitted)
+        digests = {"vfa1_" + v["version_id"]: v["sha256"] for v in versions}
+        if any(digests.get(fixed) != state[role + "_sha256"] for role, fixed in state["fixed_inputs"].items()):
             raise ValueError("film_source_mismatch")
+        if stage == "lipsync":
+            from .lipsync_fixed import check_ratings
+            from .server import _active_ratings
+            check_ratings(_active_ratings(), versions)
     fixed = state.get("fixed_media_id")
     if fixed:
         # A completed operator receipt survives the loss of the entire local cache.

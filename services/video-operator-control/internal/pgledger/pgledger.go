@@ -335,6 +335,9 @@ func (l *Ledger) PendingArchives(parent context.Context) ([]operator.Task, error
 func (l *Ledger) PendingH3Archives(parent context.Context) ([]operator.Task, error) {
 	return l.pendingArchives(parent, "video-engine-cluster")
 }
+func (l *Ledger) PendingLipSyncArchives(parent context.Context) ([]operator.Task, error) {
+	return l.pendingArchives(parent, "video-lipsync")
+}
 func (l *Ledger) pendingArchives(parent context.Context, app string) ([]operator.Task, error) {
 	ctx, cancel := l.ctx(parent)
 	defer cancel()

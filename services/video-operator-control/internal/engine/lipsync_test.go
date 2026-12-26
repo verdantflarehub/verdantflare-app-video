@@ -23,6 +23,10 @@ func TestLipSyncSubmitPollAndStrictPayload(t *testing.T) {
 			t.Fatal(err)
 		}
 		meta := artifactMetadata{SchemaVersion: 1, ArtifactID: item.id, ProjectID: "proj-1", Filename: item.fn, SHA256: item.sha, Size: 12}
+		meta.MediaType = "video/mp4"
+		if item.id == audID {
+			meta.MediaType = "audio/wav"
+		}
 		raw, _ := json.Marshal(meta)
 		if err := os.WriteFile(filepath.Join(dir, "metadata.json"), raw, 0o644); err != nil {
 			t.Fatal(err)
@@ -47,6 +51,7 @@ func TestLipSyncSubmitPollAndStrictPayload(t *testing.T) {
 				"video_task_id":   strings.TrimPrefix(r.URL.Path, "/v1/lipsync/"),
 				"status":          "succeeded",
 				"worker_settled":  true,
+				"result":          map[string]any{"input_video_sha256": vidSHA, "input_audio_sha256": audSHA, "output_sha256": "7153db8518100b8eef325c8c2128b288dcd90bc7b9700a722b8e6a7fc64a6430"},
 				"runtime_metrics": map[string]any{"faces_detected_frames": 144, "high_yaw_degraded_frames": 12},
 				"media":           map[string]any{"frames": 144, "frame_rate": "24/1"},
 			})
@@ -89,7 +94,21 @@ func TestLipSyncSubmitPollAndStrictPayload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Poll failed: %v", err)
 	}
+	if res.Output["input_video_sha256"] != vidSHA || res.Output["input_audio_sha256"] != audSHA || res.Output["media"].(map[string]any)["size"] != len("fake-mp4-bytes") {
+		t.Fatal("missing receipt")
+	}
 	if res.Status != "succeeded" || !strings.HasPrefix(res.ArtifactID, "art_") || res.Output["runtime_metrics"] == nil {
 		t.Fatalf("unexpected Poll result: %+v", res)
+	}
+	wrong := map[string]any{"project_id": "proj-2", "source_video_artifact_id": vidID, "audio_artifact_id": audID}
+	if _, _, err := client.buildEnginePayload(wl, "other", wrong); err == nil {
+		t.Fatal("cross-project inputs accepted")
+	}
+	client.mu.Lock()
+	client.tracked["vls-1-lipsync"].lipAudioSHA = strings.Repeat("c", 64)
+	client.mu.Unlock()
+	bad, err := client.Poll(context.Background(), wl, "vls-1-lipsync", "proj-1")
+	if err != nil || bad.Status != "failed" || bad.ErrorCode != "ARTIFACT_DIGEST_MISMATCH" || bad.ArtifactID != "" {
+		t.Fatal("accepted wrong audio")
 	}
 }

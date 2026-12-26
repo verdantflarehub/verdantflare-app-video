@@ -1084,6 +1084,19 @@ func (s *Server) submitLocal(ctx context.Context, source string, p principal, to
 	}
 	_, normalized := params["postprocess"].(map[string]any)
 	archive := tool.Name == "videoh3.generate" && normalized
+	if tool.Name == "videolipsync.sync" {
+		_, hasSource := args["fixed_source_id"]
+		_, hasAudio := args["fixed_audio_id"]
+		if hasSource || hasAudio {
+			video, _ := args["fixed_source_id"].(string)
+			audio, _ := args["fixed_audio_id"].(string)
+			if source != "mcp" || !fixedMedia.MatchString(video) || !fixedMedia.MatchString(audio) || video == audio || input == "" || input == params["audio_artifact_id"] {
+				return Task{}, false, 400, errors.New("INVALID_ARGUMENT: invalid lip sync bindings")
+			}
+			fixedInputs = map[string]string{"source": video, "audio": audio}
+			archive = true
+		}
+	}
 	if tool.Name == "videoh3.regenerate2k" || tool.Name == "videoh3.interpolate" || tool.Name == "videoh3.depth" {
 		if fixed, supplied := args["fixed_source_id"]; supplied {
 			id, _ := fixed.(string)

@@ -166,7 +166,7 @@ func Run(profile operator.Profile, plan func([]engine.Workload) cluster.Planner)
 
 	if appID == "tela" {
 		go srv.RunTelaArchive(ctx)
-	} else if appID == profiles.EngineClusterAppID {
+	} else if appID == profiles.EngineClusterAppID || appID == profiles.LipSyncAppID {
 		go srv.RunH3Archive(ctx)
 	}
 	addr := env("LISTEN_ADDR", ":8080")

@@ -11,6 +11,7 @@ from .delivery import CALLER, ExecutionError, project_head
 from .tasks import TaskRecord, TaskNotFound
 
 _ID = re.compile(r"vec-[0-9]{14}-[0-9]{4,}")
+LIP_ID = re.compile(r"vls-[0-9]{14}-[0-9]{4,}")
 _ROUTES = {"h3-fasth3", "h3-singularity"}
 
 
@@ -35,7 +36,7 @@ def _archive_stage(task, params, stages):
         post = {}
     if not isinstance(post, dict) or set(post) - {"regenerate_2k", "rife"}:
         return None
-    initial = PROCESSING.get(task.get("tool"), "generation")
+    initial = "lipsync" if task.get("tool") == "videolipsync.sync" else PROCESSING.get(task.get("tool"), "generation")
     if initial != "generation" and (post and (initial != "regenerate_2k" or set(post) != {"rife"})
                                     or initial == "depth" and params.get("output_format") != "mp4"):
         return None
@@ -74,12 +75,17 @@ def _project(t, org, user, project, task_id, *, links=None, processing=False):
     if not isinstance(t, dict) or t.get("organizationId") != org:
         return None
     tid, pid = t.get("taskId"), t.get("projectId")
-    if not isinstance(tid, str) or not _ID.fullmatch(tid) or (task_id and tid != task_id):
+    lip = bool(processing and LIP_ID.fullmatch(task_id))
+    if not isinstance(tid, str) or not (LIP_ID if lip else _ID).fullmatch(tid) or (task_id and tid != task_id):
         return None
     if not isinstance(pid, str) or not pid or (project and pid != project):
         return None
     initial = PROCESSING.get(t.get("tool")) if processing and task_id else None
-    if t.get("appId") != op.ENGINE_CLUSTER or (not initial and t.get("tool") != "videoh3.generate") or t.get("hidden"):
+    if lip:
+        if t.get("appId") != op.LIPSYNC or t.get("tool") != "videolipsync.sync" or t.get("hidden"):
+            return None
+        initial = "lipsync"
+    elif t.get("appId") != op.ENGINE_CLUSTER or (not initial and t.get("tool") != "videoh3.generate") or t.get("hidden"):
         return None
     owner = t.get("userId")
     shared = owner != user
@@ -94,14 +100,22 @@ def _project(t, org, user, project, task_id, *, links=None, processing=False):
         stage = _archive_stage(t, params, stages)
         if (shared or not stage or t.get("status") != "succeeded" or t.get("stage") != "completed"
                 or not isinstance(native, str) or not re.fullmatch(r"art_[0-9a-f]{32}", native)
-                or native != params.get("source_artifact_id") or not isinstance(fixed, dict)
-                or set(fixed) != {"source"} or native == t.get("outputArtifactId")):
+                or native != params.get("source_video_artifact_id" if lip else "source_artifact_id") or not isinstance(fixed, dict)
+                or set(fixed) != ({"source", "audio"} if lip else {"source"}) or native == t.get("outputArtifactId")):
             return None
+        request = {"source_artifact_id": native}
+        if lip:
+            audio = params.get("audio_artifact_id")
+            if (not isinstance(audio, str) or not re.fullmatch(r"art_[0-9a-f]{32}", audio)
+                    or audio in (native, t["outputArtifactId"])):
+                return None
+            request["audio_artifact_id"] = audio
         return TaskRecord(video_task_id=tid, runtime_task_id=tid, project_id=pid, service=initial,
-            runtime_route=initial, runtime_stage=t["stage"], status="succeeded", request={"source_artifact_id": native},
+            runtime_route=initial, runtime_stage=t["stage"], status="succeeded", request=request,
             authority={"organization_id": org, "user_id": owner}, idempotency_key="", input_digest="",
             provider_state={"archive_on_result": True, "archive_stage": stage, "fixed_inputs": fixed,
                             "archive_pending": t.get("archivePending") is True, "fixed_media_id": t.get("fixedMediaId"),
+                            "audio_sha256": stages.get("lipsync_audio_sha256"),
                             "source_sha256": stages.get(initial + "_input_sha256")},
             created_at=t["createdAt"], updated_at=t["updatedAt"], artifact_id=t["outputArtifactId"],
             media=stages["media"])
@@ -139,8 +153,9 @@ def _project(t, org, user, project, task_id, *, links=None, processing=False):
 def records(project: str = "", *, task_id: str = "", read_client=None, output_id="", processing=False) -> list[TaskRecord]:
     caller = CALLER.get() or {}
     user, org = caller.get("user_id"), caller.get("organization_id")
-    url = op.operator_url(op.ENGINE_CLUSTER)
-    if not url or not user or not org or (task_id and not _ID.fullmatch(task_id)):
+    lip = processing and LIP_ID.fullmatch(task_id)
+    url = op.operator_url(op.LIPSYNC if lip else op.ENGINE_CLUSTER)
+    if not url or not user or not org or (task_id and not lip and not _ID.fullmatch(task_id)):
         return []
     parts = urlsplit(url)
     path = parts.path.rstrip("/").removesuffix("/mcp") + "/api/v1/tasks"
@@ -185,7 +200,7 @@ def records(project: str = "", *, task_id: str = "", read_client=None, output_id
 
 
 def get(store, task_id, *, read_client=None, processing=False):
-    if not task_id.startswith("vec-"):
+    if not task_id.startswith("vec-") and not (processing and LIP_ID.fullmatch(task_id)):
         return store.get(task_id)
     rows = records(task_id=task_id, read_client=read_client, processing=processing)
     if not rows:

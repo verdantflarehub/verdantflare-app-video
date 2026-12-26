@@ -701,6 +701,11 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 					}
 				}
 			}
+			if w.Endpoint == "lipsync" && res.Output != nil {
+				t.StageOutputs["lipsync_input_sha256"] = res.Output["input_video_sha256"]
+				t.StageOutputs["lipsync_audio_sha256"] = res.Output["input_audio_sha256"]
+				t.StageOutputs["lipsync_sha256"] = res.Output["output_sha256"]
+			}
 			if (w.Endpoint == "lipsync" || w.Endpoint == "videos") && res.Output != nil {
 				for _, k := range []string{"output_sha256", "runtime_metrics", "media"} {
 					if v, ok := res.Output[k]; ok && v != nil {

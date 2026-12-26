@@ -14,7 +14,11 @@ import (
 
 func (t Task) pendingH3() bool {
 	digest, _ := t.StageOutputs["output_sha256"].(string)
-	return t.AppID == "video-engine-cluster" && (t.Tool == "videoh3.generate" || t.ProcessesVideo()) &&
+	eligible := t.AppID == "video-engine-cluster" && (t.Tool == "videoh3.generate" || t.ProcessesVideo())
+	if t.AppID == "video-lipsync" {
+		eligible = t.Tool == "videolipsync.sync" && len(t.FixedInputs) == 2 && fixedMedia.MatchString(t.FixedInputs["source"]) && fixedMedia.MatchString(t.FixedInputs["audio"])
+	}
+	return eligible &&
 		t.Source == "mcp" && t.ArchiveOnResult && t.ArchivePending && t.FixedMediaID == "" &&
 		!t.Hidden && t.Status == "succeeded" && t.Stage == "completed" && t.OutputArtifact != "" &&
 		t.UserID != "" && t.OrganizationID != "" && t.ProjectID != "" && outputDigest.MatchString(digest)
@@ -25,9 +29,23 @@ func (s *Server) RunH3Archive(ctx context.Context) {
 	ledger, ok := s.Ledger.(interface {
 		PendingH3Archives(context.Context) ([]Task, error)
 	})
+	if !ok {
+		return
+	}
+	query := ledger.PendingH3Archives
 	token := os.Getenv("VIDEO_H3_ARCHIVE_TOKEN")
-	if !ok || len(token) < 32 || strings.ContainsAny(token, " \t\n\r") {
-		log.Print("H3 automatic archive not configured")
+	if s.Profile.AppID == "video-lipsync" {
+		lip, supported := s.Ledger.(interface {
+			PendingLipSyncArchives(context.Context) ([]Task, error)
+		})
+		if !supported {
+			return
+		}
+		query = lip.PendingLipSyncArchives
+		token = os.Getenv("VIDEO_LIPSYNC_ARCHIVE_TOKEN")
+	}
+	if len(token) < 32 || strings.ContainsAny(token, " \t\n\r") {
+		log.Print("Video automatic archive not configured")
 		return
 	}
 	ticker := time.NewTicker(10 * time.Second)
@@ -37,17 +55,17 @@ func (s *Server) RunH3Archive(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			pending, err := ledger.PendingH3Archives(ctx)
+			pending, err := query(ctx)
 			if err != nil {
-				log.Print("H3 archive query deferred")
+				log.Print("Video archive query deferred")
 				continue
 			}
 			for _, t := range pending {
 				if ctx.Err() != nil {
 					return
 				}
-				if t.pendingH3() && !s.archiveH3(ctx, t, token) {
-					log.Printf("H3 archive deferred for %s", t.TaskID)
+				if t.AppID == s.Profile.AppID && t.pendingH3() && !s.archiveH3(ctx, t, token) {
+					log.Printf("Video archive deferred for %s", t.TaskID)
 				}
 			}
 		}
@@ -60,7 +78,11 @@ func (s *Server) archiveH3(ctx context.Context, t Task, token string) bool {
 	}
 	digest := t.StageOutputs["output_sha256"].(string)
 	body, _ := json.Marshal(map[string]string{"task_id": t.TaskID, "project_id": t.ProjectID, "sha256": digest})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://video-mcp-server:8000/internal/h3/archive", bytes.NewReader(body))
+	path := "/internal/h3/archive"
+	if t.AppID == "video-lipsync" {
+		path = "/internal/lipsync/archive"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://video-mcp-server:8000"+path, bytes.NewReader(body))
 	if err != nil {
 		return false
 	}

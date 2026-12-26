@@ -93,12 +93,13 @@ type Client interface {
 }
 
 type trackedStage struct {
-	sourceSHA    string
-	remoteID     string
-	projectID    string
-	endpoint     string
-	reclaimProof map[string]any
-	gpuEpoch     int64
+	sourceSHA                string
+	lipVideoSHA, lipAudioSHA string
+	remoteID                 string
+	projectID                string
+	endpoint                 string
+	reclaimProof             map[string]any
+	gpuEpoch                 int64
 }
 
 // HTTPClient is the production adapter for the Python engines.
@@ -593,6 +594,10 @@ func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload ma
 		if err != nil {
 			return nil, "", err
 		}
+		if vidMeta.ProjectID != proj || audMeta.ProjectID != proj || vidMeta.ArtifactID != srcVid || audMeta.ArtifactID != audioArt ||
+			vidMeta.MediaType != "video/mp4" || audMeta.MediaType != "audio/wav" || len(vidMeta.SHA256) != 64 || len(audMeta.SHA256) != 64 {
+			return nil, "", errors.New("invalid lip sync source")
+		}
 		guidance := 1.5
 		switch g := payload["guidance_scale"].(type) {
 		case float64:
@@ -662,7 +667,7 @@ func (c *HTTPClient) Submit(ctx context.Context, w Workload, taskID string, payl
 	if c.tracked == nil {
 		c.tracked = map[string]*trackedStage{}
 	}
-	c.tracked[taskID] = &trackedStage{remoteID: remoteID, projectID: proj, endpoint: w.Endpoint, sourceSHA: asStr(body["source_sha256"])}
+	c.tracked[taskID] = &trackedStage{remoteID: remoteID, projectID: proj, endpoint: w.Endpoint, sourceSHA: asStr(body["source_sha256"]), lipVideoSHA: asStr(body["source_video_sha256"]), lipAudioSHA: asStr(body["audio_sha256"])}
 	c.mu.Unlock()
 	return nil
 }
@@ -813,7 +818,7 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 		return res, nil
 	}
 	post := w.Endpoint == "interpolate" || w.Endpoint == "regenerate-2k" || w.Endpoint == "depth"
-	if post && st == "succeeded" {
+	if (post || w.Endpoint == "lipsync") && st == "succeeded" {
 		if asStr(raw["video_task_id"]) != remoteID {
 			return StageResult{Status: "failed", WorkerSettled: settled, ErrorCode: "ARTIFACT_IDENTITY_MISMATCH"}, nil
 		}
@@ -867,6 +872,14 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 			}
 		}
 		if w.Endpoint == "lipsync" {
+			result, _ := raw["result"].(map[string]any)
+			video, audio := asStr(result["input_video_sha256"]), asStr(result["input_audio_sha256"])
+			sum := sha256.Sum256(mp4)
+			if len(mp4) == 0 || asStr(result["output_sha256"]) != hex.EncodeToString(sum[:]) || len(video) != 64 || len(audio) != 64 ||
+				(tr != nil && (tr.endpoint != w.Endpoint || tr.lipVideoSHA != video || tr.lipAudioSHA != audio)) {
+				return StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "ARTIFACT_DIGEST_MISMATCH"}, nil
+			}
+			res.Output = map[string]any{"input_video_sha256": video, "input_audio_sha256": audio}
 			opPrefix = "videolipsync."
 		}
 		saved, sErr := c.saveArtifactBytes(proj, opPrefix+w.StageID, remoteID+".mp4", "video/mp4", mp4)
@@ -875,13 +888,12 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 		}
 		res.ArtifactID = saved.ArtifactID
 		if w.Endpoint == "lipsync" {
-			res.Output = map[string]any{"output_sha256": saved.SHA256}
+			res.Output["output_sha256"] = saved.SHA256
+			res.Output["media"] = map[string]any{"size": saved.Size, "sha256": saved.SHA256}
 			if rm, ok := raw["runtime_metrics"]; ok && rm != nil {
 				res.Output["runtime_metrics"] = rm
 			}
-			if md, ok := raw["media"]; ok && md != nil {
-				res.Output["media"] = md
-			}
+
 		}
 	}
 	return res, nil
