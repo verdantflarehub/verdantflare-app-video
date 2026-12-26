@@ -1,6 +1,7 @@
 package operator_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -8,8 +9,97 @@ import (
 	"testing"
 
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/engine"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/operator"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/profiles"
 )
+
+var forwardedUser = map[string]string{"X-User-Id": "u1", "X-Organization-Id": "org-1", "X-Forwarded-Tool-Alias": "true"}
+
+func TestOperatorDirectBinding(t *testing.T) {
+	for _, tc := range []struct {
+		p                          operator.Profile
+		name, tool, port, src, ref string
+	}{
+		{profiles.LipSyncProfile(), "lipsync", "videolipsync.sync", "8002", "source_video_artifact_id", "audio_artifact_id"},
+		{profiles.MotionTransferProfile(), "motion", "h3motion.transfer", "8003", "source_artifact_id", "character_image_artifact_id"},
+		{profiles.CharSwapProfile(), "charswap", "h3charswap.swap", "8004", "source_artifact_id", "character_image_artifact_id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stopped := false
+			s, _ := newServer(tc.p, profiles.SingleStagePlanner(tc.p.Workloads[0]), &stopped)
+			s.ProjectACL = allowProject{}
+			s.VerifyTelaCache = func(string, string, string) (string, error) { return strings.Repeat("a", 64), nil }
+			s.ProbeMotion = func(context.Context, string, string) (map[string]any, error) {
+				return map[string]any{"frames": 336}, nil
+			}
+			s.MotionValidationProject = "mine"
+			ids := []string{"vfa1_019b1234-4321-7123-8123-123456789abc", "vfa1_019b1234-4321-7123-8123-123456789abd"}
+			args := map[string]any{"project_id": "mine", "request_id": "direct", tc.src: ids[0], tc.ref: ids[1]}
+			if tc.name == "charswap" {
+				args["prompt"] = "replace actor"
+			}
+			call := func(tool string, want int) {
+				t.Helper()
+				w := do(s, "POST", "/mcp", mcpCall(tool, args), user)
+				if w.Code != want {
+					t.Fatalf("%d %s", w.Code, w.Body)
+				}
+				if strings.Contains(w.Body.String(), "art_") || strings.Contains(w.Body.String(), "art-lipsync") {
+					t.Fatal("public response contains a native ID")
+				}
+			}
+			token := strings.Repeat("b", 48)
+			prefix := "VIDEO_" + strings.ToUpper(tc.name)
+			t.Setenv(prefix+"_BIND_TOKEN", token)
+			t.Setenv(prefix+"_ARCHIVE_TOKEN", token)
+			call(tc.tool, 503)
+			t.Setenv(prefix+"_ARCHIVE_TOKEN", strings.Repeat("c", 48))
+			args["fixed_source_id"] = ids[0]
+			call(tc.tool, 400)
+			delete(args, "fixed_source_id")
+			calls := 0
+			s.VideoTransport = bindTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.URL.Host != "video-mcp-server:"+tc.port || r.URL.Path != "/internal/"+tc.name+"/bind" || r.Header.Get("Authorization") != "Bearer "+token {
+					t.Fatal("wrong bridge")
+				}
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Fatal(err)
+				}
+				rows := body["inputs"].([]any)
+				for i, row := range rows {
+					item := row.(map[string]any)
+					if item["artifact_id"] != ids[i] {
+						t.Fatal("wrong input")
+					}
+					item["native_id"] = "art_" + strings.Repeat([]string{"a", "b"}[i], 32)
+				}
+				if calls == 1 {
+					rows[0], rows[1] = rows[1], rows[0]
+				}
+				body["bindings"] = rows
+				delete(body, "inputs")
+				w := httptest.NewRecorder()
+				json.NewEncoder(w).Encode(body)
+				return w.Result(), nil
+			})
+			call(tc.tool, 503)
+			if tc.name == "motion" {
+				call("h3motion.preflight", 200)
+			}
+			if len(s.Ledger.List("org-1", "mine")) != 0 {
+				t.Fatal("unexpected task")
+			}
+			call(tc.tool, 200)
+			call(tc.tool, 200)
+			rows := s.Ledger.List("org-1", "mine")
+			if len(rows) != 1 || len(rows[0].FixedInputs) != 2 || !rows[0].ArchiveOnResult {
+				t.Fatal("missing fixed task")
+			}
+		})
+	}
+}
 
 type bindTransport func(*http.Request) (*http.Response, error)
 

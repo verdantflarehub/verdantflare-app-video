@@ -18,7 +18,7 @@ func TestFixedMotionReplay(t *testing.T) {
 	}
 	fixed := map[string]any{"source_artifact_id": "vfa1_019b1234-4321-7123-8123-123456789abc"}
 	args := map[string]any{"project_id": "mine", "request_id": "fixed", "source_artifact_id": "dance", "character_image_artifact_id": "target", "fixed_motion_inputs": fixed}
-	send := func() int { return do(s, "POST", "/mcp", mcpCall("h3motion.transfer", args), user).Code }
+	send := func() int { return do(s, "POST", "/mcp", mcpCall("h3motion.transfer", args), forwardedUser).Code }
 	fixed["character_image_artifact_id"] = "vfa1_019b1234-4321-7123-8123-123456789abd"
 	if send() != 409 {
 		t.Fatal("recipe gate")

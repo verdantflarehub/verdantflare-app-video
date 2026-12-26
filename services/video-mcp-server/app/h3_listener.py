@@ -8,12 +8,12 @@ from starlette.responses import Response
 
 BRIDGES = {
     8001: ("h3", ("VIDEO_H3_BIND_TOKEN", "VIDEO_H3_ARCHIVE_TOKEN")),
-    8002: ("lipsync", ("VIDEO_LIPSYNC_ARCHIVE_TOKEN",)),
-    8003: ("motion", ("VIDEO_MOTION_ARCHIVE_TOKEN",)),
-    8004: ("charswap", ("VIDEO_CHARSWAP_ARCHIVE_TOKEN",)),
+    8002: ("lipsync", ("VIDEO_LIPSYNC_BIND_TOKEN", "VIDEO_LIPSYNC_ARCHIVE_TOKEN")),
+    8003: ("motion", ("VIDEO_MOTION_BIND_TOKEN", "VIDEO_MOTION_ARCHIVE_TOKEN")),
+    8004: ("charswap", ("VIDEO_CHARSWAP_BIND_TOKEN", "VIDEO_CHARSWAP_ARCHIVE_TOKEN")),
 }
-PRIVATE_PATHS = {port: {f"/internal/{name}/archive"} for port, (name, _) in BRIDGES.items()}
-PRIVATE_PATHS[8001].add("/internal/h3/bind")
+PRIVATE_PATHS = {port: {f"/internal/{name}/archive", f"/internal/{name}/bind"}
+                 for port, (name, _) in BRIDGES.items()}
 PRIVATE_PREFIXES = tuple(f"{prefix}/internal/{name}/" for name, _ in BRIDGES.values()
                          for prefix in ("", "/video"))
 

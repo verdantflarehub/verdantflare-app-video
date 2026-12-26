@@ -129,17 +129,91 @@ func (s *Server) bindH3Inputs(ctx context.Context, p principal, tool string, arg
 	return fixed, 0, nil
 }
 
+func (s *Server) bindOperatorInputs(ctx context.Context, p principal, name string, args map[string]any) (int, error) {
+	fields := []string{"source_artifact_id", "character_image_artifact_id"}
+	binding := "fixed_swap_inputs"
+	switch name {
+	case "videolipsync.sync":
+		fields = []string{"source_video_artifact_id", "audio_artifact_id"}
+	case "h3motion.transfer", "h3motion.preflight":
+		fields = append(fields, "outfit_image_artifact_id", "environment_image_artifact_id")
+		binding = "fixed_motion_inputs"
+	case "h3charswap.swap":
+	default:
+		return 0, nil
+	}
+	spec, ok := s.Profile.tool(name)
+	if !ok {
+		return 404, errors.New("UNKNOWN_TOOL")
+	}
+	invalid := errors.New("INVALID_ARGUMENT: fixed operator inputs required")
+	project, _ := args["project_id"].(string)
+	if project == "" || project != strings.TrimSpace(project) {
+		return 400, invalid
+	}
+	if p.ProjectID != "" && p.ProjectID != project {
+		return 403, errors.New("PERMISSION_DENIED")
+	}
+	for _, key := range []string{"fixed_swap_inputs", "fixed_motion_inputs", "fixed_source_id", "fixed_audio_id", "station_inputs", "input_sha256"} {
+		if _, supplied := args[key]; supplied {
+			return 400, invalid
+		}
+	}
+	if _, _, err := spec.Normalize(args); err != nil {
+		return 400, invalid
+	}
+	var inputs []h3Input
+	for i, field := range fields {
+		raw, supplied := args[field]
+		if !supplied && i >= 2 {
+			continue
+		}
+		id, _ := raw.(string)
+		if !fixedMedia.MatchString(id) {
+			return 400, invalid
+		}
+		inputs = append(inputs, h3Input{Kind: field, Purpose: field, ID: id})
+	}
+	if s.stopped(ctx) {
+		return 409, errors.New("APP_STOPPED")
+	}
+	bound, status, err := s.resolveH3Inputs(ctx, p, project, name, inputs)
+	if err != nil {
+		return status, err
+	}
+	fixed := map[string]any{}
+	for _, b := range bound {
+		args[b.Kind] = b.Native
+		fixed[b.Kind] = b.ID
+	}
+	if name == "videolipsync.sync" {
+		args["fixed_source_id"], args["fixed_audio_id"] = bound[0].ID, bound[1].ID
+	} else {
+		args[binding] = fixed
+	}
+	return 0, nil
+}
+
 func (s *Server) resolveH3Inputs(ctx context.Context, p principal, project, tool string, inputs []h3Input) ([]h3Input, int, error) {
 	unavailable := errors.New("VIDEO_BIND_UNAVAILABLE")
-	token := os.Getenv("VIDEO_H3_BIND_TOKEN")
-	if len(token) < 32 || strings.ContainsAny(token, " \t\r\n") || token == os.Getenv("VIDEO_H3_ARCHIVE_TOKEN") {
+	endpoint, prefix := h3BridgeURL+"/internal/h3/bind", "VIDEO_H3"
+	switch s.Profile.AppID {
+	case "video-lipsync":
+		endpoint, prefix = "http://video-mcp-server:8002/internal/lipsync/bind", "VIDEO_LIPSYNC"
+	case "video-minimax-h3-motion-transfer":
+		endpoint, prefix = "http://video-mcp-server:8003/internal/motion/bind", "VIDEO_MOTION"
+	case "video-minimax-h3-character-swap":
+		endpoint, prefix = "http://video-mcp-server:8004/internal/charswap/bind", "VIDEO_CHARSWAP"
+	}
+	token := os.Getenv(prefix + "_BIND_TOKEN")
+	if len(token) < 32 || strings.ContainsAny(token, " \t\r\n") || token == os.Getenv(prefix+"_ARCHIVE_TOKEN") {
 		return nil, 503, unavailable
 	}
 	body, err := json.Marshal(map[string]any{"tool": tool, "project_id": project, "inputs": inputs})
 	if err != nil || len(body) > 128<<10 {
 		return nil, 400, invalidH3Input
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h3BridgeURL+"/internal/h3/bind", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, 503, unavailable
 	}

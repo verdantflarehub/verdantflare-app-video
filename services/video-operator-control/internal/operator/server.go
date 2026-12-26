@@ -1149,6 +1149,19 @@ func (s *Server) submitLocal(ctx context.Context, source string, p principal, to
 			if source != "mcp" || !fixedMedia.MatchString(video) || !fixedMedia.MatchString(audio) || video == audio || input == "" || input == params["audio_artifact_id"] {
 				return Task{}, false, 400, errors.New("INVALID_ARGUMENT: invalid lip sync bindings")
 			}
+			if s.ProjectACL == nil || s.VerifyTelaCache == nil {
+				return Task{}, false, 503, errors.New("PROJECT_UNAVAILABLE")
+			}
+			hashes := map[string]any{}
+			for field, kind := range map[string]string{"source_video_artifact_id": "tela-video", "audio_artifact_id": "tela-audio"} {
+				digest, err := s.VerifyTelaCache(projectID, params[field].(string), kind)
+				if err != nil {
+					return Task{}, false, 400, errors.New("INVALID_ARGUMENT: invalid lip sync input")
+				}
+				hashes[field] = digest
+			}
+			params["station_inputs"] = true
+			params["input_sha256"] = hashes
 			fixedInputs = map[string]string{"source": video, "audio": audio}
 			archive = true
 		}
@@ -1308,6 +1321,12 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			}
 			writeMCPToolResult(w, http.StatusOK, rpc.ID, out, false)
 			return
+		}
+		if r.Header.Get("X-Forwarded-Tool-Alias") != "true" {
+			if code, err := s.bindOperatorInputs(r.Context(), p, call.Name, call.Arguments); err != nil {
+				writeMCPToolError(w, code, rpc.ID, errCode(err), err.Error())
+				return
+			}
 		}
 		if tool, ok := s.Profile.tool(call.Name); ok && tool.Preflight {
 			_, projectID, params, _, code, err := s.validateInputs(r.Context(), p, "mcp", call.Name, call.Arguments)

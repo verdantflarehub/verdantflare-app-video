@@ -11,10 +11,11 @@ func TestFixedLipSyncReplay(t *testing.T) {
 	p := profiles.LipSyncProfile()
 	s, _ := newServer(p, profiles.SingleStagePlanner(p.Workloads[0]), &stopped)
 	s.ProjectACL = allowProject{}
+	s.VerifyTelaCache = func(string, string, string) (string, error) { return strings.Repeat("a", 64), nil }
 	const src = "vfa1_019b1234-4321-7123-8123-123456789abc"
 	const audio = "vfa1_019b1234-4321-7123-8123-123456789abd"
 	args := map[string]any{"source_video_artifact_id": "art_" + strings.Repeat("a", 32), "audio_artifact_id": "art_" + strings.Repeat("b", 32), "project_id": "mine", "request_id": "fixed", "fixed_source_id": src}
-	submit := func() int { return do(s, "POST", "/mcp", mcpCall("videolipsync.sync", args), user).Code }
+	submit := func() int { return do(s, "POST", "/mcp", mcpCall("videolipsync.sync", args), forwardedUser).Code }
 	if submit() != 400 {
 		t.Fatal("accepted partial binding")
 	}

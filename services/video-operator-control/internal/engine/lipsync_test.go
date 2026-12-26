@@ -74,6 +74,12 @@ func TestLipSyncSubmitPollAndStrictPayload(t *testing.T) {
 		"model":                    "latentsync-1.6",
 		"request_id":               "extra-must-be-stripped",
 	}
+	payload["station_inputs"] = true
+	payload["input_sha256"] = map[string]any{"source_video_artifact_id": vidSHA, "audio_artifact_id": vidSHA}
+	if err := client.Submit(context.Background(), wl, "vls-1-lipsync", payload, nil); err == nil || gotBody != nil {
+		t.Fatal("audio substitution reached runtime")
+	}
+	payload["input_sha256"].(map[string]any)["audio_artifact_id"] = audSHA
 	if err := client.Submit(context.Background(), wl, "vls-1-lipsync", payload, map[string]string{"X-VF-GPU-Lease-ID": "l1"}); err != nil {
 		t.Fatalf("Submit failed: %v", err)
 	}

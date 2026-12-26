@@ -210,8 +210,8 @@ func TestLipSyncToolsUnifiedLedgerIdempotencyAndStopGate(t *testing.T) {
 	if w := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), nil); w.Code != http.StatusForbidden {
 		t.Fatalf("anonymous call must be refused: %d", w.Code)
 	}
-	w1 := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), user)
-	w2 := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), user)
+	w1 := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), forwardedUser)
+	w2 := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), forwardedUser)
 	var r1, r2 struct {
 		Result map[string]any `json:"result"`
 		Error  any            `json:"error"`
@@ -226,8 +226,12 @@ func TestLipSyncToolsUnifiedLedgerIdempotencyAndStopGate(t *testing.T) {
 	if sc1["task_id"] == nil || sc1["task_id"] != sc2["task_id"] {
 		t.Fatalf("idempotent replay mismatch: %s | %s", w1.Body.String(), w2.Body.String())
 	}
-	if sc1["status"] != "unavailable" || sc1["artifact_id"] != nil || sc1["canonical_tool"] != "videolipsync.sync" {
+	if sc1["artifact_id"] != "art-lipsync" || sc1["canonical_tool"] != "videolipsync.sync" {
 		t.Fatalf("unexpected result %v", sc1)
+	}
+	public := do(srv, "POST", "/mcp", mcpCall("videolipsync.status", map[string]any{"task_id": sc1["task_id"]}), user)
+	if public.Code != 200 || !strings.Contains(public.Body.String(), `"status":"unavailable"`) || strings.Contains(public.Body.String(), "art-lipsync") {
+		t.Fatalf("unexpected public result %s", public.Body)
 	}
 	if saved, err := srv.Ledger.Get("org-1", sc1["task_id"].(string)); err != nil || saved.Status != "succeeded" {
 		t.Fatal("missing completed native task")
@@ -236,7 +240,7 @@ func TestLipSyncToolsUnifiedLedgerIdempotencyAndStopGate(t *testing.T) {
 		t.Fatalf("replay must not acquire again: %v", j.Snapshot())
 	}
 	args["inference_steps"] = 30.0
-	if w := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), user); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "IDEMPOTENCY_CONFLICT") || strings.Contains(w.Body.String(), `"error":{"code":-`) {
+	if w := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), forwardedUser); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "IDEMPOTENCY_CONFLICT") || strings.Contains(w.Body.String(), `"error":{"code":-`) {
 		t.Fatalf("same key different params must conflict via CallToolResult: %d %s", w.Code, w.Body.String())
 	}
 	ui := `{"tool":"videolipsync.sync","idempotencyKey":"ui-1","arguments":{"source_video_artifact_id":"art_v","audio_artifact_id":"art_a"}}`
@@ -265,7 +269,7 @@ func TestLipSyncToolsUnifiedLedgerIdempotencyAndStopGate(t *testing.T) {
 
 	stopped = true
 	args["request_id"] = "req-2"
-	if w := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), user); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "APP_STOPPED") {
+	if w := do(srv, "POST", "/mcp", mcpCall("videolipsync.sync", args), forwardedUser); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "APP_STOPPED") {
 		t.Fatalf("mcp must return APP_STOPPED: %d %s", w.Code, w.Body.String())
 	}
 	if w := do(srv, "POST", "/api/v1/tasks", ui, uh); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "APP_STOPPED") {
@@ -482,11 +486,11 @@ func TestMotionPreflightIsReadOnly(t *testing.T) {
 		return map[string]any{"frames": 336}, nil
 	}
 	args := map[string]any{"project_id": "project-a", "source_artifact_id": "dance", "character_image_artifact_id": "shuning"}
-	w := do(srv, "POST", "/mcp", mcpCall("h3motion.preflight", args), user)
+	w := do(srv, "POST", "/mcp", mcpCall("h3motion.preflight", args), forwardedUser)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "RECIPE_NOT_READY") {
 		t.Fatalf("unexpected response %d %s", w.Code, w.Body)
 	}
-	w = do(srv, "POST", "/mcp", mcpCall("h3motion.transfer", args), user)
+	w = do(srv, "POST", "/mcp", mcpCall("h3motion.transfer", args), forwardedUser)
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "RECIPE_NOT_READY") {
 		t.Fatal(w.Body)
 	}
@@ -495,7 +499,7 @@ func TestMotionPreflightIsReadOnly(t *testing.T) {
 		return "", errors.New("NOT_FOUND: input artifact unavailable in this project")
 	}
 	for _, action := range []string{"h3motion.preflight", "h3motion.transfer"} {
-		w = do(srv, "POST", "/mcp", mcpCall(action, args), user)
+		w = do(srv, "POST", "/mcp", mcpCall(action, args), forwardedUser)
 		if w.Code != http.StatusNotFound {
 			t.Fatal(action, w.Body)
 		}
@@ -505,13 +509,13 @@ func TestMotionPreflightIsReadOnly(t *testing.T) {
 		return nil, errors.New("INVALID_ARGUMENT: expected 24 fps CFR")
 	}
 	for _, action := range []string{"h3motion.preflight", "h3motion.transfer"} {
-		w = do(srv, "POST", "/mcp", mcpCall(action, args), user)
+		w = do(srv, "POST", "/mcp", mcpCall(action, args), forwardedUser)
 		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "24 fps") {
 			t.Fatal(action, w.Body)
 		}
 	}
 	delete(args, "character_image_artifact_id")
-	w = do(srv, "POST", "/mcp", mcpCall("h3motion.preflight", args), user)
+	w = do(srv, "POST", "/mcp", mcpCall("h3motion.preflight", args), forwardedUser)
 	if w.Code != http.StatusBadRequest {
 		t.Fatal(w.Body)
 	}
@@ -624,20 +628,20 @@ func TestMotionValidationProjectAdmission(t *testing.T) {
 	}
 	srv.MotionValidationProject = "validation-project"
 	args := map[string]any{"project_id": "other-project", "source_artifact_id": "dance", "character_image_artifact_id": "shuning", "request_id": "first"}
-	w := do(srv, "POST", "/mcp", mcpCall("h3motion.preflight", args), user)
+	w := do(srv, "POST", "/mcp", mcpCall("h3motion.preflight", args), forwardedUser)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"can_submit":false`) || !strings.Contains(w.Body.String(), `"blocked_reason":"RECIPE_NOT_READY"`) {
 		t.Fatal(w.Body)
 	}
-	w = do(srv, "POST", "/mcp", mcpCall("h3motion.transfer", args), user)
+	w = do(srv, "POST", "/mcp", mcpCall("h3motion.transfer", args), forwardedUser)
 	if w.Code != http.StatusConflict {
 		t.Fatal(w.Body)
 	}
 	args["project_id"] = srv.MotionValidationProject
-	w = do(srv, "POST", "/mcp", mcpCall("h3motion.preflight", args), user)
+	w = do(srv, "POST", "/mcp", mcpCall("h3motion.preflight", args), forwardedUser)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "validation_only") || !strings.Contains(w.Body.String(), `"can_submit":true`) || !strings.Contains(w.Body.String(), `"gpu_verified":false`) {
 		t.Fatal(w.Body)
 	}
-	w = do(srv, "POST", "/mcp", mcpCall("h3motion.transfer", args), user)
+	w = do(srv, "POST", "/mcp", mcpCall("h3motion.transfer", args), forwardedUser)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "queued") || !strings.Contains(w.Body.String(), "hmt-") {
 		t.Fatal(w.Body)
 	}

@@ -15,7 +15,42 @@ from .delivery import CALLER
 from .imports import UUID7
 
 
-def _bind(body):
+TOOLS = {"lipsync": ("videolipsync.sync",), "motion": ("h3motion.transfer", "h3motion.preflight"),
+         "charswap": ("h3charswap.swap",),
+         "h3": ("videoh3.generate", "videoh3.regenerate2k", "videoh3.interpolate", "videoh3.depth")}
+
+
+def _operator_inputs(name, project, inputs):
+    from . import lipsync_fixed, motion_fixed, tela_inputs
+    from .server import _active_ratings, authorize, executor
+
+    fixed = {item["kind"]: item["artifact_id"] for item in inputs}
+    if len(fixed) != len(inputs) or any(item["kind"] != item["purpose"] for item in inputs):
+        raise ValueError("invalid roles")
+    required = {"source_artifact_id", "character_image_artifact_id"}
+    if name == "lipsync":
+        required = {"source_video_artifact_id", "audio_artifact_id"}
+    allowed = motion_fixed.FIELDS.keys() if name == "motion" else required
+    if not required <= fixed.keys() <= allowed:
+        raise ValueError("invalid roles")
+    actor = authorize(executor.client, project)
+    store = executor.artifacts
+    if name == "lipsync":
+        versions = []
+        refs = dict(source=fixed["source_video_artifact_id"], audio=fixed["audio_artifact_id"])
+        local = tela_inputs.resolve(store, actor, project, refs, resolved_versions=versions)
+        lipsync_fixed.check_ratings(_active_ratings(), versions)
+        bound = dict(source_video_artifact_id=local["source"], audio_artifact_id=local["audio"])
+    else:
+        if name == "charswap":
+            store = store.swap_cache()
+        bound = motion_fixed.bind(store, _active_ratings(), actor, project, fixed)
+    if authorize(executor.client, project) != actor:
+        raise PermissionError("project access denied")
+    return [bound[item["kind"]] for item in inputs]
+
+
+def _bind(body, name="h3"):
     from .server import _processing_source, authorize, executor
 
     if not isinstance(body, dict) or set(body) != {"project_id", "tool", "inputs"}:
@@ -32,7 +67,11 @@ def _bind(body):
         fixed = item["artifact_id"]
         if not isinstance(fixed, str) or not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:]):
             raise ValueError("invalid version")
-    if tool == "videoh3.generate":
+    if tool not in TOOLS[name]:
+        raise ValueError("invalid tool")
+    if name != "h3":
+        native = _operator_inputs(name, project, inputs)
+    elif tool == "videoh3.generate":
         refs = {}
         for item in inputs:
             kind = item["kind"]
@@ -58,10 +97,12 @@ def _bind(body):
 async def handle(request):
     from .server import expected_video_bearer_tokens
 
-    secret = os.getenv("VIDEO_H3_BIND_TOKEN", "")
+    name = request.url.path.split("/")[2]
+    secret = os.getenv(f"VIDEO_{name.upper()}_BIND_TOKEN", "")
     other = ("VIDEO_H3_ARCHIVE_TOKEN", "VIDEO_LIPSYNC_ARCHIVE_TOKEN", "VIDEO_MOTION_ARCHIVE_TOKEN",
              "VIDEO_CHARSWAP_ARCHIVE_TOKEN", "TELA_SUBMIT_TOKEN", "TELA_CALLBACK_TOKEN",
              "VIDEO_ARTIFACT_SERVICE_TOKEN", "VIDEO_PROJECT_SERVICE_TOKEN")
+    other += tuple(f"VIDEO_{key.upper()}_BIND_TOKEN" for key in TOOLS if key != name)
     auth = request.headers.getlist("authorization")
     if (len(secret) < 32 or not secret.isascii() or any(c.isspace() for c in secret)
             or secret in expected_video_bearer_tokens() or any(secret == os.getenv(k) for k in other)
@@ -80,7 +121,7 @@ async def handle(request):
             if len(raw) + len(chunk) > 128 << 10:
                 return JSONResponse({"code": "INVALID_ARGUMENT"}, status_code=400)
             raw.extend(chunk)
-        reply = await asyncio.to_thread(_bind, json.loads(raw))
+        reply = await asyncio.to_thread(_bind, json.loads(raw), name)
         return JSONResponse(reply, headers={"Cache-Control": "no-store"})
     except PermissionError:
         return JSONResponse({"code": "FORBIDDEN"}, status_code=403)

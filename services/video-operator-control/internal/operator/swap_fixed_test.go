@@ -14,7 +14,7 @@ func TestFixedSwapReplay(t *testing.T) {
 	s.VerifyTelaCache = func(string, string, string) (string, error) { return strings.Repeat("a", 64), nil }
 	fixed := map[string]any{"source_artifact_id": "vfa1_019b1234-4321-7123-8123-123456789abc"}
 	args := map[string]any{"project_id": "mine", "prompt": "replace actor", "request_id": "fixed", "source_artifact_id": "dance", "character_image_artifact_id": "target", "fixed_swap_inputs": fixed}
-	send := func() int { return do(s, "POST", "/mcp", mcpCall("h3charswap.swap", args), user).Code }
+	send := func() int { return do(s, "POST", "/mcp", mcpCall("h3charswap.swap", args), forwardedUser).Code }
 	if send() != 400 {
 		t.Fatal("partial binding")
 	}

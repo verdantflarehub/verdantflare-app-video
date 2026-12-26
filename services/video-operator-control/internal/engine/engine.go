@@ -630,6 +630,12 @@ func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload ma
 			vidMeta.MediaType != "video/mp4" || audMeta.MediaType != "audio/wav" || len(vidMeta.SHA256) != 64 || len(audMeta.SHA256) != 64 {
 			return nil, "", errors.New("invalid lip sync source")
 		}
+		if payload["station_inputs"] == true {
+			admitted, _ := payload["input_sha256"].(map[string]any)
+			if len(admitted) != 2 || admitted["source_video_artifact_id"] != vidMeta.SHA256 || admitted["audio_artifact_id"] != audMeta.SHA256 {
+				return nil, "", errors.New("lip sync input changed after admission")
+			}
+		}
 		guidance := 1.5
 		switch g := payload["guidance_scale"].(type) {
 		case float64:
