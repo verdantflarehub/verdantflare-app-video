@@ -1,11 +1,13 @@
 """Price queries must never call a task or upload handler."""
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+import math
 import re
 
 import httpx
 from jsonschema import Draft202012Validator
 
+from . import operator_forward
 from .channel_errors import ChannelError
 from .execution_fields import LIMITS as LIMITS
 
@@ -19,9 +21,9 @@ SCHEMA = {
 UNITS = {"google": "USD", "grok": "USD", "fal": "USD", "apimart": "USD",
          "google-flow": "credits", "higgsfield": "credits", "jimeng": "credits"}
 GENERATORS = {"video.create", "video.generate"}
-OTHER_WORK = {"video.character_swap", "video.motion_transfer", "video.lipsync", "video.depth",
-              "video.sr", "video.interpolate", "video.regenerate_2k", "video.tela.render",
-              "video.production_shoot", "video.shot_generate"}
+PROCESSING = {"interpolate", "regenerate_2k", "depth", "lipsync", "motion_transfer",
+              "character_swap", "tela.render", "sr", "h3.latent.upscale"}
+SHOTS = {"video.production_shoot", "video.shot_generate"}
 
 
 def invalid(key):
@@ -122,6 +124,113 @@ def workflow_quote(result, workflow, quote):
     return result
 
 
+def h3_basis(route, seconds):
+    # Both H3 engines use the 24 fps, 17k+5 base grid before optional interpolation.
+    return dict(route=route, duration_seconds=seconds, base_frames=5 + ((seconds * 24 - 5 + 16) // 17) * 17,
+                inference_steps=4 if route == "h3-singularity" else 8)
+
+
+def tela_basis(args):
+    # Project only declared geometry. The operator owns inventory, weights and media validation.
+    spec = args["arguments"]
+    if args.get("source", "mcp") not in ("ui", "mcp"):
+        raise ValueError("source")
+    if spec.get("project_id", args["project_id"]) != args["project_id"]:
+        raise ValueError("project_id")
+    mode = spec.get("mode")
+    if mode not in ("T2VA", "I2VA", "FL2VA", "REF2VA", "Extend", "Dub", "Inpaint", "FaceFix"):
+        raise ValueError("mode")
+    required = {"I2VA": ("first",), "FL2VA": ("first", "last"), "Extend": ("source",),
+                "Dub": ("source",), "FaceFix": ("source", "mask"), "Inpaint": ("source", "mask")}
+    for key in required.get(mode, ()):
+        if not isinstance(spec.get(key), str) or not spec[key].strip():
+            raise ValueError(key)
+    if mode == "REF2VA" and not any(spec.get(k) for k in ("source", "reference", "audio")):
+        raise ValueError("reference")
+    if mode in ("Inpaint", "FaceFix"):
+        strength = spec.get("denoise")
+        if type(strength) not in (int, float) or not 0 < strength <= 1:
+            raise ValueError("denoise")
+    if not all(isinstance(spec.get(k), str) and spec[k].strip() for k in ("prompt", "revision", "version")):
+        raise ValueError("parameters")
+    if type(spec.get("seed")) is not int or not 0 <= spec["seed"] <= 2147483647:
+        raise ValueError("seed")
+    basis = {"mode": mode}
+    follow = mode == "REF2VA" and spec.get("source") is not None
+    if mode in ("Dub", "Inpaint", "FaceFix"):
+        if any(k in spec for k in ("width", "height", "seconds")):
+            raise ValueError("geometry")
+    else:
+        if not follow or "width" in spec or "height" in spec:
+            for k in ("width", "height"):
+                value = spec.get(k)
+                if type(value) is not int or not 32 <= value <= 2147483647 or value % 32:
+                    raise ValueError(k)
+                basis[k] = value
+        if not follow or "seconds" in spec:
+            seconds = spec.get("seconds")
+            if type(seconds) not in (int, float) or not 0 < seconds <= (2147483647 - 17) / 24:
+                raise ValueError("seconds")
+            basis.update(seconds=seconds, frames=5 + 17 * math.ceil((math.ceil(seconds * 24) - 5) / 17))
+    if "window_frames" in spec:
+        if (spec["window_frames"] not in (124, 209) or "example" in spec
+                or mode not in ("I2VA", "REF2VA", "FaceFix")):
+            raise ValueError("window_frames")
+        basis["window_frames"] = spec["window_frames"]
+    if "example" in spec:
+        if (spec["example"] != "crush" or not follow or not spec.get("reference")
+                or spec["seed"] != 1489 or "width" in basis or "seconds" in basis):
+            raise ValueError("example")
+        basis["frames"] = 73
+    return basis
+
+
+def processing_basis(service, args):
+    # Only report normalized cost drivers. No source ID, prompt or unverified media duration.
+    if service == "tela.render":
+        return tela_basis(args)
+    if any(k.endswith("_artifact_id") and isinstance(v, str) and not v.strip() for k, v in args.items()):
+        raise ValueError("media")
+    if service == "interpolate":
+        num, den = args.get("target_fps_num", 48), args.get("target_fps_den", 1)
+        if not 1 <= num <= 240:
+            raise ValueError("target_fps_num")
+        if not 1 <= den <= 1001:
+            raise ValueError("target_fps_den")
+        return dict(target_fps_num=num, target_fps_den=den)
+    if service == "lipsync":
+        if args.get("audio_mix_mode", "driver_wav") not in ("driver_wav", "source_audio", "mute"):
+            raise ValueError("audio_mix_mode")
+        steps = args.get("inference_steps", 20)
+        if not 10 <= steps <= 50:
+            raise ValueError("inference_steps")
+        if not 1 <= args.get("guidance_scale", 1.5) <= 3:
+            raise ValueError("guidance_scale")
+        return dict(inference_steps=steps)
+    if service in ("sr", "h3.latent.upscale"):
+        dims = {k: args[k] for k in ("target_width", "target_height") if args.get(k) is not None}
+        if any(v <= 0 for v in dims.values()):
+            raise ValueError("dimensions")
+        return dims
+    if service == "motion_transfer":
+        mode = args.get("environment_mode", "model_default")
+        if mode not in ("model_default", "reference_image") or (mode == "reference_image") != bool(args.get("environment_image_artifact_id")):
+            raise ValueError("environment_mode")
+    if service == "character_swap" and not args["prompt"].strip():
+        raise ValueError("prompt")
+    fields = {
+        "depth": ("output_format", ("mp4", "npz")),
+        "regenerate_2k": ("grid_mode", ("budget_1440p", "exact_2x")),
+        "character_swap": ("resolution_preset", ("768p", "480p")),
+        "motion_transfer": ("quality_preset", ("standard", "draft")),
+    }
+    key, choices = fields[service]
+    value = args.get(key, choices[0])
+    if value not in choices:
+        raise ValueError(key)
+    return {key: value}
+
+
 def estimate(executor, authorize, tool, args, schema):
     if not schema or not tool.startswith("video.") or tool == "video.budget":
         return {"error": {"code": "tool_not_found"}}
@@ -140,18 +249,69 @@ def estimate(executor, authorize, tool, args, schema):
     project = args.get("project_id")
     if "project_id" in required and not (project or "").strip():
         return invalid("project_id")
+    service = tool.removesuffix(".generate").removeprefix("video.")
+    processing = service in PROCESSING
     actor = None
     if project:
         try:
-            actor = authorize(executor.client, project, require_write=tool in GENERATORS)
+            actor = authorize(executor.client, project, require_write=tool in GENERATORS | SHOTS or processing)
         except (ValueError, PermissionError, httpx.HTTPError):
             return {"error": {"code": "project_access_denied"}}
     basis = {"count": 1}
     result = dict(tool=tool, estimated_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                   basis=basis, status="free", items=[], reason=None, points=None)
-    if tool not in GENERATORS | OTHER_WORK and not tool.endswith(".generate"):
+    if tool == "video.production_shoot":
+        from .imports import UUID7
+        if not UUID7.fullmatch(project):
+            return invalid("project_id")
+        if not UUID7.fullmatch(args["attempt"]):
+            return invalid("attempt")
+        action = args["action"]
+        if action not in ("preflight", "status", "submit"):
+            return invalid("action")
+        basis["action"] = action
+        if action == "submit":
+            # The approved fixed-frame production path is explicitly free.
+            basis["route"] = "h3-singularity"
+        return result
+    if tool == "video.shot_generate":
+        from .h3_shot import compile_shot
+        from .shot_preflight import verify_delivery
+        inputs = (args["shot_yaml"], args.get("bindings"), args.get("crew_yaml"))
+        try:
+            plan = compile_shot(*inputs)
+            verify_delivery(*inputs, plan)
+        except ValueError:
+            return invalid("shot_yaml")
+        if plan["digest"] != args["preview_digest"]:
+            return invalid("preview_digest")
+        if plan["unbound_assets"] or plan.get("handoff", {}).get("blockers"):
+            return invalid("bindings")
+        spec = plan["request"]
+        seconds = spec["duration_seconds"]
+        basis.update(h3_basis("h3-fasth3", seconds), aspect_ratio=spec["aspect_ratio"])
+        result.update(status="unknown", reason="rate_unknown",
+                      items=[dict(source=operator_forward.ENGINE_CLUSTER, unit=None, amount=None)])
+        return result
+    if not processing and tool not in GENERATORS and not tool.endswith(".generate"):
         return result
     result.update(status="unknown", reason="estimate_unavailable")
+    if processing:
+        if service == "tela.render":
+            for key in LIMITS:
+                if key in args["arguments"]:
+                    return {"error": {"code": "unsupported_parameter", "field": key,
+                                      "message": "Update the client and use video.budget."}}
+        try:
+            basis.update(processing_basis(service, args))
+        except ValueError as exc:
+            return invalid(str(exc))
+        owner = operator_forward.OPERATOR_FOR_SERVICE.get(service)
+        source = owner if owner and (service == "motion_transfer" or operator_forward.operator_url(owner)) else service
+        if service == "tela.render":
+            source = operator_forward.TELA
+        result.update(items=[dict(source=source, unit=None, amount=None)], reason="rate_unknown")
+        return result
     if tool not in GENERATORS:
         result["items"] = [dict(source=None, unit=None, amount=None)]
         return result
@@ -174,6 +334,18 @@ def estimate(executor, authorize, tool, args, schema):
             basis[key] = args[key]
     item = dict(source=route, unit=UNITS.get(route), amount=None)
     result["items"] = [item]
+    if route in {"h3-fasth3", "h3-singularity"} or (
+            route in {"h3", "local"} and operator_forward.operator_url(operator_forward.ENGINE_CLUSTER)):
+        if route in {"h3", "local"} and args.get("model") not in (None, "", "minimax-h3-ref2va", "MiniMaxAI/MiniMax-H3"):
+            return result
+        if duration > 20:
+            return invalid("duration_seconds")
+        service = "h3-singularity" if route == "h3-singularity" else "h3-fasth3"
+        basis.update(h3_basis(service, duration))
+        if operator_forward.operator_url(operator_forward.ENGINE_CLUSTER):
+            item["source"] = operator_forward.ENGINE_CLUSTER
+        result["reason"] = "rate_unknown"
+        return result
     try:
         if route == "comfyui":
             if args.get("image_guides") or args.get("postprocess"):

@@ -1,0 +1,72 @@
+import asyncio
+import json
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from app import operator_forward, server
+
+
+def query(tool, **args):
+    body = {"tool": tool, "arguments": dict(project_id="prj", **args)}
+    return asyncio.run(server.mcp.call_tool("video.budget", body)).structured_content
+
+
+def test_operator_specs():
+    cases = json.loads(Path(__file__).with_name("operator_budget_cases.json").read_text(encoding="utf8"))
+    executor = Mock()
+    with (patch.object(server, "authorize", return_value={}) as auth,
+          patch.object(server, "executor", executor),
+          patch.object(operator_forward, "operator_url", return_value="http://operator.invalid"),
+          patch.object(operator_forward, "forward", side_effect=AssertionError("submitted"))):
+        for case in cases:
+            args = case["args"]
+            if case["source"] == "tela":
+                args = {"arguments": args}
+            quote = query(case["tool"], **args)
+            assert quote["status"] == "unknown" and quote["reason"] == "rate_unknown", case["tool"]
+            assert quote["items"] == [dict(source=case["source"], unit=None, amount=None)]
+            assert quote["points"] is None
+            assert case["basis"].items() <= quote["basis"].items()
+            assert "private" not in json.dumps(quote) and "vfa1_" not in json.dumps(quote)
+            auth.assert_called_with(executor.client, "prj", require_write=True)
+        assert not executor.mock_calls
+
+
+def test_invalid_operator_specs():
+    with (patch.object(server, "authorize", return_value={}),
+          patch.object(operator_forward, "operator_url", return_value="http://operator.invalid")):
+        for tool, args in [
+            ("create", dict(route="h3-fasth3", prompt="private", duration_seconds=21)),
+            ("interpolate", dict(source_artifact_id="src", target_fps_den=0)),
+            ("depth", dict(source_artifact_id="src", output_format="private")),
+            ("motion_transfer", dict(source_artifact_id="src", character_image_artifact_id="img", quality_preset="private")),
+            ("lipsync", dict(source_video_artifact_id="src", audio_artifact_id="a", inference_steps=51)),
+            ("tela.render", dict(arguments={"project_id": "other"})),
+        ]:
+            assert query("video." + tool, **args)["error"]["code"] == "invalid_argument"
+        assert query("video.tela.render", arguments={"points": None})["error"]["code"] == "unsupported_parameter"
+
+
+def test_local_and_fixed_shot_quotes():
+    from app.h3_shot import compile_shot
+    from test_h3_shot import ShotTests
+    example = ShotTests()
+    example.setUp()
+    bindings = {"person": "art_" + "1" * 32, "scene": "art_" + "2" * 32}
+    plan = compile_shot(example.text, bindings)
+    with (patch.object(server, "authorize", return_value={}),
+          patch.object(operator_forward, "operator_url", return_value=""),
+          patch.object(operator_forward, "forward", side_effect=AssertionError("submitted"))):
+        args = dict(shot_yaml=example.text, preview_digest=plan["digest"], bindings=bindings)
+        result = query("video.shot_generate", **args)
+        assert result["basis"]["base_frames"] == 362 and "rain_01" not in json.dumps(result)
+        args["preview_digest"] = "wrong"
+        assert query("video.shot_generate", **args)["error"]["field"] == "arguments.preview_digest"
+        local = query("video.create", route="h3-singularity", prompt="private")
+        assert local["items"][0]["source"] == "h3-singularity" and local["basis"]["base_frames"] == 124
+        for action in ("submit", "status", "preflight"):
+            fixed = dict(project_id="01990000-0000-7000-8000-000000000001",
+                         attempt="01990000-0000-7000-8000-000000000002", input_digest="a" * 64, action=action)
+            quote = asyncio.run(server.mcp.call_tool("video.budget", {
+                "tool": "video.production_shoot", "arguments": fixed})).structured_content
+            assert quote["status"] == "free" and quote["items"] == [] and quote["points"] is None

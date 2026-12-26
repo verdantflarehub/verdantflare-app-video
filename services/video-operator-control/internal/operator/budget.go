@@ -106,12 +106,16 @@ func (s *Server) quote(w http.ResponseWriter, r *http.Request, id any, p princip
 			invalid("arguments")
 			return
 		}
-		for _, key := range []string{"duration_seconds", "seconds", "width", "height", "frames", "window_frames", "target_fps_num", "target_fps_den", "inference_steps", "resolution_preset", "mode", "route"} {
+		for _, key := range []string{"duration_seconds", "seconds", "width", "height", "frames", "window_frames", "target_fps_num", "target_fps_den", "inference_steps", "resolution_preset", "quality_preset", "output_format", "grid_mode", "mode", "route"} {
 			if v, ok := params[key]; ok {
 				basis[key] = v
 			}
 		}
-		if params["route"] == "h3-fasth3" {
+		if params["route"] == "h3-fasth3" || params["route"] == "h3-singularity" {
+			basis["inference_steps"] = 8
+			if params["route"] == "h3-singularity" {
+				basis["inference_steps"] = 4
+			}
 			if seconds, ok := params["duration_seconds"].(int); ok {
 				basis["base_frames"] = 5 + ((seconds*24-5+16)/17)*17
 			}
