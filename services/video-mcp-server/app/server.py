@@ -2346,13 +2346,15 @@ async def health(request: Request) -> JSONResponse:
 
 
 async def artifact_content(request: Request) -> Response:
+    from .native_orders import private_execution_cache, private_order_output
+
     try:
         artifact_id = request.path_params["artifact_id"]
         a_store = _active_artifacts()
         t_store = _active_tasks()
         r_store = _active_ratings()
         record = a_store.get(artifact_id)
-        if record.operation in {"tela.station_input", "tela.output"} or record.operation.startswith(("video.sr.fixed.", "video.h3.latent.fixed.")):
+        if private_execution_cache(record.operation):
             raise ArtifactNotFound("private execution cache")
         scoped = _project_auth_enabled() and not request.url.path.startswith("/runtime-artifacts/")
         if scoped:
@@ -2363,7 +2365,6 @@ async def artifact_content(request: Request) -> Response:
                 return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
             except (ExecutionError, httpx.HTTPError):
                 return JSONResponse({"code": "AUTHORITY_UNAVAILABLE"}, status_code=503)
-        from .native_orders import private_order_output
         if record.operation.startswith("videoh3."):
             try:
                 linked_task = await asyncio.to_thread(h3_history.output_owner, record, read_client=executor.client)

@@ -278,6 +278,14 @@ def dashboard_shot(executor, record):
     if not station_shot(record):
         raise ValueError("unsupported_shot")
     state = record.provider_state or {}
+    if record.service == "comfyui":
+        if record.status != "succeeded" or not state.get("content_ref"):
+            raise ShotPending("result_not_ready")
+        source = {}
+        result = executor.comfyui.public_result(record, resolved_source=source)
+        return dict(task_id=record.video_task_id, project_id=record.project_id,
+                    artifact_id=result["artifact_id"], sha256=result["media"]["sha256"],
+                    size=result["media"]["size"], source=source)
     jimeng = record.service == "jimeng"
     if jimeng:
         _validate_jimeng(record)

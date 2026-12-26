@@ -36,7 +36,7 @@ from .collection import public_collection
 from . import __version__, h3_history, tela_history, titles
 from .project_labels import project_options
 from .native_orders import (NATIVE_CHANNELS, check_actor, film_receipt, order_adapter,
-                            private_order_output, station_shot, uses_order_film)
+                            private_execution_cache, private_order_output, station_shot, uses_order_film)
 from .film_archive import ShotPending
 
 _PACKAGE_FRONTEND = Path(__file__).parent.parent / "frontend"
@@ -713,6 +713,10 @@ class Dashboard:
         if record.service in {"higgsfield", "google-flow"}:
             self.member_adapter(record).authorize_record(record)
             return
+        if record.service == "comfyui":
+            if CALLER.get() is not None and (caller_org or os.getenv("VIDEO_PROJECT_SERVICE_URL", "").strip()):
+                self.executor.comfyui.authorize_record(record, require_write=require_write)
+            return
         if uses_order_film(record) and not record.video_task_id.startswith(("vec-", "tela-")):
             check_actor(self.executor, record, write=require_write)
             if record.service == "fal":
@@ -720,10 +724,6 @@ class Dashboard:
             return
         if record.service == "fal":
             self.executor.fal.authorize_record(record)
-            return
-        if record.service == "comfyui":
-            if CALLER.get() is not None and (caller_org or os.getenv("VIDEO_PROJECT_SERVICE_URL", "").strip()):
-                self.executor.comfyui.authorize_record(record, require_write=require_write)
             return
         if (
             caller_org
@@ -768,7 +768,7 @@ class Dashboard:
                 key = (record.service, record.project_id, org_id)
                 auth_groups.setdefault(key, record)
                 record_keys.append((record, key))
-            elif uses_order_film(record) and not record.video_task_id.startswith(("vec-", "tela-")):
+            elif record.service != "comfyui" and uses_order_film(record) and not record.video_task_id.startswith(("vec-", "tela-")):
                 owner = record.authority or {}
                 if not caller_user or caller_user != owner.get("user_id") or caller_org != owner.get("organization_id"):
                     continue
@@ -1564,7 +1564,7 @@ class Dashboard:
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers)
         artifact = artifacts_store.get(artifact_id)
-        if artifact.operation in {"tela.station_input", "tela.output"} or artifact.operation.startswith(("video.sr.fixed.", "video.h3.latent.fixed.")):
+        if private_execution_cache(artifact.operation):
             raise ArtifactNotFound("private execution cache")
         if artifact.operation.startswith("videoh3."):
             try:

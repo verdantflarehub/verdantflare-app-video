@@ -692,7 +692,7 @@ class ComfyUIVideoAdapter:
         else:
             yield self.executor.client
 
-    def _resolve_media(self, project_id, actor, value, prefix, *, receipt=None, run_id=None):
+    def _resolve_media(self, project_id, actor, value, prefix, *, receipt=None, run_id=None, resolved_source=None):
         if (not UUID7.fullmatch(project_id) or actor.get("caller_verified") != "true"
                 or not all(UUID7.fullmatch(actor[k]) for k in ("organization_id", "user_id"))):
             raise PermissionError("project_access_denied")
@@ -742,9 +742,14 @@ class ComfyUIVideoAdapter:
                     or source.get("run_id") != run_id or source.get("task_id", run_id) != run_id
                     or any(ver.get(k) != v for k, v in receipt.items())):
                 raise ValueError("invalid_comfyui_output")
+            if resolved_source is not None:
+                resolved_source.update({key: source[key] for key in
+                                        ("kind", "project_id", "service_id", "run_id", "task_id") if key in source})
         return fixed
 
-    def public_result(self, rec):
+    def public_result(self, rec, *, resolved_source=None):
+        if rec.service != "comfyui" or rec.status != "succeeded" or rec.delivery or rec.request.get("postprocess"):
+            raise ValueError("result_not_ready")
         caller = CALLER.get()
         if not isinstance(caller, dict) or not caller.get("user_id") or not caller.get("organization_id"):
             raise PermissionError("project_access_denied")
@@ -752,11 +757,14 @@ class ComfyUIVideoAdapter:
         state = rec.provider_state or {}
         ref = state.get("content_ref")
         media = rec.media or {}
-        if not isinstance(ref, dict) or set(ref) != {"artifact_id", "version_id", "store_id"}:
+        if (not isinstance(ref, dict) or set(ref) != {"artifact_id", "version_id", "store_id"}
+                or not all(isinstance(v, str) and UUID7.fullmatch(v) for v in ref.values())
+                or type(media.get("size")) is not int):
             raise ValueError("unverified_comfyui_output")
         fixed = "vfa1_" + ref["version_id"]
         receipt = dict(ref, sha256=media.get("sha256"), size=media.get("size"), mime=media.get("mime"))
-        self._resolve_media(rec.project_id, actor, fixed, "video/", receipt=receipt, run_id=rec.runtime_task_id)
+        self._resolve_media(rec.project_id, actor, fixed, "video/", receipt=receipt, run_id=rec.runtime_task_id,
+                            resolved_source=resolved_source)
         return {"task_id": rec.video_task_id, "video_task_id": rec.video_task_id,
                 "status": rec.status, "project_id": rec.project_id, "service": rec.service,
                 "artifact_id": fixed, "media": {k: v for k, v in media.items() if k in

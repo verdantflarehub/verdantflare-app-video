@@ -181,6 +181,9 @@ def fixed_result(executor, record):
 
 def station_shot(record):
     state = record.provider_state or {}
+    if record.service == "comfyui":
+        # Even a missing or invalid receipt cannot make a local copy public.
+        return True
     if record.service == "tela":
         return bool(state.get("fixed_media_id"))
     if record.service == "jimeng":
@@ -202,6 +205,11 @@ def uses_order_film(record):
     return (record.service in NATIVE_CHANNELS and bool(record.order_id)
             and "content_ref" in (record.provider_state or {})
             and not record.delivery and not record.request.get("postprocess"))
+
+
+def private_execution_cache(operation):
+    return (operation in {"tela.station_input", "tela.output", "comfyui"}
+            or operation.startswith(("video.sr.fixed.", "video.h3.latent.fixed.")))
 
 
 def private_order_output(record, artifact_id):
