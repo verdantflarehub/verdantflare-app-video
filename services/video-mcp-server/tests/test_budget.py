@@ -176,3 +176,12 @@ def test_h3_start_projection_does_not_reintroduce_a_budget_requirement():
     assert not result.is_error
     assert result.structured_content["paid"] is True
     assert "budget_limit_required" not in result.structured_content
+
+
+def test_pending_limit_summary_only_reports_known_fields():
+    error = {"code": "unsupported_parameter", "field": "price_ceiling", "message": "private"}
+    projected = server._task_summary({"error": error})["error"]
+    assert projected["field"] == "price_ceiling"
+    assert "video.budget" in projected["message"] and "private" not in projected["message"]
+    error["field"] = "private"
+    assert server._task_summary({"error": error})["error"] == {"code": "unsupported_parameter", "retryable": False}

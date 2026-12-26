@@ -65,6 +65,8 @@ def _task_summary(data):
     error = data.get("error")
     if isinstance(error, dict) and isinstance(error.get("code"), str):
         out["error"] = {"code": error["code"], "retryable": error.get("retryable") is True}
+        if error["code"] == "unsupported_parameter" and error.get("field") in budget.LIMITS:
+            out["error"].update(field=error["field"], message=UPGRADE)
     return out
 
 
@@ -78,7 +80,7 @@ class VideoServer(MCPServer):
             for key in budget.LIMITS:
                 if key in arguments:
                     reply = _result({"error": {"code": "unsupported_parameter", "field": key,
-                                              "message": "Update the client and use video.budget."}})
+                                              "message": UPGRADE}})
                     reply.is_error = True
                     return reply
         from .frame_inputs import TOOLS, bind_pair, frame_pair, h3_start
@@ -190,6 +192,7 @@ IMAGE_GUIDANCE_DESCRIPTION = (
     "(render a matching photoreal first-frame keyframe before motion generation)."
 )
 from . import budget
+from .execution_fields import UPGRADE
 from .image_guides import DESCRIPTION as IMAGE_GUIDES_DESCRIPTION, SCHEMA as IMAGE_GUIDES_SCHEMA
 
 VIDEO_TOOLS_SCHEMA = [
