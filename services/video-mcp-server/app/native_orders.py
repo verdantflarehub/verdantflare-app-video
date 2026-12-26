@@ -2,7 +2,9 @@
 import hashlib
 import os
 
-from .artifact_output import publish
+import httpx
+
+from .artifact_output import publish, recover_upload
 from .generation_orders import event, replayed
 from .tasks import TaskConflict
 from .providers.membership import MembershipAccess
@@ -101,13 +103,23 @@ def recover(executor, record, operation):
         elif current.request.get("endpoint_profile_id") != adapter.profile:
             raise TaskConflict("channel_binding_changed")
         current = tasks.update(current, order_events=[*current.order_events, event("recover", operation_id=operation)])
+        try:
+            result = recover_upload(tasks, current)
+        except (ValueError, TypeError, KeyError, OSError, httpx.HTTPError):
+            from .generation_orders import failed
+            return failed(tasks, current)
         if current.service == "apimart":
+            if result is not None:
+                return adapter.orders.acknowledge(result)
             return adapter.orders.collect(current, operation=operation)
         if current.service == "fal":
-            result = adapter.collect_original(current)
+            if result is None:
+                result = adapter.collect_original(current)
             if result.status == "succeeded" and result.collection:
                 result = tasks.update(result, collection={**result.collection, "state": "ready",
                                       "last_error": None, "completed_at": event("ready")["at"]})
+            return result
+        if result is not None:
             return result
         with adapter.locked():
             state = dict(current.provider_state or {})

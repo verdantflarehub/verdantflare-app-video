@@ -492,6 +492,42 @@ class HiggsfieldTest(unittest.TestCase):
                     "artifact_upload_id", ready.provider_state["artifact_upload_id"]))
                 self.clear_artifact_fixture()
 
+    def test_recovery_probes_original_upload_without_gateway_or_cache(self):
+        from app.artifact_compat import higgsfield_output_path
+        from app.artifact_output import recover_upload
+        from app.generation_orders import action, failed
+
+        record, media, observed, reply = self.artifact_case(loss="commit")
+        tasks = self.executor.tasks
+        with self.artifact_clients(reply):
+            with self.assertRaises(httpx.ReadTimeout):
+                collect(self.executor.higgsfield, record, media)
+        cache = higgsfield_output_path(tasks, record)
+        cache.rename(cache.with_suffix(".offline"))
+        durable = failed(tasks, record)
+
+        def unavailable(req):
+            if req.method == "GET":
+                return httpx.Response(200, json={"state": "prepared"})
+            self.assertTrue(req.url.path.endswith("/commit"))
+            return httpx.Response(409, json={"code": "CONTENT_NOT_READY"})
+
+        with self.artifact_clients(unavailable):
+            self.assertIsNone(recover_upload(tasks, durable))
+        for payload in ([], {"state": "committed", "upload_id": uuid7()}):
+            with self.artifact_clients(lambda req: httpx.Response(200, json=payload)):
+                with self.assertRaisesRegex(ValueError, "artifact_receipt_mismatch"):
+                    recover_upload(tasks, durable)
+        with self.artifact_clients(reply), patch.object(self.executor.higgsfield, "authorize_record",
+                                                      return_value=record.authority):
+            for _ in range(2):
+                result = action(self.executor.higgsfield, record.video_task_id, "recover", "c" * 32)
+                self.assertEqual(result["delivery"], "validated")
+        self.assertEqual(observed["downloads"], 1)
+        self.assertEqual(observed["puts"], 1)
+        self.assertEqual(observed["commits"], 2)
+        self.assertFalse(cache.exists())
+
     def test_native_artifact_requires_matching_receipt_and_readback(self):
         for corrupt, foreign, expected in ((True, False, "artifact_readback_mismatch"),
                                             (False, True, "artifact_receipt_mismatch")):

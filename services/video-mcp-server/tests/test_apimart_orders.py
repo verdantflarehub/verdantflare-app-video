@@ -21,7 +21,7 @@ from app.tasks import TaskStore
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="media tools required")
-@pytest.mark.parametrize("model,fail_first", [(PIX, False), (MUSE, True)])
+@pytest.mark.parametrize("model,fail_first", [(PIX, False), (MUSE, True), (PIX, "commit"), (MUSE, "put")])
 def test_video_order(tmp_path, monkeypatch, model, fail_first):
     monkeypatch.setenv("APIMART_VIDEO_CHANNEL_URL", "https://channel.example")
     monkeypatch.setenv("APIMART_VIDEO_EXECUTION_TOKEN", "x"*40)
@@ -59,23 +59,32 @@ def test_video_order(tmp_path, monkeypatch, model, fail_first):
         else:
             recovered = req.url.path.endswith("/recover")
             receipt.update(status="completed", sha256=digest, size=len(raw),
-                           collection="failed" if fail_first and not recovered else "saved")
+                           collection="failed" if fail_first is True and not recovered else "saved")
         return httpx.Response(200, json=receipt)
 
-    uploaded = []
+    uploaded, prepares, commits = [], [], []
+    upload_id = uuid7()
     def artifact(req):
         assert req.url.host == "artifact.example"
         if req.url.path.endswith("/generation-originals"):
             body = json.loads(req.content)
             version["source"] = body["upload"]["source"]
-            return httpx.Response(200, json={"upload_id": uuid7()})
+            prepares.append(body["upload"]["write_id"])
+            return httpx.Response(200, json={"upload_id": upload_id})
         if req.url.path.endswith("/content"):
             if req.method == "PUT":
                 assert req.content == raw
                 uploaded.append(digest)
+                if fail_first == "put":
+                    raise httpx.ReadTimeout("PUT response lost")
             return httpx.Response(200, content=raw)
         if "/uploads/" in req.url.path and req.method == "GET":
-            return httpx.Response(200, json={"state": "prepared"})
+            return httpx.Response(200, json={"state": "committed" if commits else "prepared",
+                "upload_id": upload_id, "version_id": version["version_id"], "artifact_id": version["artifact_id"]})
+        if req.url.path.endswith("/commit"):
+            commits.append(req.url.path)
+            if fail_first == "commit" and len(commits) == 1:
+                raise httpx.ReadTimeout("commit response lost")
         return httpx.Response(200, json=version)
 
     client = httpx.Client
@@ -112,7 +121,10 @@ def test_video_order(tmp_path, monkeypatch, model, fail_first):
             server.CALLER.reset(token)
         assert server.video_cancel(tid).structured_content["cancellation"] == "unsupported"
         status = server.video_status(tid).structured_content
+        cache = executor.tasks.root / f"{tid}.apimart.mp4"
         if fail_first:
+            if fail_first is not True:
+                cache.rename(cache.with_suffix(".offline"))
             assert status["order"]["collection"] == "failed"
             before = list(seen)
             server.video_status(tid)
@@ -122,7 +134,9 @@ def test_video_order(tmp_path, monkeypatch, model, fail_first):
             operation = uuid.uuid4().hex
             for _ in range(2):
                 status = {"order": action(adapter, tid, "recover", operation)}
-            assert sum(p.endswith("/recover") for _, p in seen) == 1
+            assert sum(p.endswith("/recover") for _, p in seen) == int(fail_first is True)
+            assert sum(p.endswith("/result") for _, p in seen) == 1
+            assert len(prepares) == 1 and len(set(commits)) == 1
         assert status["order"]["delivery"] == "validated", status
         result = server.video_result(tid)
         assert not result.is_error, result.content
@@ -133,8 +147,8 @@ def test_video_order(tmp_path, monkeypatch, model, fail_first):
         assert result.structured_content["project_id"] == "project"
         assert "content_ref" not in result.structured_content and "download_path" not in result.structured_content
         # Losing the staging cache after archival must not cause a channel retry.
-        cache = executor.tasks.root / f"{tid}.apimart.mp4"
-        cache.rename(cache.with_suffix(".offline"))
+        if cache.exists():
+            cache.rename(cache.with_suffix(".offline"))
         before = list(seen)
         def get(**extra):
             return asyncio.run(server.mcp.call_tool("video.result", dict(video_task_id=tid, **extra)))

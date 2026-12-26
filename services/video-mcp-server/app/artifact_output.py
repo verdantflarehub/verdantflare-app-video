@@ -78,6 +78,28 @@ def publish(tasks, record, path, media, *, preverified: bool = False):
         runtime_stage="collecting",
         media=media,
     )
+    return _commit(tasks, record, media, path)
+
+
+def recover_upload(tasks, record):
+    """Probe the journaled upload before any provider download. None permits normal collection."""
+    state = record.provider_state or {}
+    if not record.order_id or not state.get("artifact_put_started"):
+        return None
+    media = state.get("produced_media")
+    validate_media(media)
+    if (state.get("content_ref") or media != record.media
+            or state.get("result_sha256", media["sha256"]) != media["sha256"]
+            or state.get("original_size", media["size"]) != media["size"]):
+        raise ValueError("artifact_receipt_mismatch")
+    for key in ("artifact_upload_id", "artifact_write_id"):
+        value = state.get(key)
+        if not isinstance(value, str) or str(uuid.UUID(value)) != value:
+            raise ValueError("invalid_upload_identity")
+    return _commit(tasks, record, media, None)
+
+
+def _commit(tasks, record, media, path):
     state = dict(record.provider_state or {})
     endpoint = os.getenv("VIDEO_ARTIFACT_SERVICE_URL", "").rstrip("/")
     token = os.getenv("VIDEO_ARTIFACT_SERVICE_TOKEN", "")
@@ -105,17 +127,24 @@ def publish(tasks, record, path, media, *, preverified: bool = False):
         upload = endpoint + "/v2/artifacts/uploads/" + state["artifact_upload_id"]
         response = client.get(upload, headers=headers)
         response.raise_for_status()
-        upload_state = response.json()["state"]
+        upload_info = response.json()
+        if (not isinstance(upload_info, dict)
+                or upload_info.get("upload_id", state["artifact_upload_id"]) != state["artifact_upload_id"]):
+            raise ValueError("artifact_receipt_mismatch")
+        upload_state = upload_info["state"]
         if upload_state not in {"prepared", "committed"}:
             raise ValueError("artifact_upload_state_invalid")
         committed = None
         if protected and upload_state == "prepared" and state.get("artifact_put_started"):
             # The prior PUT may have completed without its response.
             receipt = client.post(upload + "/commit", headers=headers)
-            if receipt.status_code != 409 or receipt.json().get("code") != "CONTENT_NOT_READY":
+            error = receipt.json() if receipt.status_code == 409 else None
+            if not isinstance(error, dict) or error.get("code") != "CONTENT_NOT_READY":
                 receipt.raise_for_status()
                 committed = receipt
         if upload_state == "prepared" and committed is None:
+            if path is None:
+                return None
             if protected:
                 _merge_update(tasks, record.video_task_id, {"artifact_put_started": True})
             with path.open("rb") as stream:
@@ -129,9 +158,13 @@ def publish(tasks, record, path, media, *, preverified: bool = False):
         response = committed or client.post(upload + "/commit", headers=headers)
         response.raise_for_status()
         version = response.json()
-        if (version.get("sha256") != media["sha256"] or version.get("size") != media["size"] or
+        if (not isinstance(version, dict)
+                or any(k in upload_info and upload_info[k] != version.get(k) for k in ("artifact_id", "version_id"))
+                or version.get("sha256") != media["sha256"] or version.get("size") != media["size"] or
                 version.get("source") != source(record) or version.get("organization_id") != record.authority["organization_id"] or
                 version.get("created_by") != record.authority["user_id"] or version.get("mime") != "video/mp4"):
+            raise ValueError("artifact_receipt_mismatch")
+        if not all(isinstance(version.get(k), str) for k in ("store_id", "artifact_id", "version_id")):
             raise ValueError("artifact_receipt_mismatch")
         ref = {key: str(uuid.UUID(version[key])) for key in ("store_id", "artifact_id", "version_id")}
         if any(uuid.UUID(value).version != 7 or value != version[key] for key, value in ref.items()):

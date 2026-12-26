@@ -210,6 +210,7 @@ def action(adapter, task_id, kind, operation):
     if kind not in {"recover", "revalidate"} or not isinstance(operation, str) or not re.fullmatch("[0-9a-f]{32}", operation):
         raise ValueError("invalid_order_action")
     tasks = adapter.executor.tasks
+    from .artifact_output import recover_upload
     from .native_orders import NativeOrderAccess, check_actor, recover
     if isinstance(adapter, NativeOrderAccess):
         record = tasks.get(task_id)
@@ -249,6 +250,9 @@ def action(adapter, task_id, kind, operation):
             record = tasks.update(record, order_events=[*record.order_events, event("recover", operation_id=operation)])
             from .providers.google_flow_artifact import collect
             try:
+                recovered = recover_upload(tasks, record)
+                if recovered is not None:
+                    return snapshot(recovered)
                 return snapshot(collect(adapter, record, adapter.headers(record.project_id, actor)))
             except (OSError, ValueError, KeyError, TypeError, httpx.HTTPError):
                 return snapshot(failed(tasks, record))
@@ -262,6 +266,9 @@ def action(adapter, task_id, kind, operation):
         record = tasks.update(record, order_events=[*record.order_events,
             event("recover", operation_id=operation, previous_stage=record.runtime_stage)])
         try:
+            recovered = recover_upload(tasks, record)
+            if recovered is not None:
+                return snapshot(recovered)
             response = adapter.client.post(adapter.url + "/v1/jobs/" + task_id + "/recover",
                 json={"operation_id": operation}, headers=scope_headers(adapter, record))
             response.raise_for_status()

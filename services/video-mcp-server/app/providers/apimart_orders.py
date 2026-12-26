@@ -207,11 +207,15 @@ class APIMartOrders:
         except (OSError, subprocess.SubprocessError, httpx.HTTPError, ArtifactError, LookupError,
                 ValueError, TypeError, ArithmeticError):
             return failed(self.tasks, record)
+        return self.acknowledge(result)
+
+    def acknowledge(self, result):
         ref = result.provider_state.get("content_ref")
         if ref:
             try:
-                adapter.acknowledge(org, result.project_id, call,
-                    dict(sha256=digest, size=result.media["size"], duration=media["duration_ms"]/1000,
+                self.executor.apimart.acknowledge(result.authority["organization_id"], result.project_id,
+                    result.runtime_task_id, dict(sha256=result.media["sha256"], size=result.media["size"],
+                         duration=result.media["duration_ms"]/1000,
                          artifact_version=ref["version_id"]))
             except (httpx.HTTPError, LookupError, ValueError):
                 return self.tasks.update(result, order_events=[*result.order_events, event("handoff_pending")])

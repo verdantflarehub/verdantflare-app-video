@@ -202,6 +202,9 @@ class GoogleFlowTests(unittest.TestCase):
         partial=self.poll(rec)
         self.assertNotEqual(partial.status,"succeeded")
         self.assertTrue(self.lost)
+        if phase in ("put", "commit"):
+            cache = self.exe.tasks.root / (rec.video_task_id + ".google-flow.mp4")
+            cache.rename(cache.with_suffix(".offline"))
         self.assertEqual(self.poll(partial).runtime_stage, "collection_failed")
         from app.generation_orders import action
         with patch("app.artifact_output.httpx.Client",side_effect=lambda **kw:self.client_type(transport=self.transport,**kw)):
