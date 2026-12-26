@@ -182,6 +182,9 @@ func TestH3SubmissionRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	lookup(404)
+	if w := do(s, "POST", "/mcp", mcpCall("videoh3.status", map[string]any{"task_id": row.TaskID}), h); w.Code != 404 {
+		t.Fatal("hidden task")
+	}
 	if s.Ledger.InFlight() != 1 {
 		t.Fatal("read changed the queue")
 	}
@@ -223,8 +226,11 @@ func TestLipSyncToolsUnifiedLedgerIdempotencyAndStopGate(t *testing.T) {
 	if sc1["task_id"] == nil || sc1["task_id"] != sc2["task_id"] {
 		t.Fatalf("idempotent replay mismatch: %s | %s", w1.Body.String(), w2.Body.String())
 	}
-	if sc1["status"] != "succeeded" || sc1["canonical_tool"] != "videolipsync.sync" {
+	if sc1["status"] != "unavailable" || sc1["artifact_id"] != nil || sc1["canonical_tool"] != "videolipsync.sync" {
 		t.Fatalf("unexpected result %v", sc1)
+	}
+	if saved, err := srv.Ledger.Get("org-1", sc1["task_id"].(string)); err != nil || saved.Status != "succeeded" {
+		t.Fatal("missing completed native task")
 	}
 	if strings.Count(strings.Join(j.Snapshot(), "\n"), "lease.acquire:video-lipsync:lipsync") != 1 {
 		t.Fatalf("replay must not acquire again: %v", j.Snapshot())
@@ -343,10 +349,10 @@ func TestAppProjectVerifierSendsAllFourRequiredHeaders(t *testing.T) {
 
 	// Authorized project must succeed with distinct X-Request-Id values.
 	wOK := do(srv, "POST", "/mcp", mcpCall("videoh3.generate", map[string]any{"project_id": "prj-ok", "prompt": "rain", "request_id": "acl-2"}), user)
-	if wOK.Code != http.StatusOK || !strings.Contains(wOK.Body.String(), `"status":"succeeded"`) {
-		t.Fatalf("expected 200 succeeded, got %d %s", wOK.Code, wOK.Body.String())
+	if wOK.Code != http.StatusOK || !strings.Contains(wOK.Body.String(), `"status":"archiving"`) || strings.Contains(wOK.Body.String(), "artifact_id") {
+		t.Fatalf("expected 200 archiving, got %d %s", wOK.Code, wOK.Body.String())
 	}
-	if rows := srv.Ledger.List("org-1", "prj-ok"); len(rows) != 1 || !rows[0].ArchiveOnResult || !rows[0].ArchivePending {
+	if rows := srv.Ledger.List("org-1", "prj-ok"); len(rows) != 1 || rows[0].Status != "succeeded" || !rows[0].ArchiveOnResult || !rows[0].ArchivePending {
 		t.Fatal("new H3 MCP task missing result archive eligibility")
 	}
 	if len(seenReqIDs) != 2 || seenReqIDs[0] == seenReqIDs[1] {
@@ -535,7 +541,15 @@ func TestMotionReadsUseOriginalProjectAndTask(t *testing.T) {
 	}
 	for _, name := range []string{"h3motion.status", "h3motion.result", "h3motion.preview"} {
 		args := map[string]any{"task_id": task.TaskID}
-		w := do(srv, "POST", "/mcp", mcpCall(name, args), user)
+		direct := do(srv, "POST", "/mcp", mcpCall(name, args), user)
+		if direct.Code != 200 || !strings.Contains(direct.Body.String(), "unavailable") || strings.Contains(direct.Body.String(), "comparison-a") || strings.Contains(direct.Body.String(), "result-a") {
+			t.Fatal("unarchived operator result exposed", direct.Body)
+		}
+		headers := map[string]string{"X-Forwarded-Tool-Alias": "true"}
+		for k, v := range user {
+			headers[k] = v
+		}
+		w := do(srv, "POST", "/mcp", mcpCall(name, args), headers)
 		var envelope struct {
 			Result struct {
 				Structured map[string]any `json:"structuredContent"`

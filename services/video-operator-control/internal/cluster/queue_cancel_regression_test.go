@@ -272,8 +272,11 @@ func TestEngineFailureSurfacesStageDetailAndProfileRecentFailure(t *testing.T) {
 		t.Fatalf("expected failed at warming, got %+v", out)
 	}
 	errObj := out["error"].(map[string]any)
-	if errObj["code"] != "omni_start_failed" || errObj["retryable"] != false || !strings.Contains(errObj["message"].(string), "LocalEntryNotFoundError") {
-		t.Fatalf("expected structured error detail & retryable=false, got %+v", errObj)
+	if errObj["code"] != "omni_start_failed" || errObj["retryable"] != false || errObj["message"] != nil || strings.Contains(rec.Body.String(), "LocalEntryNotFoundError") {
+		t.Fatalf("expected public error code & retryable=false, got %+v", errObj)
+	}
+	if saved, err := ledger.Get("org1", out["task_id"].(string)); err != nil || !strings.Contains(saved.ErrorMessage, "LocalEntryNotFoundError") {
+		t.Fatal("lost internal engine diagnostic")
 	}
 
 	profReq := httptest.NewRequest(http.MethodGet, "/api/v1/profile", nil)

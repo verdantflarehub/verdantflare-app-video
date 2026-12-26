@@ -12,6 +12,44 @@ import (
 	"time"
 )
 
+func (t Task) addArchiveReceipt(out map[string]any) {
+	out["status"] = "unavailable"
+	if t.Hidden || t.Source != "mcp" || !t.ArchiveOnResult || t.Status != "succeeded" || t.Stage != "completed" || t.OutputArtifact == "" {
+		return
+	}
+	if t.ArchivePending {
+		out["status"] = "archiving"
+		return
+	}
+	digest, _ := t.StageOutputs["output_sha256"].(string)
+	if !fixedMedia.MatchString(t.FixedMediaID) || !outputDigest.MatchString(digest) {
+		return
+	}
+	if t.Tool == "h3motion.transfer" || t.Tool == "h3charswap.swap" {
+		comparison, _ := t.StageOutputs["comparison_sha256"].(string)
+		if !fixedMedia.MatchString(t.FixedComparisonID) || t.FixedComparisonID == t.FixedMediaID || !outputDigest.MatchString(comparison) {
+			return
+		}
+		out["comparison_artifact_id"] = t.FixedComparisonID
+		out["comparison_sha256"] = comparison
+	}
+	out["status"] = "succeeded"
+	out["artifact_id"] = t.FixedMediaID
+	out["output_artifact_id"] = t.FixedMediaID
+	out["output_sha256"] = digest
+	if media, ok := t.StageOutputs["media"].(map[string]any); ok {
+		summary := map[string]any{}
+		for _, k := range []string{"width", "height", "size", "frames", "fps", "duration_ms", "duration_seconds"} {
+			switch v := media[k].(type) {
+			case float64, int, int64, json.Number:
+				summary[k] = v
+			}
+		}
+		summary["sha256"] = digest
+		out["media"] = summary
+	}
+}
+
 func (t Task) pendingH3() bool {
 	digest, _ := t.StageOutputs["output_sha256"].(string)
 	eligible := t.AppID == "video-engine-cluster" && (t.Tool == "videoh3.generate" || t.ProcessesVideo())

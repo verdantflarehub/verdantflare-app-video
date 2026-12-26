@@ -9,6 +9,31 @@ import (
 	"testing"
 )
 
+func TestOperatorArchivePairReceipt(t *testing.T) {
+	const main = "vfa1_019abcd0-0000-7000-8000-000000000001"
+	const comparison = "vfa1_019abcd0-0000-7000-8000-000000000002"
+	for _, tool := range []string{"h3motion.transfer", "h3charswap.swap"} {
+		job := Task{Tool: tool, Source: "mcp", ArchiveOnResult: true, Status: "succeeded", Stage: "completed",
+			OutputArtifact: "art_private", FixedMediaID: main, FixedComparisonID: comparison,
+			StageOutputs: map[string]any{"output_sha256": strings.Repeat("a", 64), "comparison_sha256": strings.Repeat("b", 64)}}
+		out := publicTask(job)
+		if out["artifact_id"] != main || out["comparison_artifact_id"] != comparison || out["comparison_sha256"] != job.StageOutputs["comparison_sha256"] {
+			t.Fatal(tool, "missing paired receipt")
+		}
+		for _, mutate := range []func(*Task){
+			func(t *Task) { t.FixedComparisonID = main }, func(t *Task) { t.Hidden = true }, func(t *Task) { t.ArchivePending = true },
+			func(t *Task) { t.FixedMediaID = "art_private" }, func(t *Task) { t.Stage = "generation" }, func(t *Task) { t.ArchiveOnResult = false },
+		} {
+			bad := job
+			mutate(&bad)
+			out = publicTask(bad)
+			if out["artifact_id"] != nil || out["comparison_artifact_id"] != nil {
+				t.Fatal("partial receipt")
+			}
+		}
+	}
+}
+
 func TestH3ArchiveOnlyConfirmsMatchingPendingTask(t *testing.T) {
 	ctx := context.Background()
 	ledger := NewLedger("vec")
@@ -67,7 +92,7 @@ func TestH3ArchiveOnlyConfirmsMatchingPendingTask(t *testing.T) {
 		t.Fatal("recovery failed")
 	}
 	saved, _ := ledger.Get("org", job.TaskID)
-	if saved.FixedMediaID != fixed || saved.ArchivePending {
+	if saved.FixedMediaID != fixed || saved.ArchivePending || publicTask(saved)["artifact_id"] != fixed || publicTask(job)["status"] != "archiving" {
 		t.Fatal("receipt missing")
 	}
 	if rows, _ := ledger.PendingH3Archives(ctx); len(rows) != 0 {

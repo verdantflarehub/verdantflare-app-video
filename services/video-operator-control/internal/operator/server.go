@@ -1276,10 +1276,9 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if call.Name == s.Profile.StatusTool || spec.TaskRead || spec.TaskCancel {
-			_ = s.stopped(r.Context())
 			id, _ := call.Arguments["task_id"].(string)
 			t, err := s.Ledger.Get(p.OrgID, id)
-			if err != nil || (s.Profile.AppID == "tela" && t.Hidden) {
+			if err != nil || t.Hidden {
 				writeMCPToolError(w, http.StatusNotFound, rpc.ID, "NOT_FOUND", "NOT_FOUND: task not found")
 				return
 			}
@@ -1288,6 +1287,14 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				writeMCPToolError(w, code, rpc.ID, errCode(err), err.Error())
 				return
 			}
+			if s.stopped(r.Context()) {
+				// Stopping the app may have failed the queued task.
+				t, err = s.Ledger.Get(p.OrgID, id)
+				if err != nil || t.Hidden {
+					writeMCPToolError(w, http.StatusNotFound, rpc.ID, "NOT_FOUND", "NOT_FOUND: task not found")
+					return
+				}
+			}
 			if spec.TaskCancel {
 				t, err = s.Ledger.Update(id, func(task *Task) { task.RequestCancellation() })
 				if err != nil {
@@ -1295,7 +1302,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			out := publicTask(t)
+			out := taskResponse(t, r.Header.Get("X-Forwarded-Tool-Alias") == "true")
 			if spec.TaskRead || spec.TaskCancel {
 				out["canonical_tool"] = call.Name
 			}
@@ -1353,7 +1360,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			writeMCPToolError(w, status, rpc.ID, codeStr, err.Error())
 			return
 		}
-		writeMCPToolResult(w, http.StatusOK, rpc.ID, publicTask(task), false)
+		writeMCPToolResult(w, http.StatusOK, rpc.ID, taskResponse(task, r.Header.Get("X-Forwarded-Tool-Alias") == "true"), false)
 	default:
 		writeJSON(w, http.StatusBadRequest, rpcErr(rpc.ID, -32601, "method not found"))
 	}
@@ -1380,6 +1387,12 @@ func (s *Server) targetWorkloadName(toolName, route string) string {
 }
 
 func publicTask(t Task) map[string]any {
+	return taskResponse(t, false)
+}
+
+// Video aliases need the accepted input order and native identity to verify
+// the original job. This selector never grants task or project access.
+func taskResponse(t Task, forwarded bool) map[string]any {
 	out := map[string]any{
 		"task_id": t.TaskID, "app_id": t.AppID, "canonical_tool": t.Tool, "status": t.Status, "stage": t.Stage,
 		"request_id": t.IdempotencyKey, "project_id": t.ProjectID, "created_at": t.CreatedAt, "updated_at": t.UpdatedAt,
@@ -1426,7 +1439,7 @@ func publicTask(t Task) map[string]any {
 		// Image-only numbering is the same ordered list consumed by the engine.
 		// Mixed video references may contribute audio slots and need engine metadata;
 		// do not invent a mapping for those tasks.
-		if refs, ok := t.Params["references"].(map[string]any); ok {
+		if refs, ok := t.Params["references"].(map[string]any); forwarded && ok {
 			videos, _ := refs["videos"].([]any)
 			audios, _ := refs["audios"].([]any)
 			images, _ := refs["images"].([]any)
@@ -1463,13 +1476,13 @@ func publicTask(t Task) map[string]any {
 	if t.Route != "" {
 		out["route"] = t.Route
 	}
-	if t.OutputArtifact != "" {
+	if forwarded && t.OutputArtifact != "" {
 		out["artifact_id"] = t.OutputArtifact
 		out["output_artifact_id"] = t.OutputArtifact
-		out["download_path"] = "/video/artifacts/" + t.OutputArtifact + "/content"
+	} else if !forwarded && t.Status == "succeeded" {
+		t.addArchiveReceipt(out)
 	}
-	if len(t.StageOutputs) > 0 {
-		out["stage_outputs"] = t.StageOutputs
+	if forwarded && len(t.StageOutputs) > 0 {
 		if comparison, ok := t.StageOutputs["comparison_artifact_id"].(string); ok && comparison != "" {
 			out["comparison_artifact_id"] = comparison
 		}
@@ -1483,7 +1496,10 @@ func publicTask(t Task) map[string]any {
 	}
 	if t.ErrorCode != "" {
 		out["error_code"] = t.ErrorCode
-		errObj := map[string]any{"code": t.ErrorCode, "message": t.ErrorMessage}
+		errObj := map[string]any{"code": t.ErrorCode}
+		if forwarded {
+			errObj["message"] = t.ErrorMessage
+		}
 		if t.FailedStage != "" {
 			out["failed_stage"] = t.FailedStage
 			errObj["stage"] = t.FailedStage

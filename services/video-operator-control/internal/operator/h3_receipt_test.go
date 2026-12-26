@@ -9,7 +9,10 @@ func TestH3ImageReceiptReflectsAcceptedOrder(t *testing.T) {
 		"videos": []any{}, "audios": []any{}}
 	task := Task{Tool: "videoh3.generate", Params: map[string]any{
 		"references": refs, "image_guidance": "first_frame"}}
-	out := publicTask(task)
+	if publicTask(task)["reference_mapping"] != nil {
+		t.Fatal("native reference exposed")
+	}
+	out := taskResponse(task, true)
 	if out["image_guidance"] != "first_frame" {
 		t.Fatal("lost guidance receipt")
 	}
@@ -18,12 +21,12 @@ func TestH3ImageReceiptReflectsAcceptedOrder(t *testing.T) {
 		t.Fatal(mapping)
 	}
 	refs["audios"] = []any{map[string]any{"artifact_id": "audio"}}
-	if _, exists := publicTask(task)["reference_mapping"]; exists {
+	if _, exists := taskResponse(task, true)["reference_mapping"]; exists {
 		t.Fatal("must not guess audio mapping")
 	}
 	refs["audios"] = []any{}
 	refs["videos"] = []any{map[string]any{"artifact_id": "video"}}
-	if _, exists := publicTask(task)["reference_mapping"]; exists {
+	if _, exists := taskResponse(task, true)["reference_mapping"]; exists {
 		t.Fatal("must not guess embedded audio mapping")
 	}
 }
