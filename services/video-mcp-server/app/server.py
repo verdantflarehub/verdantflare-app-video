@@ -1374,11 +1374,24 @@ async def video_budget(tool: str, arguments: dict[str, object]) -> types.CallToo
     return reply
 
 
+def _public_capabilities(value):
+    # The provider catalog is shared with internal adapters. Never mutate it
+    # or require a client to supply a provider's private media URL.
+    if isinstance(value, list):
+        return [_public_capabilities(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    public = {k: _public_capabilities(v) for k, v in value.items() if not k.endswith("_url")}
+    if isinstance(public.get("properties"), dict) and isinstance(public.get("required"), list):
+        public["required"] = [k for k in public["required"] if not isinstance(k, str) or not k.endswith("_url")]
+    return public
+
+
 @mcp.tool(name="video.capabilities")
 def video_capabilities() -> types.CallToolResult:
     """Read adapter limits and live Singularity readiness; readiness is not GPU acceptance."""
     caps = executor.capabilities()
-    return _result({**caps, "operator_apps": operator_forward.capabilities()})
+    return _result(_public_capabilities({**caps, "operator_apps": operator_forward.capabilities()}))
 
 
 @tool_errors
