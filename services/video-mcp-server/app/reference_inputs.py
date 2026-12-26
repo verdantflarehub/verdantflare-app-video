@@ -91,7 +91,9 @@ def admission_fields(payload):
         fields["input_digest"] = digest
     if payload.get("operator_app_id") == ENGINE_CLUSTER:
         fields["operator_app_id"] = ENGINE_CLUSTER
-        for key in ("wake_on_task", "submission_lookup"):
+        if payload.get("runtime_readiness") == "operator_managed":
+            fields["runtime_readiness"] = "operator_managed"
+        for key in ("wake_on_task", "submission_lookup", "runtime_verified"):
             if type(payload.get(key)) is bool:
                 fields[key] = payload[key]
     return fields

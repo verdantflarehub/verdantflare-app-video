@@ -327,6 +327,13 @@ class VideoServer(MCPServer):
                 "input_digest", "quoted_credits", "quote_source", "can_submit", "blocked_reason",
                 "unit", "route", "reason_code", "generation_verified", "resolved_output", "price") if k in payload}
         if h3_start(arguments):
+            if payload.get("status") == "failed":
+                code = payload.get("error_code")
+                if code not in ("APP_STOPPED", "PERMISSION_DENIED", "INVALID_ARGUMENT", "UNAVAILABLE"):
+                    code = "generation_failed"
+                reply = _result({"error": {"code": code}})
+                reply.is_error = True
+                return reply
             if name == "video.preflight":
                 data.pop("input_digest", None)
                 data.update(reference_inputs.admission_fields(payload))
@@ -1808,6 +1815,14 @@ def video_shot_generate(project_id: str, idempotency_key: str, shot_yaml: str,
                     "preview_digest": preview_digest, "deferred_second_pass": plan["deferred_second_pass"]})
 
 
+def _h3_start_receipt(record):
+    if record.service != "h3-singularity" or record.request.get("image_guidance") != "first_frame":
+        return {}
+    return {"project_id": record.project_id, "request_id": record.idempotency_key,
+            "route": record.service, "image_guidance": record.request["image_guidance"],
+            "reference_mapping": record.request.get("reference_mapping")}
+
+
 @mcp.tool(name="video.create")
 @tool_errors
 def video_create(prompt: str,
@@ -1849,7 +1864,7 @@ def video_create(prompt: str,
     return _result({**naming, **receipt(record), "task_id": record.video_task_id, "video_task_id": record.video_task_id,
                     "status": record.status, "created_at": record.created_at, "error": record.error, "delivery": record.delivery,
                     "resolved_output": record.request.get("resolved_output"),
-                    "reference_mapping": record.request.get("reference_mapping")})
+                    "reference_mapping": record.request.get("reference_mapping"), **_h3_start_receipt(record)})
 
 
 @mcp.tool(name="video.generate")
@@ -1892,7 +1907,8 @@ def video_generate(project_id: str, idempotency_key: str, model: str, prompt: st
                                workflow_params=workflow_params, upscale=upscale)
     from .generation_orders import receipt
     return _result({**naming, **receipt(record), "task_id": record.video_task_id, "video_task_id": record.video_task_id,
-                    "status": record.status, "created_at": record.created_at, "error": record.error, "delivery": record.delivery})
+                    "status": record.status, "created_at": record.created_at, "error": record.error, "delivery": record.delivery,
+                    **_h3_start_receipt(record)})
 
 
 @mcp.tool(name="video.cancel")

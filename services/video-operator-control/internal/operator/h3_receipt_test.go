@@ -7,12 +7,16 @@ func TestH3ImageReceiptReflectsAcceptedOrder(t *testing.T) {
 		map[string]any{"artifact_id": "opening", "purpose": "opening"},
 		map[string]any{"artifact_id": "face", "purpose": "identity"}},
 		"videos": []any{}, "audios": []any{}}
-	task := Task{Tool: "videoh3.generate", Params: map[string]any{
+	task := Task{Tool: "videoh3.generate", ProjectID: "project", IdempotencyKey: "request",
+		Route: "h3-singularity", Params: map[string]any{
 		"references": refs, "image_guidance": "first_frame"}}
 	if publicTask(task)["reference_mapping"] != nil {
 		t.Fatal("native reference exposed")
 	}
 	out := taskResponse(task, true)
+	if out["project_id"] != task.ProjectID || out["request_id"] != task.IdempotencyKey || out["route"] != task.Route {
+		t.Fatal("missing H3 task identity")
+	}
 	if out["image_guidance"] != "first_frame" {
 		t.Fatal("lost guidance receipt")
 	}
