@@ -1474,7 +1474,7 @@ def video_archive_candidate(project_id: str, expected_revision_id: str, operatio
 @tool_errors
 def video_production_shoot(project_id: str, attempt: str, input_digest: str, action: str,
                            preflight_digest: str = "") -> types.CallToolResult:
-    """Use the current approved project.production_apply attempt. preflight is read-only.
+    """Use the current approved project.production_apply attempt (fixed_frame_v1). Preflight does not submit.
     submit requires its exact preflight_digest and starts one local free H3 shot with automatic
     project collection. status never starts work. No prompts or alternate models are accepted."""
     from .film import start

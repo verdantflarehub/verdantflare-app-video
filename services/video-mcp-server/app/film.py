@@ -9,7 +9,7 @@ import re
 import sqlite3
 import time
 
-from . import film_archive, operator_forward
+from . import film_archive, image_source, operator_forward
 from .artifact_output import uuid7
 from .delivery import CALLER, authorize
 from .imports import UUID7
@@ -66,13 +66,24 @@ def checked_input(state, project, attempt, digest, import_status):
                     [b["action"] for b in state["shot"]["beats"]])}
     if spec != expected:
         raise ValueError("shot_preview_changed")
-    want = dict(project_id=project, status="committed", import_id=frame["import_id"],
+    want = dict(project_id=project, status="committed",
                 source_verification="station_artifact", image_task_id=frame["image_task_id"],
                 source_content_ref=frame["content_ref"], sha256=frame["sha256"])
+    fixed = frame["artifact_id"].startswith("vfa1_")
+    if fixed:
+        if frame.get("import_id") or frame["artifact_id"] != "vfa1_" + frame["content_ref"]["version_id"]:
+            raise ValueError("image_source_mismatch")
+        want["artifact_id"] = frame["artifact_id"]
+    else:
+        want["import_id"] = frame["import_id"]
     asset = import_status.get("artifact", {})
     if (any(import_status.get(k) != v for k, v in want.items()) or asset.get("sha256") != frame["sha256"]
-            or asset.get("artifact_id") != frame["artifact_id"]):
+            or not re.fullmatch("art_[a-f0-9]{32}", asset.get("artifact_id") or "")
+            or not fixed and asset.get("artifact_id") != frame["artifact_id"]):
         raise ValueError("image_source_mismatch")
+    # Keep the approved request immutable. Only the provider sees a local binding.
+    if fixed:
+        expected["references"] = {"images": [dict(artifact_id=asset["artifact_id"], purpose="first frame")]}
     return expected
 
 
@@ -135,11 +146,24 @@ def start(executor, preflight, project, attempt, digest, action, native=""):
                     detail=prior["detail"], attempt=attempt)
     if action == "status":
         return dict(status=state["phase"], task_id=state.get("task_id"), attempt=attempt)
-    imports = executor.imports.status(project_id=project, import_id=state["shot"]["frame"]["import_id"],
-                                     authorize_image=lambda: authorize(executor.client, project))
+    frame = state["shot"]["frame"]
+    fixed = frame["artifact_id"].startswith("vfa1_")
+    if fixed:
+        if state["phase"] != "approved" or state["attempt"] != attempt or not state.get("approval"):
+            raise ValueError("shot_preview_changed")
+        imports = image_source.import_station(
+            executor, authorize, project_id=project, image_task_id=frame["image_task_id"],
+            artifact_id=frame["artifact_id"], approved_frame=frame, purpose="reference",
+            source_content_ref=None, filename=None, size=None, sha256=None,
+            idempotency_key="film-frame-" + attempt)
+    else:
+        imports = executor.imports.status(project_id=project, import_id=frame["import_id"],
+                                          authorize_image=lambda: authorize(executor.client, project))
     spec = checked_input(state, project, attempt, digest, imports)
     payload = {k: v for k, v in spec.items() if k != "idempotency_key"}
     receipt = check_preflight(spec, preflight(**payload))
+    if fixed:
+        receipt["reference_mapping"] = [dict(tag="<Picture 1>", artifact_id=frame["artifact_id"])]
     if action == "preflight":
         return dict(status="validated", approved_digest=digest, attempt=attempt, **receipt)
     if native != receipt["input_digest"]:
@@ -152,7 +176,7 @@ def start(executor, preflight, project, attempt, digest, action, native=""):
            (attempt,project,owner,org,draft,digest,native,first_image,submit_id,write_id,finish_id,phase)
            VALUES(?,?,?,?,?,?,?,?,?,?,?, 'acceptance_unknown')""",
            (attempt, project, actor["user_id"], actor["organization_id"], state["draft_id"], digest, native,
-            state["shot"]["frame"]["artifact_id"], uuid7(), uuid7(), uuid7())).rowcount
+            spec["references"]["images"][0]["artifact_id"], uuid7(), uuid7(), uuid7())).rowcount
     if not inserted:
         return dict(status="check_original", attempt=attempt)
     args = {k: spec[k] for k in ("prompt", "route", "duration_seconds", "aspect_ratio", "references",

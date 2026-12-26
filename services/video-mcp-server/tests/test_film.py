@@ -84,6 +84,30 @@ class FilmTests(unittest.TestCase):
     def submit(self, native="native", action="submit"):
         return film.start(self.executor, self.preflight, self.project, self.attempt, "a"*64, action, native)
 
+    def test_fixed_approved_start(self):
+        frame = self.state["shot"]["frame"]
+        del frame["import_id"]
+        fixed = frame["artifact_id"] = "vfa1_" + frame["content_ref"]["version_id"]
+        self.state["request"]["references"]["images"][0]["artifact_id"] = fixed
+        imported = dict(self.imported, artifact_id=fixed)
+        bind = self.patch(film.image_source, "import_station", return_value=imported)
+        receipt = self.submit(action="preflight")
+        self.assertEqual(receipt["reference_mapping"], [dict(tag="<Picture 1>", artifact_id=fixed)])
+        self.assertEqual(bind.call_args.kwargs["approved_frame"], frame)
+        self.forward.assert_not_called()
+        imported["image_task_id"] = "other"
+        with self.assertRaisesRegex(ValueError, "image_source_mismatch"):
+            self.submit()
+        self.forward.assert_not_called()
+        imported["image_task_id"] = frame["image_task_id"]
+        self.submit()
+        self.submit()
+        self.forward.assert_called_once()
+        self.assertEqual(self.forward.call_args.args[1]["references"]["images"][0]["artifact_id"], self.asset)
+        self.assertEqual(self.state["request"]["references"]["images"][0]["artifact_id"], fixed)
+        film.sync(self.executor)
+        self.assertEqual(self.state["phase"], "submitted")
+
     def test_offline_collection_and_replay(self):
         self.assertEqual(self.submit(action="preflight")["status"], "validated")
         self.forward.assert_not_called()

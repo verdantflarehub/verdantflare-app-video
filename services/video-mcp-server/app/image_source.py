@@ -50,18 +50,18 @@ def import_moss(executor, authorize, **kwargs):
 
 
 def import_station(executor, authorize, *, project_id, image_task_id, source_content_ref,
-                   artifact_id, filename, size, sha256, purpose, idempotency_key):
+                   artifact_id, filename, size, sha256, purpose, idempotency_key, approved_frame=None):
     ref = source_content_ref
     derive = artifact_id is not None and filename is None and size is None and sha256 is None
     mime = None if derive else FORMATS.get(Path(require_filename(filename)).suffix.lower(), "")
     moss = image_task_id is not None
-    if (require_project_id(project_id) != project_id or (derive and moss)
+    if (require_project_id(project_id) != project_id or (derive and moss and approved_frame is None)
             or not derive and (not mime or not SHA256.fullmatch(sha256)
                                or type(size) is not int or not 0 < size <= MAX_ARTIFACT_BYTES)):
         raise ValueError("invalid_image_source")
     if moss and (purpose != "reference" or not re.fullmatch(r"imgtask-[0-9a-f]{16}", image_task_id)
-                 or size > 32 * 1024 * 1024 or not mime.startswith("image/")
-                 or not re.fullmatch(r"[a-zA-Z0-9_.-]+", filename)):
+                 or not derive and (size > 32 * 1024 * 1024 or not mime.startswith("image/")
+                                    or not re.fullmatch(r"[a-zA-Z0-9_.-]+", filename))):
         raise ValueError("invalid_image_source")
     if artifact_id is not None:
         if ref is not None or not artifact_id.startswith("vfa1_") or not UUID7.fullmatch(artifact_id[5:]):
@@ -104,6 +104,12 @@ def import_station(executor, authorize, *, project_id, image_task_id, source_con
             if (not all(isinstance(v, str) and UUID7.fullmatch(v) for v in ref.values())
                     or "vfa1_" + ref["version_id"] != artifact_id):
                 raise ValueError("image_source_mismatch")
+        if approved_frame is not None and (
+                not moss or not derive or size > 32 * 1024 * 1024
+                or approved_frame.get("content_ref") != ref or approved_frame.get("sha256") != sha256
+                or approved_frame.get("artifact_id") != artifact_id
+                or approved_frame.get("image_task_id") != image_task_id):
+            raise ValueError("image_source_mismatch")
         path = endpoint + "/v2/artifacts/" + ref["version_id"]
         query = dict(store_id=ref["store_id"], artifact_id=ref["artifact_id"])
         if artifact_id is None:

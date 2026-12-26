@@ -118,6 +118,25 @@ class ImageImportTest(unittest.TestCase):
     def prepare(self, **overrides):
         return server.video_import_prepare(**{**self.args, **overrides}).structured_content
 
+    def test_approved_single_frame_resolves_image_provenance(self):
+        frame = dict(artifact_id="vfa1_" + REF["version_id"], content_ref=REF,
+                     sha256=self.args["sha256"], image_task_id=self.args["image_task_id"])
+
+        def bind():
+            return image_source.import_station(
+                self.executor, server.authorize, **dict(self.args, approved_frame=frame, artifact_id=frame["artifact_id"],
+                                                       source_content_ref=None, filename=None, size=None, sha256=None))
+
+        self.changes["source"] = dict(self.version["source"], run_id="wrong")
+        with self.assertRaisesRegex(ValueError, "image_source_mismatch"):
+            bind()
+        self.assertNotIn("content", self.calls)
+        self.changes.clear()
+        first = bind()
+        self.assertEqual(first["artifact_id"], frame["artifact_id"])
+        self.assertEqual(bind()["artifact"], first["artifact"])
+        self.assertEqual(self.calls.count("content"), 1)
+
     def test_h3_fixed_start_keeps_actual_mapping(self):
         import asyncio
         first = dict(artifact_id="vfa1_" + REF["version_id"], purpose="first_frame")
