@@ -414,7 +414,11 @@ func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload ma
 			if (ref.field == "environment_image_artifact_id" || ref.field == "outfit_image_artifact_id") && id == "" {
 				continue
 			}
-			digest, err := c.VerifyInputDigest(proj, id, ref.kind)
+			verify := c.VerifyInputDigest
+			if payload["station_inputs"] == true {
+				verify = c.VerifyTelaCache
+			}
+			digest, err := verify(proj, id, ref.kind)
 			if err != nil {
 				return nil, "", err
 			}
@@ -797,6 +801,11 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 			if !settled {
 				return StageResult{Status: "collecting"}, nil
 			}
+			for _, key := range []string{"id", "video_task_id"} {
+				if id := asStr(raw[key]); id != "" && id != remoteID {
+					return StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "ARTIFACT_IDENTITY_MISMATCH"}, nil
+				}
+			}
 			for _, file := range []struct{ role, endpoint string }{{"output", "content"}, {"comparison", "preview"}} {
 				saved, err := c.collectMotionFile(ctx, w, proj, taskID, remoteID, file.role, file.endpoint, asStr(raw[file.role+"_sha256"]))
 				if errors.Is(err, errMotionDigest) {
@@ -810,6 +819,7 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 				}
 				res.Output[file.role+"_artifact_id"] = saved.ArtifactID
 				res.Output[file.role+"_sha256"] = saved.SHA256
+				res.Output[file.role+"_size"] = saved.Size
 				if file.role == "output" {
 					res.ArtifactID = saved.ArtifactID
 				}

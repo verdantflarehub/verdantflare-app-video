@@ -734,7 +734,8 @@ func (r *Runner) commitMotionResult(taskID string, res engine.StageResult) error
 			return
 		}
 		t.StageOutputs = map[string]any{"motion_transfer": res.ArtifactID, "comparison_artifact_id": comparison,
-			"output_sha256": outputHash, "comparison_sha256": comparisonHash}
+			"output_sha256": outputHash, "comparison_sha256": comparisonHash,
+			"output_size": res.Output["output_size"], "comparison_size": res.Output["comparison_size"]}
 		t.OutputArtifact = res.ArtifactID
 		t.Status, t.Stage = "succeeded", "completed"
 		t.Version++

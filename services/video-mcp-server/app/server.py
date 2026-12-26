@@ -26,7 +26,7 @@ from . import __version__, titles
 from .content_rating import ContentRatingError, ContentRatingStore, include_nsfw_from_headers
 from .executor import ExecutionError, VideoExecutor
 from .channel_errors import MESSAGES, tool_errors
-from . import h3_history, operator_forward
+from . import h3_history, operator_forward, motion_fixed
 from .dashboard import (Dashboard, _etag_matches, _record_organization_id, _require_history_identity,
                         public_admission_reconciliation, public_gpu_queue, public_task)
 from .registry import EtcdRegistry
@@ -122,6 +122,31 @@ class VideoServer(MCPServer):
                 public = {"fixed_video_required", "unsupported_output_format", "unregistered_preview"}
                 code = str(exc) if str(exc) in public else "processing_unavailable"
                 reply = _result({"error": {"code": code}})
+                reply.is_error = True
+                return reply
+        if base == "video.motion_transfer" or (name == "video.preflight" and isinstance(arguments, dict)
+                and "motion_transfer" in (arguments.get("route"), arguments.get("mode"), arguments.get("operation"))):
+            from .film_archive import h3_result
+            import sqlite3
+            import subprocess
+            try:
+                if not isinstance(arguments, dict):
+                    raise ValueError("invalid_motion")
+                if name in ("video.preflight", "video.motion_transfer"):
+                    data = await asyncio.to_thread(motion_fixed.invoke, executor, authorize, _active_ratings(),
+                                                   arguments, name == "video.preflight")
+                    return _result(data if name == "video.preflight" else _task_summary(data))
+                task = arguments.get("video_task_id")
+                if (name != "video.motion_transfer.preview" or set(arguments) != {"video_task_id"}
+                        or not isinstance(task, str) or not motion_fixed.ID.fullmatch(task)):
+                    raise ValueError("invalid_task")
+                data = await asyncio.to_thread(h3_result, executor, task, _is_task_nsfw, expected="motion_transfer")
+                return _result(dict(task_id=task, project_id=data["project_id"], status="succeeded",
+                                    comparison_artifact_id=data["comparison_artifact_id"],
+                                    media=data["comparison_media"]))
+            except (ValueError, KeyError, RuntimeError, OSError, httpx.HTTPError, ArtifactError,
+                    sqlite3.Error, subprocess.SubprocessError):
+                reply = _result({"error": {"code": "motion_unavailable"}})
                 reply.is_error = True
                 return reply
         if base == "video.lipsync" or (name == "video.preflight" and isinstance(arguments, dict) and (
@@ -1874,7 +1899,7 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
     if execution_proof_only:
         if operator_forward.operator_for_task(tid):
             raise ValueError("unsupported_result_mode")
-    elif h3_history._ID.fullmatch(tid) or h3_history.LIP_ID.fullmatch(tid):
+    elif h3_history._ID.fullmatch(tid) or h3_history.LIP_ID.fullmatch(tid) or motion_fixed.ID.fullmatch(tid):
         import sqlite3
         import subprocess
         from .film_archive import h3_result
@@ -2299,12 +2324,16 @@ async def internal_h3_archive(request: Request):
     import subprocess
     import sqlite3
 
-    lip = request.url.path == "/internal/lipsync/archive"
-    token = os.getenv("VIDEO_LIPSYNC_ARCHIVE_TOKEN" if lip else "VIDEO_H3_ARCHIVE_TOKEN", "")
-    other = os.getenv("VIDEO_H3_ARCHIVE_TOKEN" if lip else "VIDEO_LIPSYNC_ARCHIVE_TOKEN", "")
+    routes = {"/internal/h3/archive": ("VIDEO_H3_ARCHIVE_TOKEN", h3_history._ID),
+              "/internal/lipsync/archive": ("VIDEO_LIPSYNC_ARCHIVE_TOKEN", h3_history.LIP_ID),
+              "/internal/motion/archive": ("VIDEO_MOTION_ARCHIVE_TOKEN", motion_fixed.ID)}
+    env, pattern = routes[request.url.path]
+    motion = pattern is motion_fixed.ID
+    token = os.getenv(env, "")
+    others = {os.getenv(key, "") for key, _ in routes.values() if key != env}
     auth = request.headers.getlist("authorization")
     if (len(token) < 32 or not token.isascii() or any(c.isspace() for c in token)
-            or token == other or token in expected_video_bearer_tokens() or token == os.getenv("TELA_SUBMIT_TOKEN")
+            or token in others or token in expected_video_bearer_tokens() or token == os.getenv("TELA_SUBMIT_TOKEN")
             or len(auth) != 1 or not hmac.compare_digest(auth[0].encode(), ("Bearer " + token).encode())):
         return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
     actor = {}
@@ -2321,14 +2350,21 @@ async def internal_h3_archive(request: Request):
     ctx = CALLER.set(actor)
     try:
         args = json.loads(data)
-        if (not isinstance(args, dict) or set(args) != {"task_id", "project_id", "sha256"}
+        fields = {"task_id", "project_id", "sha256"}
+        if motion:
+            fields.add("comparison_sha256")
+        if (not isinstance(args, dict) or set(args) != fields
                 or not all(isinstance(v, str) and v for v in args.values())
-                or not (h3_history.LIP_ID if lip else h3_history._ID).fullmatch(args["task_id"]) or not SHA256.fullmatch(args["sha256"])):
+                or not pattern.fullmatch(args["task_id"]) or not SHA256.fullmatch(args["sha256"])
+                or motion and not SHA256.fullmatch(args["comparison_sha256"])):
             raise ValueError("invalid_request")
         result = await asyncio.to_thread(h3_result, executor, args["task_id"], _is_task_nsfw, pending=args)
-        return JSONResponse(dict(task_id=result["task_id"], project_id=result["project_id"],
-                                 artifact_id=result["artifact_id"], sha256=result["media"]["sha256"]),
-                            headers={"Cache-Control": "no-store"})
+        receipt = dict(task_id=result["task_id"], project_id=result["project_id"],
+                       artifact_id=result["artifact_id"], sha256=result["media"]["sha256"])
+        if motion:
+            receipt.update(comparison_artifact_id=result["comparison_artifact_id"],
+                           comparison_sha256=result["comparison_media"]["sha256"])
+        return JSONResponse(receipt, headers={"Cache-Control": "no-store"})
     except (ValueError, KeyError, OSError, RuntimeError, httpx.HTTPError, sqlite3.Error, subprocess.SubprocessError):
         return JSONResponse({"code": "ARCHIVE_UNAVAILABLE"}, status_code=409)
     finally:
@@ -2338,7 +2374,7 @@ async def internal_h3_archive(request: Request):
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         raw_path = request.url.path
-        if raw_path in ("/internal/h3/archive", "/internal/lipsync/archive") and request.method == "POST":
+        if raw_path in ("/internal/h3/archive", "/internal/lipsync/archive", "/internal/motion/archive") and request.method == "POST":
             return await internal_h3_archive(request)
         norm_path = raw_path[len("/video"):] if raw_path.startswith("/video/") else raw_path
         if (norm_path == "/health" or raw_path.startswith("/runtime-artifacts/") or

@@ -18,40 +18,41 @@ type Task struct {
 	ArchiveOnResult bool              `json:"archiveOnResult,omitempty"`
 	FixedInputs     map[string]string `json:"fixedInputs,omitempty"`
 
-	ArchivePending  bool           `json:"archivePending,omitempty"`
-	FixedMediaID    string         `json:"fixedMediaId,omitempty"`
-	ParentTaskID    string         `json:"parentTaskId,omitempty"`
-	Relation        string         `json:"relation,omitempty"`
-	Version         uint64         `json:"version,omitempty"`
-	CancelRequested bool           `json:"cancel_requested,omitempty"`
-	TaskID          string         `json:"taskId"`
-	AppID           string         `json:"appId"`
-	Tool            string         `json:"tool"`
-	Source          string         `json:"source"` // ui | mcp
-	UserID          string         `json:"userId"`
-	OrganizationID  string         `json:"organizationId"`
-	ProjectID       string         `json:"projectId"`
-	IdempotencyKey  string         `json:"idempotencyKey,omitempty"`
-	ParamsDigest    string         `json:"paramsDigest"`
-	Params          map[string]any `json:"params"`
-	Hidden          bool           `json:"hidden,omitempty"`
-	Status          string         `json:"status"` // queued | warming | running | succeeded | failed | cancelled
-	Stage           string         `json:"stage,omitempty"`
-	WaitReason      string         `json:"wait_reason,omitempty"`
-	WaitDetail      string         `json:"wait_detail,omitempty"`
-	BlockingTaskID  string         `json:"blocking_task_id,omitempty"`
-	Route           string         `json:"route,omitempty"`
-	InputArtifact   string         `json:"inputArtifactId,omitempty"`
-	OutputArtifact  string         `json:"outputArtifactId,omitempty"`
-	StageOutputs    map[string]any `json:"stageOutputs,omitempty"`
-	LeaseID         string         `json:"leaseId,omitempty"`
-	Trace           []string       `json:"trace,omitempty"`
-	FailedStage     string         `json:"failed_stage,omitempty"`
-	ErrorCode       string         `json:"errorCode,omitempty"`
-	ErrorMessage    string         `json:"errorMessage,omitempty"`
-	ErrorRetryable  *bool          `json:"error_retryable,omitempty"`
-	CreatedAt       string         `json:"createdAt"`
-	UpdatedAt       string         `json:"updatedAt"`
+	ArchivePending    bool           `json:"archivePending,omitempty"`
+	FixedComparisonID string         `json:"fixedComparisonId,omitempty"`
+	FixedMediaID      string         `json:"fixedMediaId,omitempty"`
+	ParentTaskID      string         `json:"parentTaskId,omitempty"`
+	Relation          string         `json:"relation,omitempty"`
+	Version           uint64         `json:"version,omitempty"`
+	CancelRequested   bool           `json:"cancel_requested,omitempty"`
+	TaskID            string         `json:"taskId"`
+	AppID             string         `json:"appId"`
+	Tool              string         `json:"tool"`
+	Source            string         `json:"source"` // ui | mcp
+	UserID            string         `json:"userId"`
+	OrganizationID    string         `json:"organizationId"`
+	ProjectID         string         `json:"projectId"`
+	IdempotencyKey    string         `json:"idempotencyKey,omitempty"`
+	ParamsDigest      string         `json:"paramsDigest"`
+	Params            map[string]any `json:"params"`
+	Hidden            bool           `json:"hidden,omitempty"`
+	Status            string         `json:"status"` // queued | warming | running | succeeded | failed | cancelled
+	Stage             string         `json:"stage,omitempty"`
+	WaitReason        string         `json:"wait_reason,omitempty"`
+	WaitDetail        string         `json:"wait_detail,omitempty"`
+	BlockingTaskID    string         `json:"blocking_task_id,omitempty"`
+	Route             string         `json:"route,omitempty"`
+	InputArtifact     string         `json:"inputArtifactId,omitempty"`
+	OutputArtifact    string         `json:"outputArtifactId,omitempty"`
+	StageOutputs      map[string]any `json:"stageOutputs,omitempty"`
+	LeaseID           string         `json:"leaseId,omitempty"`
+	Trace             []string       `json:"trace,omitempty"`
+	FailedStage       string         `json:"failed_stage,omitempty"`
+	ErrorCode         string         `json:"errorCode,omitempty"`
+	ErrorMessage      string         `json:"errorMessage,omitempty"`
+	ErrorRetryable    *bool          `json:"error_retryable,omitempty"`
+	CreatedAt         string         `json:"createdAt"`
+	UpdatedAt         string         `json:"updatedAt"`
 }
 
 // RequestCancellation runs inside a ledger update, serialized with runner claims and completion.
@@ -112,7 +113,8 @@ func (t Task) ProcessesVideo() bool {
 
 // MatchesSubmission keeps retries bound to the recipe selected on first submission.
 func (cur Task) MatchesSubmission(t Task) bool {
-	if (cur.ProcessesVideo() || t.ProcessesVideo() || cur.Tool == "videolipsync.sync" || t.Tool == "videolipsync.sync") && (len(cur.FixedInputs) > 0 || len(t.FixedInputs) > 0) &&
+	if (cur.ProcessesVideo() || t.ProcessesVideo() || cur.Tool == "h3motion.transfer" || t.Tool == "h3motion.transfer" ||
+		cur.Tool == "videolipsync.sync" || t.Tool == "videolipsync.sync") && (len(cur.FixedInputs) > 0 || len(t.FixedInputs) > 0) &&
 		(cur.UserID != t.UserID || !maps.Equal(cur.FixedInputs, t.FixedInputs)) {
 		return false
 	}
@@ -256,6 +258,9 @@ func (l *Ledger) PendingH3Archives(ctx context.Context) ([]Task, error) {
 }
 func (l *Ledger) PendingLipSyncArchives(ctx context.Context) ([]Task, error) {
 	return l.pendingArchives(ctx, "video-lipsync")
+}
+func (l *Ledger) PendingMotionArchives(ctx context.Context) ([]Task, error) {
+	return l.pendingArchives(ctx, "video-minimax-h3-motion-transfer")
 }
 func (l *Ledger) pendingArchives(ctx context.Context, app string) ([]Task, error) {
 	l.mu.Lock()

@@ -18,6 +18,10 @@ func (t Task) pendingH3() bool {
 	if t.AppID == "video-lipsync" {
 		eligible = t.Tool == "videolipsync.sync" && len(t.FixedInputs) == 2 && fixedMedia.MatchString(t.FixedInputs["source"]) && fixedMedia.MatchString(t.FixedInputs["audio"])
 	}
+	if t.AppID == "video-minimax-h3-motion-transfer" {
+		comparison, _ := t.StageOutputs["comparison_sha256"].(string)
+		eligible = t.Tool == "h3motion.transfer" && t.FixedComparisonID == "" && len(t.FixedInputs) >= 2 && outputDigest.MatchString(comparison)
+	}
 	return eligible &&
 		t.Source == "mcp" && t.ArchiveOnResult && t.ArchivePending && t.FixedMediaID == "" &&
 		!t.Hidden && t.Status == "succeeded" && t.Stage == "completed" && t.OutputArtifact != "" &&
@@ -43,6 +47,16 @@ func (s *Server) RunH3Archive(ctx context.Context) {
 		}
 		query = lip.PendingLipSyncArchives
 		token = os.Getenv("VIDEO_LIPSYNC_ARCHIVE_TOKEN")
+	}
+	if s.Profile.AppID == "video-minimax-h3-motion-transfer" {
+		motion, supported := s.Ledger.(interface {
+			PendingMotionArchives(context.Context) ([]Task, error)
+		})
+		if !supported {
+			return
+		}
+		query = motion.PendingMotionArchives
+		token = os.Getenv("VIDEO_MOTION_ARCHIVE_TOKEN")
 	}
 	if len(token) < 32 || strings.ContainsAny(token, " \t\n\r") {
 		log.Print("Video automatic archive not configured")
@@ -77,11 +91,19 @@ func (s *Server) archiveH3(ctx context.Context, t Task, token string) bool {
 		return false
 	}
 	digest := t.StageOutputs["output_sha256"].(string)
-	body, _ := json.Marshal(map[string]string{"task_id": t.TaskID, "project_id": t.ProjectID, "sha256": digest})
+	payload := map[string]string{"task_id": t.TaskID, "project_id": t.ProjectID, "sha256": digest}
 	path := "/internal/h3/archive"
 	if t.AppID == "video-lipsync" {
 		path = "/internal/lipsync/archive"
 	}
+	fields := 4
+	motion := t.Tool == "h3motion.transfer"
+	if motion {
+		path = "/internal/motion/archive"
+		fields = 6
+		payload["comparison_sha256"], _ = t.StageOutputs["comparison_sha256"].(string)
+	}
+	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://video-mcp-server:8000"+path, bytes.NewReader(body))
 	if err != nil {
 		return false
@@ -98,7 +120,8 @@ func (s *Server) archiveH3(ctx context.Context, t Task, token string) bool {
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
 	var rec map[string]string
-	if err != nil || resp.StatusCode != 200 || len(raw) > 4096 || json.Unmarshal(raw, &rec) != nil || len(rec) != 4 ||
+	if err != nil || resp.StatusCode != 200 || len(raw) > 4096 || json.Unmarshal(raw, &rec) != nil || len(rec) != fields ||
+		motion && (rec["comparison_sha256"] != payload["comparison_sha256"] || !fixedMedia.MatchString(rec["comparison_artifact_id"]) || rec["comparison_artifact_id"] == rec["artifact_id"]) ||
 		rec["task_id"] != t.TaskID || rec["project_id"] != t.ProjectID || rec["sha256"] != digest || !fixedMedia.MatchString(rec["artifact_id"]) {
 		return false
 	}
@@ -106,9 +129,15 @@ func (s *Server) archiveH3(ctx context.Context, t Task, token string) bool {
 		if cur.pendingH3() && cur.OrganizationID == t.OrganizationID && cur.UserID == t.UserID &&
 			cur.ProjectID == t.ProjectID && cur.ParamsDigest == t.ParamsDigest && cur.Tool == t.Tool &&
 			cur.OutputArtifact == t.OutputArtifact && cur.StageOutputs["output_sha256"] == digest {
+			if motion {
+				if cur.StageOutputs["comparison_sha256"] != payload["comparison_sha256"] || cur.StageOutputs["comparison_artifact_id"] != t.StageOutputs["comparison_artifact_id"] {
+					return
+				}
+				cur.FixedComparisonID = rec["comparison_artifact_id"]
+			}
 			cur.FixedMediaID = rec["artifact_id"]
 			cur.ArchivePending = false
 		}
 	})
-	return err == nil && !saved.Hidden && saved.FixedMediaID == rec["artifact_id"]
+	return err == nil && !saved.Hidden && saved.FixedMediaID == rec["artifact_id"] && (!motion || saved.FixedComparisonID == rec["comparison_artifact_id"])
 }

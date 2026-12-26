@@ -926,7 +926,9 @@ func (s *Server) validateInputs(ctx context.Context, p principal, source, toolNa
 		return ToolSpec{}, "", nil, "", http.StatusServiceUnavailable, errors.New("PROJECT_UNAVAILABLE: project verifier unavailable")
 	}
 	verify := s.VerifyInput
-	if s.Profile.AppID == "tela" {
+	_, motionFixed := args["fixed_motion_inputs"]
+	motionFixed = motionFixed && s.Profile.AppID == "video-minimax-h3-motion-transfer"
+	if s.Profile.AppID == "tela" || motionFixed {
 		verify = s.VerifyTelaCache
 	}
 	if len(tool.InputKinds) > 0 && (s.ProjectACL == nil || verify == nil) {
@@ -950,6 +952,23 @@ func (s *Server) validateInputs(ctx context.Context, p principal, source, toolNa
 	params, input, err := tool.Normalize(args)
 	if err != nil {
 		return ToolSpec{}, "", nil, "", http.StatusBadRequest, errors.New("INVALID_ARGUMENT: " + err.Error())
+	}
+	if motionFixed {
+		values, ok := args["fixed_motion_inputs"].(map[string]any)
+		valid := ok && source == "mcp"
+		count := 0
+		for field := range tool.InputKinds {
+			if _, present := params[field]; !present {
+				continue
+			}
+			id, _ := values[field].(string)
+			valid = valid && fixedMedia.MatchString(id)
+			count++
+		}
+		if !valid || count != len(values) {
+			return ToolSpec{}, "", nil, "", http.StatusBadRequest, errors.New("INVALID_ARGUMENT: invalid motion bindings")
+		}
+		params["station_inputs"] = true
 	}
 	digests := map[string]any{}
 	for field, kind := range tool.InputKinds {
@@ -1084,6 +1103,13 @@ func (s *Server) submitLocal(ctx context.Context, source string, p principal, to
 	}
 	_, normalized := params["postprocess"].(map[string]any)
 	archive := tool.Name == "videoh3.generate" && normalized
+	if tool.Name == "h3motion.transfer" && params["station_inputs"] == true {
+		fixedInputs = map[string]string{}
+		for field, value := range args["fixed_motion_inputs"].(map[string]any) {
+			fixedInputs[field] = value.(string)
+		}
+		archive = true
+	}
 	if tool.Name == "videolipsync.sync" {
 		_, hasSource := args["fixed_source_id"]
 		_, hasAudio := args["fixed_audio_id"]
