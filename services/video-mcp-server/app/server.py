@@ -351,7 +351,18 @@ class VideoServer(MCPServer):
                         "postprocess", "paid", "requires_channel_account"):
                 if key in payload:
                     data[key] = payload[key]
-            return _result(dict(data, reference_mapping=[dict(frames[0], tag="<Picture 1>", role="images")]))
+            data["reference_mapping"] = [dict(frames[0], tag="<Picture 1>", role="images")]
+            # A queued record can outlive a lost runtime POST response. Keep the
+            # original lookup identifiers, never promote it to confirmed acceptance.
+            error = payload.get("error")
+            if name != "video.preflight" and (error or payload.get("error_code")):
+                code = error.get("code") if isinstance(error, dict) else payload.get("error_code")
+                if code != "submission_unconfirmed":
+                    code = "generation_failed"
+                reply = _result({**data, "error": {"code": code}})
+                reply.is_error = True
+                return reply
+            return _result(data)
         return _result(dict(data, reference_mapping={"images": frames}))
 
 
