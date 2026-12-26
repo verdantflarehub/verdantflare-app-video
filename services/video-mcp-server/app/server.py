@@ -26,7 +26,7 @@ from . import __version__, titles
 from .content_rating import ContentRatingError, ContentRatingStore, include_nsfw_from_headers
 from .executor import ExecutionError, VideoExecutor
 from .channel_errors import MESSAGES, tool_errors
-from . import h3_history, operator_forward, motion_fixed
+from . import h3_history, operator_forward, motion_fixed, sr_fixed
 from .dashboard import (Dashboard, _etag_matches, _record_organization_id, _require_history_identity,
                         public_admission_reconciliation, public_gpu_queue, public_task)
 from .registry import EtcdRegistry
@@ -171,6 +171,18 @@ class VideoServer(MCPServer):
         selected = base
         if name == "video.preflight" and isinstance(arguments, dict):
             selectors = tuple(arguments.get(k) for k in ("route", "mode", "operation"))
+            if "sr" in selectors:
+                try:
+                    return _result(await asyncio.to_thread(sr_fixed.preflight, executor, arguments))
+                except (ValueError, KeyError, RuntimeError, OSError, httpx.HTTPError) as exc:
+                    code = "project_access_denied" if isinstance(exc, PermissionError) else "processing_unavailable"
+                    reply = _result({"error": {"code": code}})
+                    reply.is_error = True
+                    return reply
+            if any(k in arguments for k in ("target_width", "target_height", "quality_mode", "backend")):
+                reply = _result({"error": {"code": "unsupported_parameter"}})
+                reply.is_error = True
+                return reply
             if "motion_transfer" in selectors:
                 selected = "video.motion_transfer"
             elif "character_swap" in selectors or arguments.get("character_image_artifact_id") is not None:
@@ -665,15 +677,15 @@ def video_depth_preview(video_task_id: str) -> types.CallToolResult:
 
 
 @mcp.tool(name="video.sr.generate")
+@tool_errors
 def video_sr_generate(project_id: str, idempotency_key: str, source_artifact_id: str,
                       target_width: int, target_height: int, quality_mode: str = "standard",
                       backend: str = "seedvr2", seed: int = 666) -> types.CallToolResult:
-    """Restore a project video with SeedVR2; preserve CFR timing and aspect ratio."""
-    adapter = executor.processing["sr"]
-    record = adapter.generate(project_id=project_id, idempotency_key=idempotency_key,
-        source_artifact_id=source_artifact_id, target_width=target_width, target_height=target_height,
+    """Restore one fixed vfa1_ MP4 with SeedVR2. Reuse the same project and idempotency key on retry."""
+    record = sr_fixed.generate(executor, project_id, idempotency_key, source_artifact_id,
+        target_width=target_width, target_height=target_height,
         quality_mode=quality_mode, backend=backend, seed=seed)
-    return _result({**adapter.public_status(record), **titles.project(executor.tasks, record)})
+    return _result(_task_summary(dict(executor.processing["sr"].public_status(record), task_id=record.video_task_id)))
 
 
 @mcp.tool(name="video.interpolate.generate")
@@ -694,36 +706,29 @@ def video_interpolate_generate(project_id: str, idempotency_key: str, source_art
 
 
 @mcp.tool(name="video.sr.status")
+@tool_errors
 def video_sr_status(video_task_id: str) -> types.CallToolResult:
-    if _is_task_nsfw(_active_tasks().get(video_task_id)):
-        raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
+    """Read the current SeedVR2 task status without transferring files."""
+    sr_fixed.checked_task(executor, video_task_id, _is_task_nsfw)
     adapter = executor.processing["sr"]
     record = adapter.status(video_task_id)
     if _is_task_nsfw(record):
         raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
-    return _result({**adapter.public_status(record), **titles.project(executor.tasks, record)})
+    return _result(_task_summary(adapter.public_status(record)))
 
 
 @mcp.tool(name="video.sr.result")
+@tool_errors
 def video_sr_result(video_task_id: str) -> types.CallToolResult:
-    if _is_task_nsfw(_active_tasks().get(video_task_id)):
-        raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
-    adapter = executor.processing["sr"]
-    record = adapter.result(video_task_id)
-    if _is_task_nsfw(record):
-        raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
-    return _result({**adapter.public_result(record), **titles.project(executor.tasks, record)})
+    """Return the verified fixed Artifact ID and media digest for the restored film."""
+    return _result(sr_fixed.result(executor, video_task_id, _is_task_nsfw))
 
 
 @mcp.tool(name="video.sr.preview")
+@tool_errors
 def video_sr_preview(video_task_id: str) -> types.CallToolResult:
-    if _is_task_nsfw(_active_tasks().get(video_task_id)):
-        raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
-    adapter = executor.processing["sr"]
-    record = adapter.result(video_task_id)
-    if _is_task_nsfw(record):
-        raise TaskNotFound(f"NOT_FOUND: {video_task_id}")
-    return _result({**adapter.public_result(record, preview=True), **titles.project(executor.tasks, record)})
+    """Return the separate fixed Artifact ID and digest for the side-by-side preview."""
+    return _result(sr_fixed.result(executor, video_task_id, _is_task_nsfw, preview=True))
 
 
 @mcp.tool(name="video.interpolate.status")
@@ -1370,10 +1375,13 @@ def video_preflight(project_id: str, prompt: str = "",
                     audio_mix_mode: str = "driver_wav", operation: str | None = None,
                     environment_mode: str = "model_default", environment_image_artifact_id: str | None = None,
                     audio_mode: str = "preserve_source", quality_preset: str = "standard",
-                    outfit_image_artifact_id: str | None = None) -> types.CallToolResult:
+                    outfit_image_artifact_id: str | None = None,
+                    target_width: StrictInt | None = None, target_height: StrictInt | None = None,
+                    quality_mode: str | None = None, backend: str | None = None) -> types.CallToolResult:
     """Validate exact media and parameters and read the selected channel's real pricing and admission.
 
     Use fixed vfa1_ IDs in references.images. A first_frame can stand alone. Add last_frame only for an end frame.
+    For SeedVR2 use route=sr, source_artifact_id and target_width/target_height. GPU admission is separate.
     """
     if "motion_transfer" in (operation, route, mode):
         authorize(executor.client, project_id)
@@ -1982,6 +1990,8 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
                     "input_digest": existing.input_digest, "status": existing.status,
                     "sha256": (existing.media or {}).get("sha256")}})
         return _result({'execution_proof': proof(existing, a_store)})
+    if existing.service == "sr":
+        return _result(sr_fixed.result(executor, tid, _is_task_nsfw))
     if getattr(existing, "order_id", None) and (existing.provider_state or {}).get("content_ref"):
         from .native_orders import fixed_result
         return _result(fixed_result(executor, existing))
@@ -2152,18 +2162,15 @@ def video_depth(source_artifact_id: str, project_id: str, idempotency_key: str =
 
 
 @mcp.tool(name="video.sr")
+@tool_errors
 def video_sr(source_artifact_id: str, target_width: int, target_height: int,
              project_id: str, idempotency_key: str = "",
              quality_mode: str = "standard", backend: str = "seedvr2", seed: int = 666) -> types.CallToolResult:
+    """Submit a fixed vfa1_ MP4 to SeedVR2. Supply a stable idempotency key for safe retries."""
     import uuid
     actual_idem = idempotency_key or f"idem_{uuid.uuid4().hex[:12]}"
-    adapter = executor.processing["sr"]
-    record = adapter.generate(project_id=project_id, idempotency_key=actual_idem,
-        source_artifact_id=source_artifact_id, target_width=target_width, target_height=target_height,
-        quality_mode=quality_mode, backend=backend, seed=seed)
-    res = adapter.public_status(record)
-    res["task_id"] = record.video_task_id
-    return _result({**res, **titles.project(executor.tasks, record)})
+    return video_sr_generate(project_id, actual_idem, source_artifact_id, target_width, target_height,
+                             quality_mode, backend, seed)
 
 
 @mcp.tool(name="video.interpolate")
@@ -2223,16 +2230,20 @@ def video_title_update(video_task_id: str, title: str, expected_title_revision: 
         return types.CallToolResult(isError=True, content=[types.TextContent(type='text', text='title_conflict: read the latest task before editing')])
 
 
-for _name in ('video.archive_candidate', 'video.production_shoot', 'video.shot_preview', 'video.shot_generate', 'video.title_update', 'video.list', 'video.rate_content', 'video.cancel'):
+for _name in ('video.archive_candidate', 'video.production_shoot', 'video.shot_preview', 'video.shot_generate',
+              'video.title_update', 'video.list', 'video.rate_content', 'video.cancel',
+              'video.sr.generate', 'video.sr.status', 'video.sr.result', 'video.sr.preview'):
     _registered_tool = mcp._tool_manager.get_tool(_name)
     VIDEO_TOOLS_SCHEMA.append({'name': _name, 'description': _registered_tool.description,
                                'inputSchema': _registered_tool.parameters})
 
 
 for _entry in VIDEO_TOOLS_SCHEMA:
-    if _entry['name'] in {'video.create', 'video.interpolate'}:
+    if _entry['name'] in {'video.create', 'video.interpolate', 'video.sr'}:
         _registered = mcp._tool_manager.get_tool(_entry['name'])
         _entry['inputSchema'] = _registered.parameters
+        if _entry['name'] == 'video.sr':
+            _entry['description'] = _registered.description
 
 
 def transport_security_from_environment() -> TransportSecuritySettings:
@@ -2256,7 +2267,7 @@ async def artifact_content(request: Request) -> Response:
         t_store = _active_tasks()
         r_store = _active_ratings()
         record = a_store.get(artifact_id)
-        if record.operation in {"tela.station_input", "tela.output"}:
+        if record.operation in {"tela.station_input", "tela.output"} or record.operation.startswith("video.sr.fixed."):
             raise ArtifactNotFound("private execution cache")
         scoped = _project_auth_enabled() and not request.url.path.startswith("/runtime-artifacts/")
         if scoped:

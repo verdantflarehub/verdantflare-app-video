@@ -185,6 +185,8 @@ def station_shot(record):
         return bool(state.get("fixed_media_id"))
     if record.service == "jimeng":
         return state.get("archive_on_result") is True
+    if record.service == "sr":
+        return state.get("archive_stage") == "sr" and state.get("archive_on_result") is True
     return (record.video_task_id.startswith("vec-") and
             bool(state.get("archive_requested") or state.get("archive_on_result") or state.get("fixed_media_id")))
 

@@ -12,7 +12,7 @@ from fractions import Fraction
 
 import httpx
 
-from .artifacts import require_project_id
+from .artifacts import ArtifactError, require_project_id
 from .channel_errors import MESSAGES
 from .executor import (
     ExecutionError,
@@ -475,6 +475,7 @@ class ProcessingExecutor:
         idempotency_key: str,
         source_artifact_id: str,
         _inherited_lease: dict | None = None,
+        _sr_binding: tuple[str, dict] | None = None,
         **parameters,
     ) -> TaskRecord:
         with self._lock:
@@ -497,6 +498,13 @@ class ProcessingExecutor:
 
             postprocess = validated.get('postprocess')
             authority = None
+            sr_state = {}
+            if _sr_binding is not None:
+                if self.service != 'sr' or source.operation != 'tela.station_input':
+                    raise ValueError('invalid_sr_source')
+                fixed, authority = _sr_binding
+                sr_state = dict(fixed_inputs={'source': fixed}, source_sha256=source.sha256,
+                                archive_on_result=True, archive_stage='sr')
             inspected = None
             if self.service == 'character_swap':
                 request = swap_request
@@ -550,6 +558,9 @@ class ProcessingExecutor:
                     if existing:
                         if existing.input_digest != digest:
                             raise TaskConflict('idempotency key already exists with different input')
+                        if sr_state and (existing.authority != authority or any(
+                                (existing.provider_state or {}).get(k) != v for k, v in sr_state.items())):
+                            raise TaskConflict('super-resolution source or owner changed')
                         return existing
                     if postprocess is not None:
                         cap = self.executor.delivery.capability()
@@ -564,11 +575,12 @@ class ProcessingExecutor:
                         runtime_task_id='',
                         status='queued',
                         authority=authority,
+                        provider_state=sr_state or None,
                         runtime_endpoint=runtime_url,
                         runtime_version=runtime_version,
                         runtime_route=f'h3-{self.endpoint_path}' if self.service in {'character_swap', 'regenerate_2k'} else None,
                     )
-                    initial_pstate: dict[str, object] = {}
+                    initial_pstate: dict[str, object] = dict(sr_state)
                     if isinstance(inspected, dict) and type(inspected.get('frames')) is int:
                         initial_pstate['source_frames'] = int(inspected['frames'])
                     if isinstance(_inherited_lease, dict):
@@ -652,6 +664,13 @@ class ProcessingExecutor:
         acquired = False
         grant_headers: dict[str, str] = {}
         try:
+            if self.service == 'sr' and (record.provider_state or {}).get('fixed_inputs'):
+                from .sr_fixed import recheck_source
+                try:
+                    recheck_source(self.executor, record)
+                except (ValueError, PermissionError, ExecutionError, httpx.HTTPError, OSError, ArtifactError):
+                    return self._fail_record(record, {'code': 'source_unavailable',
+                        'message': 'Source video cannot be verified', 'retryable': False})
             local_gating = bool(
                 self.service in {'sr', 'interpolate', 'regenerate_2k', 'character_swap', 'lipsync'}
                 and (not self.executor.scheduler.enabled)
@@ -1072,9 +1091,10 @@ class ProcessingExecutor:
                 timeout=120,
             ) as response:
                 response.raise_for_status()
+                fixed_sr = self.service == 'sr' and (record.provider_state or {}).get('archive_stage') == 'sr'
                 return self.artifacts.create_from_chunks(
                     project_id=record.project_id,
-                    operation=f'video.{self.service}.{endpoint}',
+                    operation=f'video.sr.fixed.{endpoint}' if fixed_sr else f'video.{self.service}.{endpoint}',
                     filename=f'{record.video_task_id}-{endpoint}.mp4',
                     media_type='video/mp4',
                     chunks=response.iter_bytes(),
@@ -1413,6 +1433,9 @@ class ProcessingExecutor:
             record = self.tasks.update(record, artifact_id=artifact.artifact_id, media=media)
         preview_art = self._artifact(record, 'preview', data['preview_sha256'])
         media_with_preview = {**media, 'preview_artifact_id': preview_art.artifact_id}
+        if self.service == 'sr' and (record.provider_state or {}).get('archive_stage') == 'sr':
+            original = self.artifacts.get(record.artifact_id, record.project_id)
+            media_with_preview.update(sha256=media['output_sha256'], size=original.size)
         return self.tasks.update(record, media=media_with_preview)
 
     def public_status(self, record: TaskRecord) -> dict:

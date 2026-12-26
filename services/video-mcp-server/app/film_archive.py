@@ -85,8 +85,11 @@ def _verified_file(store, project, aid, expected, operation):
     return asset, path
 
 
+_SECONDARY = {"comparison", "swap_preview", "sr_preview"}
+
+
 def archive(store, actor, job, result, *, tela=False, jimeng=False, stage="generation"):
-    if stage not in {"generation", "regenerate_2k", "postprocess_rife", "depth", "lipsync", "motion_transfer", "comparison", "character_swap", "swap_preview"}:
+    if stage not in {"generation", "regenerate_2k", "postprocess_rife", "depth", "lipsync", "motion_transfer", "comparison", "character_swap", "swap_preview", "sr", "sr_preview"}:
         raise ValueError("invalid_archive_stage")
     operation = "tela.output" if tela else ("video.result" if jimeng else "videoh3." + stage)
     if stage == "lipsync":
@@ -95,6 +98,8 @@ def archive(store, actor, job, result, *, tela=False, jimeng=False, stage="gener
         operation = "h3motion.output" if stage == "motion_transfer" else "h3motion.comparison"
     if stage in ("character_swap", "swap_preview"):
         operation = "h3charswap.output" if stage == "character_swap" else "h3charswap.comparison"
+    if stage in ("sr", "sr_preview"):
+        operation = "video.sr.fixed.content" if stage == "sr" else "video.sr.fixed.preview"
     # Keep the existing single-shot tables. vec- and video_task_ keys are disjoint.
     table = "tela_originals" if tela else "h3_originals"
     job = dict(job)  # Automatic collection passes a sqlite3.Row.
@@ -108,7 +113,7 @@ def archive(store, actor, job, result, *, tela=False, jimeng=False, stage="gener
     if len(set(declared)) > 1:
         raise ValueError("film_media_mismatch")
     expected = declared[0] if declared else None
-    key = actor["organization_id"], project, task + ("#comparison" if stage in ("comparison", "swap_preview") else "")
+    key = actor["organization_id"], project, task + ("#comparison" if stage in _SECONDARY else "")
     local = None
     with closing(sqlite3.connect(store.root / ".film-receipts.db", timeout=10)) as db:
         db.row_factory = sqlite3.Row
@@ -143,7 +148,7 @@ def archive(store, actor, job, result, *, tela=False, jimeng=False, stage="gener
         return _verified_file(store, project, aid, row["sha256"], operation)[1]
 
     with _client() as client:
-        upload_row = dict(row, task=task, output_id="1") if stage in ("comparison", "swap_preview") else row
+        upload_row = dict(row, task=task, output_id="1") if stage in _SECONDARY else row
         ref = upload(client, actor, upload_row, verified_path)
     if not tela:
         save_h3_receipt(store, row, ref)
@@ -273,6 +278,8 @@ def dashboard_shot(executor, record):
     jimeng = record.service == "jimeng"
     if jimeng:
         _validate_jimeng(record)
+    elif record.service == "sr" and not (record.media or {}).get("sha256"):
+        raise ShotPending("result_not_ready")
     elif not state.get("archive_on_result") or state.get("archive_pending"):
         raise ShotPending("result_not_ready")
     # The dashboard checked visibility and ratings on this exact record.
@@ -301,7 +308,7 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="gen
             or not SHA256.fullmatch(digest)):
         raise ValueError("result_not_ready")
     store = executor.artifacts
-    key = actor["organization_id"], project, task + ("#comparison" if stage in ("comparison", "swap_preview") else "")
+    key = actor["organization_id"], project, task + ("#comparison" if stage in _SECONDARY else "")
     state = record.provider_state or {}
     if "motion_inputs" in state:
         from .motion_fixed import bind
@@ -318,7 +325,7 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="gen
         digests = {"vfa1_" + v["version_id"]: v["sha256"] for v in versions}
         if any(digests.get(fixed) != state[role + "_sha256"] for role, fixed in state["fixed_inputs"].items()):
             raise ValueError("film_source_mismatch")
-        if stage == "lipsync":
+        if stage in ("lipsync", "sr", "sr_preview"):
             from .lipsync_fixed import check_ratings
             from .server import _active_ratings
             check_ratings(_active_ratings(), versions)

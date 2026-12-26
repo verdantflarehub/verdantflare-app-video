@@ -490,6 +490,8 @@ def public_task(record, store=None, ratings_store=None, catalog=None, *, naming=
         else None
     )
     media = record.media
+    if record.service == "sr" and station_shot(record) and media:
+        media = {k: v for k, v in media.items() if k != "preview_artifact_id"}
     if isinstance(sanitized_delivery, dict) and sanitized_delivery.get("status") == "succeeded":
         delivery_media = (sanitized_delivery.get("result") or {}).get("media")
         if isinstance(delivery_media, dict):
@@ -1306,7 +1308,7 @@ class Dashboard:
                 value.update(order_film=False, archive_pending=True)
             else:
                 value.update(artifact_id=film["artifact_id"], runtime_route=record.service,
-                             media=dict(record.media or {}, size=film["size"], sha256=film["sha256"]),
+                             media=dict(value.get("media") or {}, size=film["size"], sha256=film["sha256"]),
                              quoted_credits=(record.provider_state or {}).get("quoted_credits"))
         artifact_id = (record.delivery or {}).get("final_artifact_id") or record.artifact_id
         if artifact_id and not uses_order_film(record):
@@ -1562,7 +1564,7 @@ class Dashboard:
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers)
         artifact = artifacts_store.get(artifact_id)
-        if artifact.operation in {"tela.station_input", "tela.output"}:
+        if artifact.operation in {"tela.station_input", "tela.output"} or artifact.operation.startswith("video.sr.fixed."):
             raise ArtifactNotFound("private execution cache")
         if artifact.operation.startswith("videoh3."):
             try:
