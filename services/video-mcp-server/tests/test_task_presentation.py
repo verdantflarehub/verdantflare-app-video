@@ -67,6 +67,19 @@ class TaskPresentationTest(unittest.TestCase):
         record = SimpleNamespace(service="grok", runtime_route="grok", request={"model": "grok-imagine-video"})
         self.assertEqual(task_presentation(record)["model_label"], "未记录模型")
 
+    def test_jimeng_draft_with_missing_or_legacy_catalog(self):
+        draft = "kling_4_5_preview_draft"
+        upstream = "dreamina_kling_45_preview_draft"
+        for model in (draft, upstream):
+            self.assertEqual(self.present("jimeng", model)["model_label"], "Kling 4.5 Preview Draft")
+        self.catalog["channels"].append({"id": "jimeng", "models": [
+            {"id": model, "model_id": model, "display_name": "Kling 4.5 Preview"}
+            for model in ("kling_4_5_preview", draft)]})
+        self.assertEqual(self.present("jimeng", draft)["model_label"], "Kling 4.5 Preview Draft")
+        self.assertEqual(self.present("jimeng", "kling_4_5_preview")["model_label"], "Kling 4.5 Preview")
+        self.assertEqual(self.present("jimeng")["model_label"], "未记录模型")
+        self.assertEqual(self.present("fal", draft)["model_label"], "未记录模型")
+
     def test_processing_is_not_generation_even_if_request_has_a_mode(self):
         for service in ("depth", "sr", "interpolate", "h3-latent-upscale"):
             p = self.present(service, mode="reference_to_video")

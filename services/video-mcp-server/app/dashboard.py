@@ -401,6 +401,10 @@ def task_presentation(record, catalog=None):
             if model and model in {entry.get("model_id"), entry.get("upstream_model_id"), execution.get("model")}:
                 label = entry.get("display_name")
                 break
+    # Older Jimeng catalogs gave the draft and standard models the same name.
+    if (channel == "jimeng" and model in ("kling_4_5_preview_draft", "dreamina_kling_45_preview_draft")
+            and (not label or label == "Kling 4.5 Preview")):
+        label = "Kling 4.5 Preview Draft"
     if not label and record.service == "comfyui":
         saved_label = (getattr(record, "provider_state", None) or {}).get("display_name")
         if isinstance(saved_label, str) and saved_label.strip():
