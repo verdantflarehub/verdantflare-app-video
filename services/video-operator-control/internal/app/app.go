@@ -232,7 +232,9 @@ func RegistrationTools(profile operator.Profile) []mcpreg.Tool {
 	for _, t := range profile.Tools {
 		out = append(out, mcpreg.Tool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
 	}
-	return append(out, mcpreg.Tool{Name: profile.StatusTool, Description: operator.StatusToolDescription, InputSchema: operator.StatusToolSchema()})
+	budget := profile.BudgetTool()
+	return append(out, mcpreg.Tool{Name: profile.StatusTool, Description: operator.StatusToolDescription, InputSchema: operator.StatusToolSchema()},
+		mcpreg.Tool{Name: budget.Name, Description: budget.Description, InputSchema: budget.InputSchema})
 }
 
 // newPublisher returns the etcd MCP self-registration when ETCD_ENDPOINTS is set.

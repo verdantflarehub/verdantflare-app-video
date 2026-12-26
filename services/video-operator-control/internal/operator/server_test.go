@@ -92,6 +92,57 @@ func TestH3DashboardWithoutProjectChecksEachProject(t *testing.T) {
 	}
 }
 
+func TestOperatorBudget(t *testing.T) {
+	for _, profile := range profiles.All() {
+		t.Run(profile.AppID, func(t *testing.T) {
+			stopped := true
+			s, j := newServer(profile, nil, &stopped)
+			s.ProjectACL = allowProject{}
+			name := profile.BudgetTool().Name
+			list := do(s, "POST", "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, nil)
+			if !strings.Contains(list.Body.String(), name) {
+				t.Fatal("missing budget")
+			}
+			args := map[string]any{}
+			values := map[string]any{"project_id": "prj", "prompt": "private", "source_artifact_id": "src", "source_video_artifact_id": "src", "character_image_artifact_id": "img", "audio_artifact_id": "audio"}
+			read := func(target string, status int, want string) {
+				w := do(s, "POST", "/mcp", mcpCall(name, map[string]any{"tool": target, "arguments": args}), user)
+				if w.Code != status || !strings.Contains(w.Body.String(), want) || strings.Contains(w.Body.String(), "private") {
+					t.Fatalf("%s: %d %s", target, w.Code, w.Body.String())
+				}
+			}
+			for _, tool := range profile.Tools {
+				if tool.TaskRead || tool.TaskCancel {
+					continue
+				}
+				want := "unknown"
+				if tool.Preflight {
+					want = "free"
+				}
+				if tool.Name == "videoh3.generate" {
+					want = `"base_frames":124`
+				}
+				args = map[string]any{}
+				for k, v := range values {
+					if _, ok := tool.InputSchema["properties"].(map[string]any)[k]; ok {
+						args[k] = v
+					}
+				}
+				read(tool.Name, 200, want)
+				args["bogus"] = true
+				read(tool.Name, 400, "invalid_argument")
+			}
+			read(name, 404, "tool_not_found")
+			read("tela.render", 404, "tool_not_found")
+			args["budget_limit"] = 1
+			read(profile.Tools[0].Name, 400, "unsupported_parameter")
+			if len(j.Snapshot()) != 0 || len(s.Ledger.List("org-1", "prj")) != 0 {
+				t.Fatal("quote changed execution state")
+			}
+		})
+	}
+}
+
 func TestH3SubmissionRecovery(t *testing.T) {
 	p := profiles.EngineClusterProfile()
 	stopped := true

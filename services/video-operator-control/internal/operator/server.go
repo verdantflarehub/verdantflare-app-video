@@ -75,7 +75,7 @@ func (p Profile) ToolNames() []string {
 	for _, t := range p.Tools {
 		out = append(out, t.Name)
 	}
-	return append(out, p.StatusTool)
+	return append(out, p.StatusTool, p.BudgetTool().Name)
 }
 
 // StatusToolDescription and StatusToolSchema describe the read-only status tool.
@@ -1133,6 +1133,8 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "inputSchema": t.InputSchema})
 		}
 		tools = append(tools, map[string]any{"name": s.Profile.StatusTool, "description": StatusToolDescription, "inputSchema": StatusToolSchema()})
+		budget := s.Profile.BudgetTool()
+		tools = append(tools, map[string]any{"name": budget.Name, "description": budget.Description, "inputSchema": budget.InputSchema})
 		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"tools": tools}})
 	case "tools/call":
 		p, ok := s.principalOf(r)
@@ -1150,6 +1152,13 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		if call.Arguments == nil {
 			call.Arguments = map[string]any{}
+		}
+		if rejectBudgetControls(w, rpc.ID, call.Arguments) {
+			return
+		}
+		if call.Name == s.Profile.BudgetTool().Name {
+			s.quote(w, r, rpc.ID, p, call.Arguments)
+			return
 		}
 		spec, _ := s.Profile.tool(call.Name)
 		if raw, present := call.Arguments["idempotency_key"]; present && call.Name == "videoh3.status" && call.Name == s.Profile.StatusTool {
