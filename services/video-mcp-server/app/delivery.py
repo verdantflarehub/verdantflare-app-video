@@ -82,9 +82,67 @@ def normalize_regenerate_postprocess(value):
     return {'interpolate': {'profile': 'rife_2x'}}
 
 
+# Provider preflights can recheck membership. Keep those checks read-only
+# only for the dynamic extent of this quote, including nested adapters.
+BUDGET_ACCESS = ContextVar('video_budget_access', default=False)
+
+
+class BudgetAccessError(Exception):
+    pass
+
+
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate project receipt field")
+        result[key] = value
+    return result
+
+
+def _check_access_response(response, rid, write):
+    if response.status_code in (401, 403, 404):
+        raise PermissionError("project access denied")
+    if response.status_code == 409:
+        raise BudgetAccessError("project_not_ready")
+    if (response.status_code != 200 or response.headers.get("X-Request-Id") != rid
+            or response.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json"
+            or "Content-Encoding" in response.headers):
+        raise ValueError("invalid project receipt")
+    raw = bytearray()
+    for chunk in response.iter_bytes():
+        if len(raw) + len(chunk) > 65536:
+            raise ValueError("oversize project receipt")
+        raw.extend(chunk)
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
+    if not isinstance(value, dict) or set(value) != {
+        "tool", "estimated_at", "status", "basis", "items", "points", "reason"
+    }:
+        raise ValueError("invalid project receipt")
+    basis = value["basis"]
+    stamp = value["estimated_at"]
+    if (not isinstance(stamp, str) or not stamp.endswith("Z") or datetime.fromisoformat(stamp).tzinfo is None
+            or value["tool"] != "project.open" or value["status"] != "free"
+            or value["items"] != [] or value["points"] is not None or value["reason"] is not None
+            or not isinstance(basis, dict) or set(basis) != {"operation", "count", "require_write"}
+            or basis["operation"] != "open" or type(basis["count"]) is not int or basis["count"] != 1
+            or basis["require_write"] is not write):
+        raise ValueError("invalid project access decision")
+
+
 def authorize(client, project_id, authority=None, *, require_write=True):
-    actor, _ = _open_project(client, project_id, authority, require_write=require_write)
-    return actor
+    if not BUDGET_ACCESS.get():
+        actor, _ = _open_project(client, project_id, authority, require_write=require_write)
+        return actor
+    try:
+        actor, url, headers, args = _project_request(project_id, authority, require_write)
+        headers["Accept-Encoding"] = "identity"
+        with client.stream("POST", url + "/internal/v1/project/budget_access", headers=headers,
+                           json=args, timeout=15, follow_redirects=False) as response:
+            _check_access_response(response, headers["X-Request-Id"], require_write)
+        return dict(actor)
+    except (httpx.HTTPError, ExecutionError, ValueError, RecursionError):
+        raise BudgetAccessError("project_unavailable") from None
 
 
 def project_head(client, project_id, *, require_write=False):
@@ -101,7 +159,7 @@ def project_head(client, project_id, *, require_write=False):
     return actor, data
 
 
-def _open_project(client, project_id, authority, *, require_write):
+def _project_request(project_id, authority, require_write):
     actor = authority if authority is not None else CALLER.get()
     if not actor or not all(actor.get(k) for k in ('user_id', 'organization_id')):
         raise ValueError('verified Studio identity required')
@@ -109,18 +167,20 @@ def _open_project(client, project_id, authority, *, require_write):
     token = os.environ.get('VIDEO_PROJECT_SERVICE_TOKEN', '')
     if not url or not token:
         raise ExecutionError('project authorization is not configured')
+    headers = {
+        'Authorization': 'Bearer ' + token,
+        'X-User-Id': actor['user_id'],
+        'X-Organization-Id': actor['organization_id'],
+        'X-Request-Id': request_id(),
+    }
+    args = {'project_id': project_id, **({'require_write': True} if require_write else {})}
+    return actor, url, headers, args
+
+
+def _open_project(client, project_id, authority, *, require_write):
+    actor, url, headers, args = _project_request(project_id, authority, require_write)
     try:
-        response = client.post(
-            url + '/internal/v1/project/open',
-            headers={
-                'Authorization': 'Bearer ' + token,
-                'X-User-Id': actor['user_id'],
-                'X-Organization-Id': actor['organization_id'],
-                'X-Request-Id': request_id(),
-            },
-            json={'project_id': project_id, **({'require_write': True} if require_write else {})},
-            timeout=15,
-        )
+        response = client.post(url + '/internal/v1/project/open', headers=headers, json=args, timeout=15)
         if response.status_code in (401, 403, 404):
             raise PermissionError('project access denied')
         response.raise_for_status()

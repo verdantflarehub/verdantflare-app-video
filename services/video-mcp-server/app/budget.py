@@ -234,6 +234,17 @@ def processing_basis(service, args):
 
 
 def estimate(executor, authorize, tool, args, schema):
+    from .delivery import BUDGET_ACCESS, BudgetAccessError
+    token = BUDGET_ACCESS.set(True)
+    try:
+        return _estimate(executor, authorize, tool, args, schema)
+    except BudgetAccessError as exc:
+        return {"error": {"code": str(exc)}}
+    finally:
+        BUDGET_ACCESS.reset(token)
+
+
+def _estimate(executor, authorize, tool, args, schema):
     if not schema or not tool.startswith("video.") or tool == "video.budget":
         return {"error": {"code": "tool_not_found"}}
     for key in LIMITS:
