@@ -182,11 +182,20 @@ def h3_result(executor, task, restricted, *, expected=None):
     return _shot_result(executor, task, record, restricted, stage=stage or "generation")
 
 
-def jimeng_result(executor, task, restricted):
+def jimeng_result(executor, task, restricted, *, background=False):
     with executor.tasks.task_lock(task):
         record = executor.tasks.get(task)
         _validate_jimeng(record)
-        return _shot_result(executor, task, record, restricted, jimeng=True)
+        automatic = (record.provider_state or {}).get("auto_archive") is True
+        if background and (not automatic or not record.authority):
+            raise PermissionError("project_access_denied")
+        result = _shot_result(executor, task, record, restricted, jimeng=True,
+                              authority=record.authority if background else None)
+        if automatic and (record.collection or {}).get("archived") is not True:
+            from datetime import UTC, datetime
+            executor.tasks.update(record, collection=dict(record.collection or {}, state="ready", archived=True,
+                                  completed_at=datetime.now(UTC).isoformat(), next_attempt_at=0, last_error=None))
+        return result
 
 
 def _validate_jimeng(record):
@@ -213,12 +222,13 @@ def _validate_jimeng(record):
         raise ValueError("film_result_mismatch")
 
 
-def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="generation"):
+def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="generation", authority=None):
     from .delivery import authorize
     from .imports import SHA256
 
     project = record.project_id
-    actor = authorize(executor.client, project, require_write=False)
+    auth = {"authority": authority} if authority is not None else {}
+    actor = authorize(executor.client, project, require_write=False, **auth)
     owner = record.authority or {}
     if (actor["organization_id"] != owner.get("organization_id") or record.video_task_id != task
             or (jimeng and owner.get("user_id") != actor["user_id"]) or restricted(record)):
@@ -243,7 +253,7 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="gen
         if (not (record.provider_state or {}).get("archive_on_result")
                 or owner.get("user_id") != actor["user_id"]):
             raise ValueError("result_not_ready")
-        if authorize(executor.client, project, require_write=True) != actor:
+        if authorize(executor.client, project, require_write=True, **auth) != actor:
             raise PermissionError("project_access_denied")
         result = dict(task_id=task, project_id=project, output_sha256=digest, media=media,
                       artifact_id=record.artifact_id, output_artifact_id=record.artifact_id)

@@ -534,7 +534,7 @@ class JimengAdapter:
                 status="queued",
                 runtime_route="jimeng",
                 authority=actor,
-                provider_state={"gateway_url": url, "archive_on_result": True},
+                provider_state={"gateway_url": url, "archive_on_result": True, "auto_archive": True},
             )
             record = self.executor.tasks.update(record, runtime_stage="submitting")
 
@@ -659,6 +659,8 @@ class JimengAdapter:
         )
 
     def status(self, record, *, defer_collect: bool = False):
+        if record.runtime_stage == "collecting" and (record.provider_state or {}).get("auto_archive") is True:
+            return record if defer_collect else self.collect_media(record)
         if record.status in {"succeeded", "failed", "cancelled"}:
             return record
         url, token = self._resolve_endpoint()
@@ -723,6 +725,9 @@ class JimengAdapter:
                     provider_state=pstate,
                 )
             except (httpx.HTTPError, OSError, ValueError) as exc:
+                if (latest.provider_state or {}).get("auto_archive") is True and isinstance(exc, (httpx.HTTPError, OSError)):
+                    # Keep the accepted remote call. The collector owns retry timing.
+                    return latest
                 return self.executor.tasks.update(
                     latest,
                     status="failed",

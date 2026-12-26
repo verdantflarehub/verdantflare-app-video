@@ -23,6 +23,15 @@ def public_collection(record):
         "state", "attempts", "started_at", "completed_at", "next_attempt_at", "last_error")}
 
 
+def pending_jimeng(record):
+    state = record.provider_state or {}
+    return (record.service == "jimeng" and state.get("auto_archive") is True
+            and state.get("archive_on_result") is True and (record.collection or {}).get("archived") is not True
+            and bool(record.authority) and not record.delivery and not record.request.get("postprocess")
+            and (record.status == "succeeded" and bool(record.artifact_id)
+                 or record.status == "running" and record.runtime_stage == "collecting" and bool(record.runtime_task_id)))
+
+
 class ResultCollector:
     def __init__(self, executor, workers=3):
         self.executor = executor
@@ -45,7 +54,7 @@ class ResultCollector:
 
     @staticmethod
     def stale_cached(record):
-        return (record.status == "succeeded" and bool(record.artifact_id)
+        return (record.status == "succeeded" and bool(record.artifact_id) and not pending_jimeng(record)
                 and record.service not in MANAGED_COLLECTORS
                 and (record.collection or {}).get("state") in {"downloading", "retry_wait"})
 
@@ -102,7 +111,7 @@ class ResultCollector:
                 try:
                     record = TaskRecord.model_validate_json(path.read_text())
                     due = float((record.collection or {}).get("next_attempt_at", 0))
-                    if (self.eligible(record) or self.stale_cached(record)) and due <= time.time() and record.video_task_id not in self.active:
+                    if (pending_jimeng(record) or self.eligible(record) or self.stale_cached(record)) and due <= time.time() and record.video_task_id not in self.active:
                         candidates.append((due, record.created_at, record.video_task_id))
                 except (OSError, ValueError, TypeError):
                     continue
@@ -134,6 +143,9 @@ class ResultCollector:
             if not acquired:
                 return
             record = self.tasks.get(task_id)
+            if pending_jimeng(record):
+                self._archive_jimeng(record)
+                return
             if self.stale_cached(record) and not self.eligible(record):
                 reconciled = self.reconcile_cached(record)
                 if (reconciled.collection or {}).get("state") != "ready":
@@ -171,6 +183,37 @@ class ResultCollector:
                              last_error="result_collection_failed")
                 self.tasks.update(self.tasks.get(task_id), collection=state)
                 logging.getLogger(__name__).warning("Video result collection deferred: %s", task_id)
+
+    def _archive_jimeng(self, record):
+        """Called under the same task lock as foreground retrieval."""
+        from .delivery import authorize
+        from .film_archive import jimeng_result
+        state = dict(record.collection or {})
+        if float(state.get("next_attempt_at", 0)) > time.time():
+            return
+        task = record.video_task_id
+        attempts = int(state.get("attempts", 0)) + 1
+        state.update(state="downloading", attempts=attempts, started_at=datetime.now(UTC).isoformat())
+        self.tasks.update(record, collection=state)
+        try:
+            if record.status == "running":
+                authorize(self.executor.client, record.project_id, record.authority, require_write=True)
+                if self.tasks.is_record_nsfw(record):
+                    raise PermissionError("restricted_task")
+                record = self.executor.jimeng.collect_media(record)
+                if record.status != "succeeded":
+                    raise ValueError("result_not_ready")
+            jimeng_result(self.executor, task, self.tasks.is_record_nsfw, background=True)
+        except Exception:
+            current = self.tasks.get(task)
+            if current.status in {"failed", "cancelled"}:
+                state.update(state="failed", next_attempt_at=0, last_error="result_collection_failed")
+            else:
+                delay = min(300, 5 * 2 ** min(attempts - 1, 6))
+                state.update(state="retry_wait", next_attempt_at=time.time() + delay,
+                             last_error="result_archive_deferred")
+            self.tasks.update(current, collection=state)
+            logging.getLogger(__name__).warning("Video archive deferred: %s", task)
 
     def close(self):
         with self.lock:
