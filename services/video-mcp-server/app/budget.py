@@ -193,13 +193,9 @@ def processing_basis(service, args):
         return tela_basis(args)
     if any(k.endswith("_artifact_id") and isinstance(v, str) and not v.strip() for k, v in args.items()):
         raise ValueError("media")
-    if service == "interpolate":
-        num, den = args.get("target_fps_num", 48), args.get("target_fps_den", 1)
-        if not 1 <= num <= 240:
-            raise ValueError("target_fps_num")
-        if not 1 <= den <= 1001:
-            raise ValueError("target_fps_den")
-        return dict(target_fps_num=num, target_fps_den=den)
+    if service in ("depth", "interpolate"):
+        from .processing_fixed import parameters
+        return parameters(service, args)
     if service == "lipsync":
         if args.get("audio_mix_mode", "driver_wav") not in ("driver_wav", "source_audio", "mute"):
             raise ValueError("audio_mix_mode")
@@ -221,7 +217,6 @@ def processing_basis(service, args):
     if service == "character_swap" and not args["prompt"].strip():
         raise ValueError("prompt")
     fields = {
-        "depth": ("output_format", ("mp4", "npz")),
         "regenerate_2k": ("grid_mode", ("budget_1440p", "exact_2x")),
         "character_swap": ("resolution_preset", ("768p", "480p")),
         "motion_transfer": ("quality_preset", ("standard", "draft")),

@@ -175,6 +175,9 @@ func TestDirectH3FixedInputs(t *testing.T) {
 			s, j := newServer(profile, profiles.EngineClusterPlanner(profile.Workloads), &stopped)
 			s.ProjectACL = allowProject{}
 			args := map[string]any{"project_id": project, "request_id": "same"}
+			if tool == "videoh3.interpolate" {
+				args["target_fps_num"], args["target_fps_den"] = 48000, 1001
+			}
 			slot, key := args, "source_artifact_id"
 			if tool == "videoh3.generate" {
 				slot, key = map[string]any{"purpose": "first_frame"}, "artifact_id"
@@ -190,8 +193,15 @@ func TestDirectH3FixedInputs(t *testing.T) {
 					t.Fatal("binding scope")
 				}
 				var body map[string]any
-				if json.NewDecoder(req.Body).Decode(&body) != nil || len(body) != 3 || body["project_id"] != project || body["tool"] != tool {
+				if json.NewDecoder(req.Body).Decode(&body) != nil || body["project_id"] != project || body["tool"] != tool {
 					t.Fatal("invalid input body")
+				}
+				if tool == "videoh3.interpolate" {
+					if len(body) != 5 || body["target_fps_num"] != float64(48000) || body["target_fps_den"] != float64(1001) {
+						t.Fatal("lost fractional rate")
+					}
+				} else if len(body) != 3 {
+					t.Fatal("unexpected input fields")
 				}
 				rows := body["inputs"].([]any)
 				first := rows[0].(map[string]any)
@@ -232,6 +242,19 @@ func TestDirectH3FixedInputs(t *testing.T) {
 				t.Fatal("unexpected bind")
 			}
 			t.Setenv("VIDEO_H3_BIND_TOKEN", token)
+			if tool == "videoh3.interpolate" {
+				args["target_fps_num"], args["target_fps_den"] = 121, 1
+				submit(400)
+				args["target_fps_num"], args["target_fps_den"] = 48000, 1001
+			}
+			if tool == "videoh3.depth" {
+				args["output_format"] = "npz"
+				submit(400)
+				delete(args, "output_format")
+			}
+			if calls != 0 {
+				t.Fatal("invalid parameters fetched source")
+			}
 			for _, mode = range []string{"wrong", "project", "redirect"} {
 				submit(503)
 			}

@@ -1,39 +1,13 @@
 """SeedVR2 binds an authorized fixed input. Only the runtime sees the cache ID."""
-import json
 import sqlite3
 import subprocess
-from fractions import Fraction
 
 from .artifacts import ArtifactError, require_project_id
 from .delivery import authorize
 from .film_archive import _shot_result, h3_receipt
 from .lipsync_fixed import check_ratings
+from .processing_fixed import inspect_source
 from .tela_inputs import resolve
-
-
-def _source_geometry(path, target):
-    # Admission checks the container and stream geometry. The runtime checks
-    # every frame timestamp and owns the GPU capacity decision.
-    try:
-        proc = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-f", "mov",
-                               "-show_streams", "-of", "json", str(path)], capture_output=True, check=True, timeout=30)
-        streams = json.loads(proc.stdout)["streams"]
-        video, = (s for s in streams if s["codec_type"] == "video")
-        audio = [s for s in streams if s["codec_type"] == "audio"]
-        w, h = video["width"], video["height"]
-        if (len(audio) > 1 or not 0 < Fraction(video["avg_frame_rate"]) <= 120
-                or not 0 < w <= 4096 or not 0 < h <= 2048 or w % 2 or h % 2
-                or video.get("pix_fmt") not in ("yuv420p", "yuvj420p")
-                or video.get("color_transfer") not in (None, "unknown", "bt709")
-                or video.get("sample_aspect_ratio") not in (None, "N/A", "1:1")
-                or any(s.get("rotation", 0) for s in video.get("side_data_list", []))):
-            raise ValueError("invalid_source_media")
-    except (ValueError, TypeError, KeyError, ZeroDivisionError, OSError, subprocess.SubprocessError) as exc:
-        raise ValueError("invalid_source_media") from exc
-    tw, th = target["target_width"], target["target_height"]
-    if tw < w or th < h or tw * h != th * w:
-        raise ValueError("invalid_target_geometry")
-    return {"width": w, "height": h, "frame_rate": video["avg_frame_rate"]}
 
 
 def _bind(executor, project, fixed, target):
@@ -44,7 +18,7 @@ def _bind(executor, project, fixed, target):
     native = resolve(executor.artifacts, actor, project, {"source": fixed}, resolved_versions=versions)["source"]
     check_ratings(_active_ratings(), versions)
     store = executor.artifacts
-    source = _source_geometry(store.content_path(store.get(native, project)), target)
+    source = inspect_source(store.content_path(store.get(native, project)), "sr", target)
     if authorize(executor.client, project) != actor:
         raise PermissionError("project_access_denied")
     return native, actor, source

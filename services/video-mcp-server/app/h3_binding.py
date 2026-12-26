@@ -51,9 +51,14 @@ def _operator_inputs(name, project, inputs):
 
 
 def _bind(body, name="h3"):
-    from .server import _processing_source, authorize, executor
+    from .server import _bind_processing, _processing_source, authorize, executor
+    from .processing_fixed import parameters
 
-    if not isinstance(body, dict) or set(body) != {"project_id", "tool", "inputs"}:
+    if not isinstance(body, dict):
+        raise ValueError("invalid request")
+    fields = {"project_id", "tool", "inputs"}
+    rates = {"target_fps_num", "target_fps_den"}
+    if set(body) != fields and not (body.get("tool") == "videoh3.interpolate" and set(body) == fields | rates):
         raise ValueError("invalid request")
     if not isinstance(body["project_id"], str) or not UUID7.fullmatch(body["project_id"]):
         raise ValueError("invalid project")
@@ -87,7 +92,13 @@ def _bind(body, name="h3"):
         native = [next(positions[item["kind"]])["artifact_id"] for item in inputs]
     elif (tool in ("videoh3.regenerate2k", "videoh3.interpolate", "videoh3.depth") and len(inputs) == 1
           and inputs[0]["kind"] == "source" and inputs[0]["purpose"] == "source"):
-        native = [_processing_source(project, inputs[0]["artifact_id"])]
+        fixed = inputs[0]["artifact_id"]
+        if tool == "videoh3.regenerate2k":
+            native = [_processing_source(project, fixed)]
+        else:
+            route = tool.split(".")[1]
+            params = parameters(route, {k: body[k] for k in rates if k in body})
+            native = [_bind_processing(project, fixed, route, params)[0]]
     else:
         raise ValueError("invalid tool")
     return dict(project_id=project, tool=tool, bindings=[

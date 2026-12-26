@@ -68,11 +68,11 @@
     "source": "video-engine-cluster",
     "args": {
       "source_artifact_id": "vfa1_01990000-0000-7000-8000-000000000001",
-      "output_format": "npz"
+      "output_format": "mp4"
     },
     "basis": {
       "count": 1,
-      "output_format": "npz"
+      "output_format": "mp4"
     }
   },
   {
@@ -94,12 +94,13 @@
     "source": "video-engine-cluster",
     "args": {
       "source_artifact_id": "vfa1_01990000-0000-7000-8000-000000000001",
-      "target_fps_num": 60
+      "target_fps_num": 48000,
+      "target_fps_den": 1001
     },
     "basis": {
       "count": 1,
-      "target_fps_num": 60,
-      "target_fps_den": 1
+      "target_fps_num": 48000,
+      "target_fps_den": 1001
     }
   },
   {

@@ -26,7 +26,7 @@ from . import __version__, titles
 from .content_rating import ContentRatingError, ContentRatingStore, include_nsfw_from_headers
 from .executor import ExecutionError, VideoExecutor
 from .channel_errors import MESSAGES, tool_errors
-from . import h3_history, operator_forward, motion_fixed, sr_fixed
+from . import h3_history, operator_forward, motion_fixed, sr_fixed, processing_fixed
 from .dashboard import (Dashboard, _etag_matches, _record_organization_id, _require_history_identity,
                         public_admission_reconciliation, public_gpu_queue, public_task)
 from .registry import EtcdRegistry
@@ -89,6 +89,19 @@ class VideoServer(MCPServer):
                 raise ValueError("unsupported_output_format")
             if not operator_forward.operator_url(operator_forward.ENGINE_CLUSTER):
                 raise ValueError("processing_unavailable")
+            if base in ("video.depth", "video.interpolate"):
+                service = base.split(".")[1]
+                params = processing_fixed.parameters(service, arguments)
+                project = arguments.get("project_id")
+                key = arguments.get("idempotency_key", "")
+                if (not isinstance(project, str) or not project or not isinstance(key, str)
+                        or (action or service == "interpolate") and not key.strip()):
+                    raise ValueError("invalid_arguments")
+                data = await asyncio.to_thread(_operator_alias, base, service, project, key,
+                                               dict(params, source_artifact_id=fixed))
+                if not data:
+                    raise ValueError("processing_unavailable")
+                return _result(_task_summary(data))
         elif action == ".result":
             task = arguments.get("video_task_id")
             if set(arguments) != {"video_task_id"} or not isinstance(task, str) or not h3_history._ID.fullmatch(task):
@@ -170,14 +183,35 @@ class VideoServer(MCPServer):
             try:
                 return await self._processing(name, base, arguments, context)
             except (ValueError, RuntimeError, KeyError, OSError, httpx.HTTPError) as exc:
-                public = {"fixed_video_required", "unsupported_output_format", "unregistered_preview"}
+                public = {"fixed_video_required", "unsupported_output_format", "unregistered_preview",
+                          "invalid_target_frame_rate", "invalid_source_media", "unsupported_depth_parameters",
+                          "unsupported_parameter"}
                 code = str(exc) if str(exc) in public else "processing_unavailable"
+                if isinstance(exc, PermissionError):
+                    code = "project_access_denied"
                 reply = _result({"error": {"code": code}})
                 reply.is_error = True
                 return reply
         selected = base
         if name == "video.preflight" and isinstance(arguments, dict):
             selectors = tuple(arguments.get(k) for k in ("route", "mode", "operation"))
+            if "interpolate" in selectors or "depth" in selectors or arguments.get("model") == "video-depth-anything":
+                route = "depth" if "depth" in selectors or arguments.get("model") == "video-depth-anything" else "interpolate"
+                try:
+                    params = processing_fixed.parameters(route, arguments, preflight=True)
+                    project, fixed = arguments["project_id"], arguments["source_artifact_id"]
+                    if not isinstance(project, str) or not isinstance(fixed, str):
+                        raise ValueError("invalid_source_media")
+                    _, media = await asyncio.to_thread(_bind_processing, project, fixed, route, params)
+                    return _result(dict(status="validated", route=route, project_id=project, source_artifact_id=fixed,
+                                        source_media=media, parameters=params, gpu_verified=False))
+                except (KeyError, ValueError, RuntimeError, OSError, httpx.HTTPError) as exc:
+                    public = {"conflicting_processing_route", "invalid_source_media", "invalid_target_frame_rate",
+                              "unsupported_depth_parameters", "unsupported_parameter"}
+                    code = str(exc) if str(exc) in public else "processing_unavailable"
+                    reply = _result({"error": {"code": "project_access_denied" if isinstance(exc, PermissionError) else code}})
+                    reply.is_error = True
+                    return reply
             if "sr" in selectors:
                 try:
                     return _result(await asyncio.to_thread(sr_fixed.preflight, executor, arguments))
@@ -186,7 +220,8 @@ class VideoServer(MCPServer):
                     reply = _result({"error": {"code": code}})
                     reply.is_error = True
                     return reply
-            if any(k in arguments for k in ("target_width", "target_height", "quality_mode", "backend")):
+            if any(k in arguments for k in ("target_width", "target_height", "quality_mode", "backend",
+                                             "target_fps_num", "target_fps_den", "output_format")):
                 reply = _result({"error": {"code": "unsupported_parameter"}})
                 reply.is_error = True
                 return reply
@@ -1204,12 +1239,21 @@ def video_tela_render(project_id: str, arguments: dict, idempotency_key: str,
 
 
 def _processing_source(project, fixed):
+    return _bind_processing(project, fixed, None, {})[0]
+
+
+def _bind_processing(project, fixed, route, params):
     from .tela_inputs import resolve
+    from .lipsync_fixed import check_ratings
     actor = authorize(executor.client, require_project_id(project))
-    native = resolve(executor.artifacts, actor, project, {"source": fixed})["source"]
+    versions = []
+    store = executor.artifacts
+    native = resolve(store, actor, project, {"source": fixed}, resolved_versions=versions)["source"]
+    check_ratings(_active_ratings(), versions)
+    media = processing_fixed.inspect_source(store.content_path(store.get(native, project)), route, params) if route else None
     if authorize(executor.client, project) != actor:
         raise PermissionError("project access denied")
-    return native
+    return native, media
 
 
 def _operator_alias(alias: str, service: str, project_id: str, idempotency_key: str | None, arguments: dict) -> dict | None:
@@ -1219,7 +1263,12 @@ def _operator_alias(alias: str, service: str, project_id: str, idempotency_key: 
         return None
     if alias in _PROCESSING and str(arguments.get("source_artifact_id", "")).startswith("vfa1_"):
         fixed = arguments["source_artifact_id"]
-        native = _processing_source(project_id, fixed)
+        if service in ("interpolate", "depth"):
+            params = processing_fixed.parameters(service, arguments)
+            native, _ = _bind_processing(project_id, fixed, service, params)
+            arguments = params
+        else:
+            native = _processing_source(project_id, fixed)
         arguments = dict(arguments, source_artifact_id=native, fixed_source_id=fixed)
     return operator_forward.forward(alias, arguments, project_id=project_id, idempotency_key=idempotency_key)
 
@@ -1392,11 +1441,14 @@ def video_preflight(project_id: str, prompt: str = "",
                     audio_mode: str = "preserve_source", quality_preset: str = "standard",
                     outfit_image_artifact_id: str | None = None,
                     target_width: StrictInt | None = None, target_height: StrictInt | None = None,
-                    quality_mode: str | None = None, backend: str | None = None) -> types.CallToolResult:
+                    quality_mode: str | None = None, backend: str | None = None,
+                    target_fps_num: StrictInt | None = None, target_fps_den: StrictInt | None = None,
+                    output_format: str | None = None) -> types.CallToolResult:
     """Validate exact media and parameters and read the selected channel's real pricing and admission.
 
     Use fixed vfa1_ IDs in references.images. A first_frame can stand alone. Add last_frame only for an end frame.
     For SeedVR2 use route=sr, source_artifact_id and target_width/target_height. GPU admission is separate.
+    For depth use route=depth and MP4 output. For route=interpolate supply the doubled target_fps_num/target_fps_den.
     """
     if "motion_transfer" in (operation, route, mode):
         authorize(executor.client, project_id)
@@ -2258,7 +2310,7 @@ for _name in ('video.archive_candidate', 'video.production_shoot', 'video.shot_p
 
 
 for _entry in VIDEO_TOOLS_SCHEMA:
-    if _entry['name'] in {'video.create', 'video.interpolate', 'video.sr'}:
+    if _entry['name'] in {'video.create', 'video.interpolate', 'video.depth', 'video.sr'}:
         _registered = mcp._tool_manager.get_tool(_entry['name'])
         _entry['inputSchema'] = _registered.parameters
         if _entry['name'] == 'video.sr':

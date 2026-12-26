@@ -101,7 +101,7 @@ func (s *Server) bindH3Inputs(ctx context.Context, p principal, tool string, arg
 	if err != nil {
 		return nil, 400, errors.New("INVALID_ARGUMENT: invalid H3 parameters")
 	}
-	bound, status, err := s.resolveH3Inputs(ctx, p, project, tool, inputs)
+	bound, status, err := s.resolveH3Inputs(ctx, p, project, tool, inputs, params)
 	if err != nil {
 		return nil, status, err
 	}
@@ -177,7 +177,7 @@ func (s *Server) bindOperatorInputs(ctx context.Context, p principal, name strin
 	if s.stopped(ctx) {
 		return 409, errors.New("APP_STOPPED")
 	}
-	bound, status, err := s.resolveH3Inputs(ctx, p, project, name, inputs)
+	bound, status, err := s.resolveH3Inputs(ctx, p, project, name, inputs, nil)
 	if err != nil {
 		return status, err
 	}
@@ -194,7 +194,7 @@ func (s *Server) bindOperatorInputs(ctx context.Context, p principal, name strin
 	return 0, nil
 }
 
-func (s *Server) resolveH3Inputs(ctx context.Context, p principal, project, tool string, inputs []h3Input) ([]h3Input, int, error) {
+func (s *Server) resolveH3Inputs(ctx context.Context, p principal, project, tool string, inputs []h3Input, params map[string]any) ([]h3Input, int, error) {
 	unavailable := errors.New("VIDEO_BIND_UNAVAILABLE")
 	endpoint, prefix := h3BridgeURL+"/internal/h3/bind", "VIDEO_H3"
 	switch s.Profile.AppID {
@@ -209,7 +209,12 @@ func (s *Server) resolveH3Inputs(ctx context.Context, p principal, project, tool
 	if len(token) < 32 || strings.ContainsAny(token, " \t\r\n") || token == os.Getenv(prefix+"_ARCHIVE_TOKEN") {
 		return nil, 503, unavailable
 	}
-	body, err := json.Marshal(map[string]any{"tool": tool, "project_id": project, "inputs": inputs})
+	payload := map[string]any{"tool": tool, "project_id": project, "inputs": inputs}
+	if tool == "videoh3.interpolate" {
+		payload["target_fps_num"] = params["target_fps_num"]
+		payload["target_fps_den"] = params["target_fps_den"]
+	}
+	body, err := json.Marshal(payload)
 	if err != nil || len(body) > 128<<10 {
 		return nil, 400, invalidH3Input
 	}

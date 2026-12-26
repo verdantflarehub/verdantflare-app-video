@@ -349,7 +349,7 @@ func EngineClusterProfile() operator.Profile {
 					if err != nil {
 						return nil, "", err
 					}
-					num, err := intIn(a, "target_fps_num", 48, 1, 240)
+					num, err := intIn(a, "target_fps_num", 48, 1, 120000)
 					if err != nil {
 						return nil, "", err
 					}
@@ -357,7 +357,14 @@ func EngineClusterProfile() operator.Profile {
 					if err != nil {
 						return nil, "", err
 					}
-					return map[string]any{"source_artifact_id": src, "backend": "rife", "target_fps_num": num, "target_fps_den": den}, src, nil
+					if num > 120*den {
+						return nil, "", errors.New("target frame rate exceeds 120")
+					}
+					x, y := num, den
+					for y != 0 {
+						x, y = y, x%y
+					}
+					return map[string]any{"source_artifact_id": src, "backend": "rife", "target_fps_num": num / x, "target_fps_den": den / x}, src, nil
 				},
 			},
 			{
@@ -365,14 +372,14 @@ func EngineClusterProfile() operator.Profile {
 				Description: "Extract a depth video with Video Depth Anything.",
 				InputSchema: schema(map[string]any{
 					"source_artifact_id": map[string]any{"type": "string"},
-					"output_format":      map[string]any{"type": "string", "enum": []string{"mp4", "npz"}},
+					"output_format":      map[string]any{"type": "string", "enum": []string{"mp4"}},
 				}, "source_artifact_id"),
 				Normalize: func(a map[string]any) (map[string]any, string, error) {
 					src, err := artifact(a, "source_artifact_id")
 					if err != nil {
 						return nil, "", err
 					}
-					f, err := enum(a, "output_format", "mp4", "mp4", "npz")
+					f, err := enum(a, "output_format", "mp4", "mp4")
 					if err != nil {
 						return nil, "", err
 					}
