@@ -1351,7 +1351,18 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			delete(call.Arguments, "idempotency_key")
 			delete(call.Arguments, "request_id")
 		}
-		task, _, status, err := s.submit(r.Context(), "mcp", p, call.Name, idem, call.Arguments)
+		var task Task
+		var status int
+		var err error
+		if s.Profile.AppID == "video-engine-cluster" && r.Header.Get("X-Forwarded-Tool-Alias") != "true" {
+			var fixed map[string]string
+			fixed, status, err = s.bindH3Inputs(r.Context(), p, call.Name, call.Arguments)
+			if err == nil {
+				task, _, status, err = s.submitLocal(r.Context(), "mcp", p, call.Name, idem, call.Arguments, fixed)
+			}
+		} else {
+			task, _, status, err = s.submit(r.Context(), "mcp", p, call.Name, idem, call.Arguments)
+		}
 		if err != nil {
 			codeStr := firstCode(errCode(err), "INVALID_ARGUMENT")
 			if status == 0 {

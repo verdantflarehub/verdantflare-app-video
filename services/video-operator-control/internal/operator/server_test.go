@@ -686,7 +686,16 @@ func TestFixedProcessingReplay(t *testing.T) {
 			s, _ := newServer(p, profiles.EngineClusterPlanner(p.Workloads), &stopped)
 			s.ProjectACL = allowProject{}
 			args := map[string]any{"source_artifact_id": "art_" + strings.Repeat("a", 32), "fixed_source_id": src, "project_id": "mine", "request_id": "fixed"}
-			submit := func(h map[string]string) int { return do(s, "POST", "/mcp", mcpCall(tool, args), h).Code }
+			if w := do(s, "POST", "/mcp", mcpCall(tool, args), user); w.Code != 400 {
+				t.Fatal("direct native input")
+			}
+			submit := func(h map[string]string) int {
+				headers := map[string]string{"X-Forwarded-Tool-Alias": "true"}
+				for k, v := range h {
+					headers[k] = v
+				}
+				return do(s, "POST", "/mcp", mcpCall(tool, args), headers).Code
+			}
 			if submit(user) != 200 || submit(user) != 200 {
 				t.Fatal("valid retry rejected")
 			}

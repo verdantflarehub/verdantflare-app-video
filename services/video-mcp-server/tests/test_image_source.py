@@ -118,6 +118,39 @@ class ImageImportTest(unittest.TestCase):
     def prepare(self, **overrides):
         return server.video_import_prepare(**{**self.args, **overrides}).structured_content
 
+    def test_direct_operator_fixed_image_binding(self):
+        from starlette.applications import Starlette
+        from starlette.testclient import TestClient
+
+        app = Starlette()
+        app.add_middleware(server.BearerAuthMiddleware)
+        token = "b"*48
+        headers = {"X-User-Id": ACTOR["user_id"], "X-Organization-Id": ACTOR["organization_id"],
+                   "Authorization": "Bearer " + token}
+        item = dict(kind="images", purpose="first_frame", artifact_id="vfa1_" + REF["version_id"])
+        body = dict(project_id=PROJECT, tool="videoh3.generate", inputs=[item])
+        with patch.dict(os.environ, VIDEO_H3_BIND_TOKEN=token), TestClient(app) as client:
+            def bind():
+                return client.post("/internal/h3/bind", json=body, headers=headers)
+            with patch.dict(os.environ, VIDEO_H3_ARCHIVE_TOKEN=token):
+                self.assertEqual(bind().status_code, 403)
+            with patch.dict(item, artifact_id="art_private"):
+                self.assertEqual(bind().status_code, 400)
+            self.assertFalse(self.calls)
+            first = bind()
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertEqual(first.headers["cache-control"], "no-store")
+            native = first.json()["bindings"][0]["native_id"]
+            self.assertRegex(native, "^art_[0-9a-f]{32}$")
+            self.assertEqual(first.json()["bindings"], [dict(item, native_id=native)])
+            body["inputs"].append(dict(item, purpose="identity"))
+            retry = bind()
+            self.assertEqual(retry.json()["bindings"][0]["native_id"], native)
+            self.assertEqual(retry.json()["bindings"][1]["purpose"], "identity")
+            self.assertEqual(self.calls.count("content"), 1)
+            self.deny = True
+            self.assertEqual(bind().status_code, 403)
+
     def test_shot_mcp_fixed_bindings_and_revocation(self):
         import asyncio
         from test_crew_shot import SETTINGS, DRAFT

@@ -1,0 +1,177 @@
+package operator_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/engine"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/profiles"
+)
+
+type bindTransport func(*http.Request) (*http.Response, error)
+
+func (f bindTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDirectShotBindingPreservesOrder(t *testing.T) {
+	t.Setenv("VIDEO_H3_BIND_TOKEN", strings.Repeat("b", 48))
+	profile := profiles.EngineClusterProfile()
+	stopped := false
+	s, _ := newServer(profile, profiles.EngineClusterPlanner(profile.Workloads), &stopped)
+	s.ProjectACL = allowProject{}
+	ids := []string{"vfa1_019ac000-1111-7000-8000-000000000006", "vfa1_019ac000-1111-7000-8000-000000000007"}
+	local := []string{"art_" + strings.Repeat("a", 32), "art_" + strings.Repeat("b", 32)}
+	digest, err := engine.ShotDeliveryDigest("test", 5, 7, "16:9", ids, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]any{"prompt": "test", "request_id": "shot", "project_id": "019ac000-1111-7000-8000-000000000001",
+		"quality_profile": "fasth3-nvfp4", "aspect_ratio": "16:9", "shot_delivery_sha256": digest,
+		"references": map[string]any{"images": []any{map[string]string{"artifact_id": ids[0], "purpose": "subject"}, map[string]string{"artifact_id": ids[1], "purpose": "style"}}}}
+	submit := func(want int) {
+		t.Helper()
+		if w := do(s, "POST", "/mcp", mcpCall("videoh3.generate", args), user); w.Code != want {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+	}
+	calls := 0
+	s.VideoTransport = bindTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		var body map[string]any
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		rows := body["inputs"].([]any)
+		for i, row := range rows {
+			row.(map[string]any)["native_id"] = local[i]
+		}
+		if calls == 1 {
+			rows[0], rows[1] = rows[1], rows[0]
+		}
+		body["bindings"] = rows
+		delete(body, "inputs")
+		w := httptest.NewRecorder()
+		json.NewEncoder(w).Encode(body)
+		return w.Result(), nil
+	})
+	args["prompt"] = "changed"
+	submit(400)
+	if calls != 0 {
+		t.Fatal("changed preview fetched inputs")
+	}
+	args["prompt"] = "test"
+	submit(503)
+	if len(s.Ledger.List("org-1", "")) != 0 {
+		t.Fatal("reordered binding accepted")
+	}
+	submit(200)
+	rows := s.Ledger.List("org-1", "")
+	if len(rows) != 1 || engine.VerifyShotDelivery(rows[0].Params["shot_delivery_sha256"], "test", 5, 7, "16:9", local, nil) != nil {
+		t.Fatal("lost native delivery check")
+	}
+}
+
+func TestDirectH3FixedInputs(t *testing.T) {
+	const fixed = "vfa1_019ac000-1111-7000-8000-000000000006"
+	const project = "019ac000-1111-7000-8000-000000000001"
+	token := strings.Repeat("b", 48)
+	native := "art_" + strings.Repeat("a", 32)
+	profile := profiles.EngineClusterProfile()
+	for _, tool := range []string{"videoh3.generate", "videoh3.regenerate2k", "videoh3.interpolate", "videoh3.depth"} {
+		t.Run(tool, func(t *testing.T) {
+			stopped := false
+			s, j := newServer(profile, profiles.EngineClusterPlanner(profile.Workloads), &stopped)
+			s.ProjectACL = allowProject{}
+			args := map[string]any{"project_id": project, "request_id": "same"}
+			slot, key := args, "source_artifact_id"
+			if tool == "videoh3.generate" {
+				slot, key = map[string]any{"purpose": "first_frame"}, "artifact_id"
+				args["prompt"] = "private"
+				args["references"] = map[string]any{"images": []any{slot}}
+				args["image_guidance"] = "first_frame"
+			}
+			calls := 0
+			mode := ""
+			s.VideoTransport = bindTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.URL.Path != "/internal/h3/bind" || req.Header.Get("Authorization") != "Bearer "+token || req.Header.Get("X-User-Id") != "u1" || req.Header.Get("X-Organization-Id") != "org-1" {
+					t.Fatal("binding scope")
+				}
+				var body map[string]any
+				if json.NewDecoder(req.Body).Decode(&body) != nil || len(body) != 3 || body["project_id"] != project || body["tool"] != tool {
+					t.Fatal("invalid input body")
+				}
+				rows := body["inputs"].([]any)
+				first := rows[0].(map[string]any)
+				if first["artifact_id"] != slot[key] || len(first) != 3 {
+					t.Fatal("wrong version")
+				}
+				first["native_id"] = native
+				body["bindings"] = rows
+				delete(body, "inputs")
+				w := httptest.NewRecorder()
+				switch mode {
+				case "wrong":
+					first["purpose"] = "other"
+				case "project":
+					body["project_id"] = "another"
+				case "deny":
+					w.WriteHeader(403)
+				case "redirect":
+					w.Header().Set("Location", "https://invalid.invalid")
+					w.WriteHeader(302)
+				}
+				json.NewEncoder(w).Encode(body)
+				return w.Result(), nil
+			})
+			submit := func(want int) {
+				t.Helper()
+				w := do(s, "POST", "/mcp", mcpCall(tool, args), user)
+				if w.Code != want || strings.Contains(w.Body.String(), native) {
+					t.Fatalf("status %d want %d: %s", w.Code, want, w.Body)
+				}
+			}
+			t.Setenv("VIDEO_H3_BIND_TOKEN", "")
+			slot[key] = native
+			submit(400)
+			slot[key] = fixed
+			submit(503)
+			if calls != 0 {
+				t.Fatal("unexpected bind")
+			}
+			t.Setenv("VIDEO_H3_BIND_TOKEN", token)
+			for _, mode = range []string{"wrong", "project", "redirect"} {
+				submit(503)
+			}
+			mode = "deny"
+			submit(403)
+			if len(s.Ledger.List("org-1", project)) != 0 || len(j.Snapshot()) != 0 {
+				t.Fatal("rejected binding ran")
+			}
+			mode = ""
+			submit(200)
+			count := len(j.Snapshot())
+			submit(200)
+			mode = "deny"
+			submit(403)
+			mode = ""
+			slot[key] = fixed[:len(fixed)-1] + "7"
+			submit(409)
+			rows := s.Ledger.List("org-1", project)
+			if len(rows) != 1 || count == 0 || len(j.Snapshot()) != count || !rows[0].ArchiveOnResult {
+				t.Fatal("replayed execution")
+			}
+			row := rows[0]
+			if tool == "videoh3.generate" {
+				ref := row.Params["references"].(map[string]any)["images"].([]any)[0].(map[string]any)
+				if ref["artifact_id"] != native || ref["purpose"] != "first_frame" || row.Params["image_guidance"] != "first_frame" || row.FixedInputs["images.0"] != fixed {
+					t.Fatal("first frame changed")
+				}
+			} else if row.InputArtifact != native || row.FixedInputs["source"] != fixed {
+				t.Fatal("wrong source")
+			}
+		})
+	}
+}

@@ -174,6 +174,17 @@ def test_processing_fixed(tmp_path, monkeypatch, operation, chain):
             assert "art_" not in str(reply) and "private" not in str(reply)
         assert len(downloads) == count and posts[0] == posts[1]
         native = posts[0][video_key]
+        if not lip:
+            monkeypatch.setenv("VIDEO_H3_BIND_TOKEN", "b"*48)
+            async def bind_source():
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as c:
+                    return await c.post("/internal/h3/bind",
+                        headers={"Authorization": "Bearer " + "b"*48, "X-User-Id": user, "X-Organization-Id": org},
+                        json=dict(project_id=project, tool=operator_forward.CANONICAL_TOOLS[base],
+                                  inputs=[dict(kind="source", purpose="source", artifact_id=source)]))
+            bound = asyncio.run(bind_source())
+            assert bound.status_code == 200 and bound.json()["bindings"][0]["native_id"] == native
+            assert len(downloads) == count and len(posts) == 2
         stages = dict(output_sha256=out["sha256"], media=dict(sha256=out["sha256"], size=len(final)))
         prev = src["sha256"]
         for stage in chain:

@@ -113,7 +113,7 @@ func (t Task) ProcessesVideo() bool {
 
 // MatchesSubmission keeps retries bound to the recipe selected on first submission.
 func (cur Task) MatchesSubmission(t Task) bool {
-	if (cur.ProcessesVideo() || t.ProcessesVideo() || cur.Tool == "h3charswap.swap" || t.Tool == "h3charswap.swap" ||
+	if (cur.Tool == "videoh3.generate" || t.Tool == "videoh3.generate" || cur.ProcessesVideo() || t.ProcessesVideo() || cur.Tool == "h3charswap.swap" || t.Tool == "h3charswap.swap" ||
 		cur.Tool == "h3motion.transfer" || t.Tool == "h3motion.transfer" ||
 		cur.Tool == "videolipsync.sync" || t.Tool == "videolipsync.sync") && (len(cur.FixedInputs) > 0 || len(t.FixedInputs) > 0) &&
 		(cur.UserID != t.UserID || !maps.Equal(cur.FixedInputs, t.FixedInputs)) {

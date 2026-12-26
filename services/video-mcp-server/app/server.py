@@ -2391,6 +2391,7 @@ async def internal_h3_archive(request: Request):
     paired = pattern in (motion_fixed.ID, motion_fixed.SWAP_ID)
     token = os.getenv(env, "")
     others = {os.getenv(key, "") for key, _ in routes.values() if key != env}
+    others.add(os.getenv("VIDEO_H3_BIND_TOKEN", ""))
     auth = request.headers.getlist("authorization")
     if (len(token) < 32 or not token.isascii() or any(c.isspace() for c in token)
             or token in others or token in expected_video_bearer_tokens() or token == os.getenv("TELA_SUBMIT_TOKEN")
@@ -2435,6 +2436,9 @@ async def internal_h3_archive(request: Request):
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         raw_path = request.url.path
+        if raw_path == "/internal/h3/bind" and request.method == "POST":
+            from .h3_binding import handle
+            return await handle(request)
         if raw_path in ("/internal/h3/archive", "/internal/lipsync/archive", "/internal/motion/archive", "/internal/charswap/archive") and request.method == "POST":
             return await internal_h3_archive(request)
         norm_path = raw_path[len("/video"):] if raw_path.startswith("/video/") else raw_path
