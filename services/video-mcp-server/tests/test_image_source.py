@@ -118,6 +118,41 @@ class ImageImportTest(unittest.TestCase):
     def prepare(self, **overrides):
         return server.video_import_prepare(**{**self.args, **overrides}).structured_content
 
+    def test_h3_fixed_start_keeps_actual_mapping(self):
+        import asyncio
+        first = dict(artifact_id="vfa1_" + REF["version_id"], purpose="first_frame")
+        args = dict(project_id=PROJECT, model="minimax-h3-ref2va", prompt="move", route="h3-singularity",
+                    aspect_ratio="16:9", duration_seconds=6, references=dict(images=[first]),
+                    mode="reference_to_video", image_guidance="first_frame", quality_profile="du-0")
+        mapping = [dict(first, role="images", tag="<Picture 1>")]
+        seen = []
+
+        def forward(alias, payload, **kw):
+            ref = payload["references"]["images"][0]
+            self.assertTrue(ref["artifact_id"].startswith("art_"))
+            seen.append(ref)
+            return dict(status="queued", project_id=PROJECT, request_id=kw["idempotency_key"],
+                        route=args["route"], task_id="task", image_guidance="first_frame",
+                        reference_mapping=[dict(ref, role="images", tag="<Picture 1>" if len(seen)==1 else "bad")])
+
+        with (patch.object(server.operator_forward, "operator_url", return_value="https://operator.test"),
+              patch.object(server.operator_forward, "h3_preflight_admission", return_value={}),
+              patch.object(server.operator_forward, "forward", side_effect=forward)):
+            quote = asyncio.run(server.mcp.call_tool("video.preflight", args))
+            self.assertFalse(quote.is_error, quote.structured_content)
+            self.assertEqual(quote.structured_content["reference_mapping"], mapping)
+            self.assertEqual(quote.structured_content["reference_media"]["images"][0]["width"], 1344)
+            args["idempotency_key"] = "h3-fixed"
+            result = asyncio.run(server.mcp.call_tool("video.create", args))
+            self.assertFalse(result.is_error, result.structured_content)
+            self.assertEqual(result.structured_content["reference_mapping"], mapping)
+            self.assertEqual(result.structured_content["request_id"], "h3-fixed")
+            args["idempotency_key"] = "h3-invalid"
+            self.assertTrue(asyncio.run(server.mcp.call_tool("video.create", args)).is_error)
+            args["references"]["images"].append(dict(first, purpose="last_frame"))
+            self.assertTrue(asyncio.run(server.mcp.call_tool("video.create", args)).is_error)
+            self.assertEqual(len(seen), 2)
+
     def test_single_fixed_start_frame_preserves_seedance_mode(self):
         import asyncio
         from types import SimpleNamespace

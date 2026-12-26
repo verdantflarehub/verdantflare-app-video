@@ -53,7 +53,7 @@ class VideoServer(MCPServer):
                                               "message": "Update the client and use video.budget."}})
                     reply.is_error = True
                     return reply
-        from .frame_inputs import TOOLS, bind_pair, frame_pair
+        from .frame_inputs import TOOLS, bind_pair, frame_pair, h3_start
         if name not in TOOLS or not isinstance(arguments, dict):
             return await super().call_tool(name, arguments, context)
         try:
@@ -74,6 +74,22 @@ class VideoServer(MCPServer):
         data = {k: payload[k] for k in ("status", "task_id", "video_task_id", "order_id", "created_at",
                 "input_digest", "quoted_credits", "quote_source", "can_submit", "blocked_reason",
                 "unit", "route", "reason_code", "generation_verified", "resolved_output", "price") if k in payload}
+        if h3_start(arguments):
+            # Preserve the engine's actual tag and role. Never infer acceptance from input alone.
+            local = bound["references"]["images"][0]
+            mapping = payload.get("reference_mapping")
+            if (not isinstance(mapping, list) or len(mapping) != 1 or not isinstance(mapping[0], dict)
+                    or mapping[0].get("artifact_id") != local["artifact_id"]
+                    or mapping[0].get("purpose") != local["purpose"]
+                    or mapping[0].get("role") != "images" or mapping[0].get("tag") != "<Picture 1>"):
+                reply = _result({"error": {"code": "frame_mapping_mismatch"}})
+                reply.is_error = True
+                return reply
+            for key in ("project_id", "request_id", "image_guidance", "prompt", "reference_media",
+                        "postprocess", "paid", "budget_limit_required", "requires_channel_account"):
+                if key in payload:
+                    data[key] = payload[key]
+            return _result(dict(data, reference_mapping=[dict(frames[0], tag="<Picture 1>", role="images")]))
         return _result(dict(data, reference_mapping={"images": frames}))
 
 

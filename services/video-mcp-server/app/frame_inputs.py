@@ -10,6 +10,11 @@ ROLES = ("first_frame", "last_frame")
 TOOLS = {"video.preflight", "video.generate", "video.create"}
 
 
+def h3_start(args):
+    return (args.get("route") == "h3-singularity" and args.get("mode") == "reference_to_video"
+            and args.get("image_guidance") == "first_frame")
+
+
 def frame_pair(args):
     refs = args.get("references") or {}
     images = refs.get("images") if isinstance(refs, dict) else None
@@ -18,7 +23,7 @@ def frame_pair(args):
     # Seedance FL2VA accepts a start frame alone. Keep the declared mode.
     single = (purposes == ["first_frame"] and len(frames) == 1 and
               (args.get("mode") == MODE or (
-                  args.get("mode") in (None, "image_to_video") and
+                  (args.get("mode") in (None, "image_to_video") or h3_start(args)) and
                   str(frames[0].get("artifact_id", "")).startswith("vfa1_") and
                   not refs.get("videos") and not refs.get("audios"))))
     implicit_pair = args.get("route") == "jimeng" and not args.get("mode") and len(frames) == 2 and not (
@@ -58,7 +63,7 @@ def bind_pair(executor, authorize, args, frames):
             supported = route == "jimeng" and model in ("seedance_2_6", "seedance_2_6_flash")
         else:
             # The provider validates its own single-image model capabilities.
-            supported = mode == "image_to_video"
+            supported = mode == "image_to_video" or h3_start(args)
     if not supported:
         raise ValueError("dual_frame_not_supported")
     local = []
