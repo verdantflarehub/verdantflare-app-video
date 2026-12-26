@@ -2,25 +2,37 @@ name: Video MCP Server
 
 on:
   push:
-    branches: [release, dev]
+    branches: [release]
     paths:
       - services/video-mcp-server/**
       - .github/workflows/video-mcp-server.yml
 permissions:
   contents: read
 concurrency:
-  group: video-mcp-server-${{ github.ref == 'refs/heads/dev' && 'creation-dev' || 'release' }}
+  group: video-mcp-server-release
   cancel-in-progress: false
 env:
   SERVICE: video-mcp-server
   VERSION: 0.18.18
 jobs:
   build:
-    if: github.ref == 'refs/heads/release' || (github.ref == 'refs/heads/dev' && contains(github.event.head_commit.message, '[dev:creation]'))
+    if: github.ref == 'refs/heads/release'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: Require a newer release version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && ! "$BEFORE" =~ ^0+$ ]]
+          git fetch --no-tags --depth=1 origin "$BEFORE"
+          previous=$(git show "$BEFORE:.github/workflows/video-mcp-server.yml" | awk '$1 == "VERSION:" {print $2}')
+          test -n "$previous"
+          test "$previous" != "$VERSION"
+          test "$(printf '%s\n' "$previous" "$VERSION" | sort -V | tail -1)" = "$VERSION"
       - uses: docker/setup-buildx-action@v3
       - id: image
         env:
@@ -31,9 +43,7 @@ jobs:
           test -n "${registry_endpoint}"
           echo "registry_endpoint=${registry_endpoint}" >> "$GITHUB_OUTPUT"
           echo "name=${registry_endpoint}/wod/verdantflare-app" >> "$GITHUB_OUTPUT"
-          suffix=""
-          if [[ "$GITHUB_REF" == refs/heads/dev ]]; then suffix="-dev.$GITHUB_RUN_ID"; fi
-          echo "version=${SERVICE}-v${VERSION}${suffix}" >> "$GITHUB_OUTPUT"
+          echo "version=${SERVICE}-v${VERSION}" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@v3
         with:
           registry: ${{ steps.image.outputs.registry_endpoint }}
