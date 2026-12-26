@@ -125,7 +125,11 @@ class DepthMCPTest(unittest.TestCase):
         from app import server
         import asyncio
         names = {t.name for t in asyncio.run(server.mcp.list_tools())}
-        self.assertTrue({'video.depth.generate','video.depth.status','video.depth.result','video.depth.preview','video.generate'} <= names)
+        self.assertTrue({'video.depth.generate','video.depth.status','video.depth.result','video.generate'} <= names)
+        self.assertEqual(names, {entry['name'] for entry in server.registry.build_metadata()['tools']})
+        self.assertFalse(any(name.startswith('video.tela.') for name in names))
+        for service in ('depth', 'interpolate', 'regenerate_2k', 'lipsync'):
+            self.assertNotIn(f'video.{service}.preview', names)
 
 
 if __name__ == '__main__':

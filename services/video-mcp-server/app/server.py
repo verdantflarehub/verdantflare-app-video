@@ -75,6 +75,10 @@ _PROCESSING = {"video.depth": "depth", "video.interpolate": "postprocess_rife",
 
 
 class VideoServer(MCPServer):
+    async def list_tools(self):
+        # The private Tela bridge invokes its tools by name with separate credentials.
+        return [tool for tool in await super().list_tools() if not tool.name.startswith("video.tela.")]
+
     async def _processing(self, name, base, arguments, context):
         from .film_archive import h3_result
         from .imports import UUID7
@@ -688,6 +692,7 @@ def video_depth_generate(project_id: str, idempotency_key: str, source_artifact_
 
 @mcp.tool(name="video.depth.status")
 def video_depth_status(video_task_id: str) -> types.CallToolResult:
+    """Check the status of a depth extraction task."""
     if (forwarded := _operator_task(video_task_id)) is not None:
         return forwarded
     if _is_task_nsfw(_active_tasks().get(video_task_id)):
@@ -700,6 +705,7 @@ def video_depth_status(video_task_id: str) -> types.CallToolResult:
 
 @mcp.tool(name="video.depth.result")
 def video_depth_result(video_task_id: str) -> types.CallToolResult:
+    """Read the fixed Artifact receipt for a completed depth extraction task."""
     if (forwarded := _operator_task(video_task_id)) is not None:
         return forwarded
     if _is_task_nsfw(_active_tasks().get(video_task_id)):
@@ -710,7 +716,6 @@ def video_depth_result(video_task_id: str) -> types.CallToolResult:
     return _result({**executor.depth.public_result(record), **titles.project(executor.tasks, record)})
 
 
-@mcp.tool(name="video.depth.preview")
 def video_depth_preview(video_task_id: str) -> types.CallToolResult:
     """Get an immutable side-by-side source RGB / grayscale depth MP4."""
     if (forwarded := _operator_task(video_task_id)) is not None:
@@ -783,6 +788,7 @@ def video_sr_preview(video_task_id: str) -> types.CallToolResult:
 
 @mcp.tool(name="video.interpolate.status")
 def video_interpolate_status(video_task_id: str) -> types.CallToolResult:
+    """Check the status of a RIFE interpolation task."""
     if (forwarded := _operator_task(video_task_id)) is not None:
         return forwarded
     existing = _active_tasks().get(video_task_id)
@@ -798,6 +804,7 @@ def video_interpolate_status(video_task_id: str) -> types.CallToolResult:
 
 @mcp.tool(name="video.interpolate.result")
 def video_interpolate_result(video_task_id: str) -> types.CallToolResult:
+    """Read the fixed Artifact receipt for a completed RIFE interpolation task."""
     if (forwarded := _operator_task(video_task_id)) is not None:
         return forwarded
     existing = _active_tasks().get(video_task_id)
@@ -811,7 +818,6 @@ def video_interpolate_result(video_task_id: str) -> types.CallToolResult:
     return _result({**adapter.public_result(record), **titles.project(executor.tasks, record)})
 
 
-@mcp.tool(name="video.interpolate.preview")
 def video_interpolate_preview(video_task_id: str) -> types.CallToolResult:
     if (forwarded := _operator_task(video_task_id)) is not None:
         return forwarded
@@ -962,6 +968,7 @@ def video_regenerate_2k_generate(
 @mcp.tool(name="video.regenerate_2k.status")
 @tool_errors
 def video_regenerate_2k_status(video_task_id: str) -> types.CallToolResult:
+    """Check the status of a 2K regeneration task."""
     if (forwarded := _operator_task(video_task_id)) is not None:
         return forwarded
     existing = _active_tasks().get(video_task_id)
@@ -978,6 +985,7 @@ def video_regenerate_2k_status(video_task_id: str) -> types.CallToolResult:
 @mcp.tool(name="video.regenerate_2k.result")
 @tool_errors
 def video_regenerate_2k_result(video_task_id: str) -> types.CallToolResult:
+    """Read the fixed Artifact receipt for a completed 2K regeneration task."""
     if (forwarded := _operator_task(video_task_id)) is not None:
         return forwarded
     existing = _active_tasks().get(video_task_id)
@@ -991,7 +999,6 @@ def video_regenerate_2k_result(video_task_id: str) -> types.CallToolResult:
     return _result({**adapter.public_result(record), **titles.project(executor.tasks, record)})
 
 
-@mcp.tool(name="video.regenerate_2k.preview")
 @tool_errors
 def video_regenerate_2k_preview(video_task_id: str) -> types.CallToolResult:
     if (forwarded := _operator_task(video_task_id)) is not None:
@@ -1010,6 +1017,7 @@ def video_regenerate_2k_preview(video_task_id: str) -> types.CallToolResult:
 @mcp.tool(name="video.character_swap.status")
 @tool_errors
 def video_character_swap_status(video_task_id: str) -> types.CallToolResult:
+    """Check the status of a character swap task."""
     if (forwarded := _operator_task(video_task_id)) is not None:
         return forwarded
     existing = _active_tasks().get(video_task_id)
@@ -1026,6 +1034,7 @@ def video_character_swap_status(video_task_id: str) -> types.CallToolResult:
 @mcp.tool(name="video.character_swap.result")
 @tool_errors
 def video_character_swap_result(video_task_id: str) -> types.CallToolResult:
+    """Read the fixed Artifact receipt for a completed character swap task."""
     if (forwarded := _operator_task(video_task_id)) is not None:
         return forwarded
     existing = _active_tasks().get(video_task_id)
@@ -1042,6 +1051,7 @@ def video_character_swap_result(video_task_id: str) -> types.CallToolResult:
 @mcp.tool(name="video.character_swap.preview")
 @tool_errors
 def video_character_swap_preview(video_task_id: str) -> types.CallToolResult:
+    """Read the fixed preview receipt for a completed character swap."""
     if (forwarded := _operator_task(video_task_id)) is not None:
         return forwarded
     existing = _active_tasks().get(video_task_id)
@@ -1113,6 +1123,7 @@ def video_lipsync(
 @mcp.tool(name="video.lipsync.status")
 @tool_errors
 def video_lipsync_status(video_task_id: str) -> types.CallToolResult:
+    """Check the status of a lip sync task."""
     if (forwarded := _operator_task(video_task_id)) is not None:
         return forwarded
     existing = _active_tasks().get(video_task_id)
@@ -1129,6 +1140,7 @@ def video_lipsync_status(video_task_id: str) -> types.CallToolResult:
 @mcp.tool(name="video.lipsync.result")
 @tool_errors
 def video_lipsync_result(video_task_id: str) -> types.CallToolResult:
+    """Read the fixed Artifact receipt for a completed lip sync task."""
     if (forwarded := _operator_task(video_task_id)) is not None:
         return forwarded
     existing = _active_tasks().get(video_task_id)
@@ -1142,7 +1154,6 @@ def video_lipsync_result(video_task_id: str) -> types.CallToolResult:
     return _result({**adapter.public_result(record), **titles.project(executor.tasks, record)})
 
 
-@mcp.tool(name="video.lipsync.preview")
 @tool_errors
 def video_lipsync_preview(video_task_id: str) -> types.CallToolResult:
     if (forwarded := _operator_task(video_task_id)) is not None:
@@ -2300,6 +2311,9 @@ def video_title_update(video_task_id: str, title: str, expected_title_revision: 
 
 
 for _name in ('video.archive_candidate', 'video.production_shoot', 'video.shot_preview', 'video.shot_generate',
+              'video.generate', 'video.character_swap.preview',
+              *(f'video.{service}.{action}' for service in ('depth', 'interpolate', 'regenerate_2k', 'character_swap', 'lipsync')
+                for action in ('generate', 'status', 'result')),
               'video.title_update', 'video.list', 'video.rate_content', 'video.cancel',
               'video.sr.generate', 'video.sr.status', 'video.sr.result', 'video.sr.preview',
               'video.h3.latent.upscale.generate', 'video.h3.latent.upscale.status',
