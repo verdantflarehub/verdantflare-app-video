@@ -76,8 +76,9 @@ def invoke_swap(executor, authorize, ratings, args, preflight):
         raise ValueError("invalid_swap_inputs")
     actor = authorize(executor.client, project)
     fixed = roles(args)
-    local = bind(executor.artifacts, ratings, actor, project, fixed)
-    checked = prepare_request(executor.artifacts, project, local["source_artifact_id"],
+    store = executor.artifacts.swap_cache()
+    local = bind(store, ratings, actor, project, fixed)
+    checked = prepare_request(store, project, local["source_artifact_id"],
                               dict({k: args[k] for k in options if k in args},
                                    character_image_artifact_id=local["character_image_artifact_id"]))
     if checked["seed"] > 0x7fffffff or not op.operator_url(op.CHARSWAP):

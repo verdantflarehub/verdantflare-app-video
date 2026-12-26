@@ -67,6 +67,8 @@ def upload(client, actor, row, path):
 
 
 def _verified_file(store, project, aid, expected, operation):
+    if operation in ("h3charswap.output", "h3charswap.comparison"):
+        store = store.swap_cache()
     asset = store.get(aid, project)
     path = store.content_path(asset)
     if (expected is not None and asset.sha256 != expected

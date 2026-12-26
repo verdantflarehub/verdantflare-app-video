@@ -146,26 +146,27 @@ func (s *Server) archiveH3(ctx context.Context, t Task, token string) bool {
 	}
 	digest := t.StageOutputs["output_sha256"].(string)
 	payload := map[string]string{"task_id": t.TaskID, "project_id": t.ProjectID, "sha256": digest}
-	path := "/internal/h3/archive"
-	if t.AppID == "video-lipsync" {
-		path = "/internal/lipsync/archive"
+	var endpoint string
+	switch t.AppID {
+	case "video-engine-cluster":
+		endpoint = h3BridgeURL + "/internal/h3/archive"
+	case "video-lipsync":
+		endpoint = "http://video-mcp-server:8002/internal/lipsync/archive"
+	case "video-minimax-h3-motion-transfer":
+		endpoint = "http://video-mcp-server:8003/internal/motion/archive"
+	case "video-minimax-h3-character-swap":
+		endpoint = "http://video-mcp-server:8004/internal/charswap/archive"
+	default:
+		return false
 	}
 	fields := 4
 	paired := t.Tool == "h3motion.transfer" || t.Tool == "h3charswap.swap"
 	if paired {
-		path = "/internal/motion/archive"
-		if t.Tool == "h3charswap.swap" {
-			path = "/internal/charswap/archive"
-		}
 		fields = 6
 		payload["comparison_sha256"], _ = t.StageOutputs["comparison_sha256"].(string)
 	}
 	body, _ := json.Marshal(payload)
-	base := h3BridgeURL
-	if path != "/internal/h3/archive" {
-		base = "http://video-mcp-server:8000"
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return false
 	}

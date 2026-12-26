@@ -60,7 +60,22 @@ def require_filename(value: str) -> str:
 
 
 class ArtifactStore:
-    def __init__(self, root: Path, public_base_url: str | None = None) -> None:
+    def swap_cache(self):
+        """Only a pre-provisioned swap subtree is writable by the non-root control pod."""
+        if os.getenv("VIDEO_CHARSWAP_CACHE") != "1":
+            return self
+        root = self.root / "charswap"
+        directory = root / "artifacts"
+        if root.is_symlink() or directory.is_symlink() or not directory.is_dir():
+            raise ArtifactError("swap cache unavailable")
+        info = directory.stat()
+        if (not hasattr(os, "geteuid") or info.st_uid != os.geteuid() or info.st_uid == 65532
+                or info.st_gid != 65532 or (info.st_mode & 0o7777) != 0o3770):
+            raise ArtifactError("swap cache permissions invalid")
+        return ArtifactStore(root, shared_swap=True)
+
+    def __init__(self, root: Path, public_base_url: str | None = None, *, shared_swap=False) -> None:
+        self.shared_swap = shared_swap
         self.root = root.resolve()
         self.artifacts_root = self.root / "artifacts"
         self.public_base_url = public_base_url.rstrip("/") if public_base_url else None
@@ -112,6 +127,14 @@ class ArtifactStore:
             (pending / "metadata.json").write_text(record.model_dump_json(indent=2) + "\n", encoding="utf-8")
             # A preassigned import identity is immutable, including after a
             # lost commit response. Never replace an existing artifact.
+            if self.shared_swap:
+                if operation != "tela.station_input" or pending.stat().st_gid != 65532:
+                    raise ArtifactError("invalid swap cache input")
+                for leaf in (pending / filename, pending / "metadata.json"):
+                    if leaf.stat().st_gid != 65532:
+                        raise ArtifactError("swap cache group mismatch")
+                    leaf.chmod(0o640)
+                pending.chmod(0o750)
             os.rename(pending, final)
             return record
         except Exception:
@@ -121,7 +144,7 @@ class ArtifactStore:
     def get(self, artifact_id: str, project_id: str | None = None) -> ArtifactRecord:
         artifact_id = require_artifact_id(artifact_id)
         metadata = self.artifacts_root / artifact_id / "metadata.json"
-        if metadata.is_symlink() or not metadata.is_file():
+        if (self.shared_swap and metadata.parent.is_symlink()) or metadata.is_symlink() or not metadata.is_file():
             raise ArtifactNotFound("artifact does not exist")
         try:
             record = ArtifactRecord.model_validate_json(metadata.read_text(encoding="utf-8"))

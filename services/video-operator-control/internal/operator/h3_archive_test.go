@@ -34,6 +34,69 @@ func TestOperatorArchivePairReceipt(t *testing.T) {
 	}
 }
 
+func TestArchiveCallbacksStayOnTheirOperatorPort(t *testing.T) {
+	const main = "vfa1_019abcd0-0000-7000-8000-000000000001"
+	const other = "vfa1_019abcd0-0000-7000-8000-000000000002"
+	for _, tc := range []struct {
+		app, tool, addr string
+		paired          bool
+	}{
+		{"video-lipsync", "videolipsync.sync", "8002/internal/lipsync/archive", false},
+		{"video-minimax-h3-motion-transfer", "h3motion.transfer", "8003/internal/motion/archive", true},
+		{"video-minimax-h3-character-swap", "h3charswap.swap", "8004/internal/charswap/archive", true},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			ledger := NewLedger("op")
+			server := Server{Ledger: ledger}
+			job, _, err := ledger.CreateOrReplay(Task{AppID: tc.app, Tool: tc.tool, Source: "mcp", OrganizationID: "org", UserID: "owner", ProjectID: "p", ArchiveOnResult: true, ArchivePending: true, FixedInputs: map[string]string{"source": main, "audio": other}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest, comparison := strings.Repeat("a", 64), strings.Repeat("b", 64)
+			job, err = ledger.Update(job.TaskID, func(row *Task) {
+				row.Status = "succeeded"
+				row.Stage = "completed"
+				row.OutputArtifact = "art_private"
+				row.StageOutputs = map[string]any{"output_sha256": digest, "comparison_sha256": comparison, "comparison_artifact_id": "art_pair"}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			token := strings.Repeat("s", 48)
+			reply := map[string]string{"task_id": job.TaskID, "project_id": "p", "artifact_id": main, "sha256": digest}
+			server.VideoTransport = archiveTransport(func(r *http.Request) (*http.Response, error) {
+				var body map[string]string
+				if r.Method != "POST" || r.URL.String() != "http://video-mcp-server:"+tc.addr || r.Header.Get("Authorization") != "Bearer "+token ||
+					json.NewDecoder(r.Body).Decode(&body) != nil || body["task_id"] != job.TaskID || body["sha256"] != digest ||
+					(body["comparison_sha256"] == comparison) != tc.paired {
+					t.Fatal("wrong archive route or digest")
+				}
+				w := httptest.NewRecorder()
+				json.NewEncoder(w).Encode(reply)
+				return w.Result(), nil
+			})
+			if tc.paired {
+				if server.archiveH3(t.Context(), job, token) {
+					t.Fatal("partial archive accepted")
+				}
+				pending, _ := ledger.Get("org", job.TaskID)
+				if !pending.ArchivePending || pending.FixedMediaID != "" {
+					t.Fatal("lost pending task")
+				}
+				reply["comparison_sha256"] = comparison
+				reply["comparison_artifact_id"] = other
+			}
+			if !server.archiveH3(t.Context(), job, token) {
+				t.Fatal("valid archive rejected")
+			}
+			saved, _ := ledger.Get("org", job.TaskID)
+			if saved.ArchivePending || saved.FixedMediaID != main || tc.paired && saved.FixedComparisonID != other {
+				t.Fatal("incomplete ledger")
+			}
+		})
+	}
+}
+
 func TestH3ArchiveOnlyConfirmsMatchingPendingTask(t *testing.T) {
 	ctx := context.Background()
 	ledger := NewLedger("vec")
