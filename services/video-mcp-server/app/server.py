@@ -70,7 +70,38 @@ def _task_summary(data):
     return out
 
 
+_PROCESSING = {"video.depth": "depth", "video.interpolate": "postprocess_rife",
+               "video.regenerate_2k": "regenerate_2k"}
+
+
 class VideoServer(MCPServer):
+    async def _processing(self, name, base, arguments, context):
+        from .film_archive import h3_result
+        from .imports import UUID7
+        if not isinstance(arguments, dict):
+            raise ValueError("invalid_arguments")
+        action = name[len(base):]
+        if action in ("", ".generate"):
+            fixed = arguments.get("source_artifact_id")
+            if not isinstance(fixed, str) or not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:]):
+                raise ValueError("fixed_video_required")
+            if arguments.get("output_format", "mp4") != "mp4":
+                raise ValueError("unsupported_output_format")
+            if not operator_forward.operator_url(operator_forward.ENGINE_CLUSTER):
+                raise ValueError("processing_unavailable")
+        elif action == ".result":
+            task = arguments.get("video_task_id")
+            if set(arguments) != {"video_task_id"} or not isinstance(task, str) or not h3_history._ID.fullmatch(task):
+                raise ValueError("invalid_task")
+            return _result(await asyncio.to_thread(h3_result, executor, task, _is_task_nsfw,
+                                                   expected=_PROCESSING[base]))
+        elif action != ".status":
+            raise ValueError("unregistered_preview")
+        reply = await super().call_tool(name, arguments, context)
+        if reply.is_error:
+            raise ValueError("processing_unavailable")
+        return _result(_task_summary(reply.structured_content or {}))
+
     async def call_tool(self, name, arguments, context=None):
         if isinstance(arguments, dict):
             if name == "video.result" and set(arguments) - {"video_task_id", "task_id", "execution_proof_only"}:
@@ -83,6 +114,16 @@ class VideoServer(MCPServer):
                                               "message": UPGRADE}})
                     reply.is_error = True
                     return reply
+        base = ".".join(name.split(".")[:2])
+        if base in _PROCESSING:
+            try:
+                return await self._processing(name, base, arguments, context)
+            except (ValueError, RuntimeError, KeyError, OSError, httpx.HTTPError) as exc:
+                public = {"fixed_video_required", "unsupported_output_format", "unregistered_preview"}
+                code = str(exc) if str(exc) in public else "processing_unavailable"
+                reply = _result({"error": {"code": code}})
+                reply.is_error = True
+                return reply
         from .frame_inputs import TOOLS, bind_pair, frame_pair, h3_start
         if name in {"video.status", "video.list", "video.cancel"}:
             reply = await super().call_tool(name, arguments, context)
@@ -1038,6 +1079,12 @@ def _operator_alias(alias: str, service: str, project_id: str, idempotency_key: 
     owner = operator_forward.OPERATOR_FOR_SERVICE.get(service)
     if not owner or not operator_forward.operator_url(owner):
         return None
+    if alias in _PROCESSING and str(arguments.get("source_artifact_id", "")).startswith("vfa1_"):
+        from .tela_inputs import resolve
+        actor = authorize(executor.client, require_project_id(project_id))
+        fixed = arguments["source_artifact_id"]
+        native = resolve(executor.artifacts, actor, project_id, {"source": fixed})["source"]
+        arguments = dict(arguments, source_artifact_id=native, fixed_source_id=fixed)
     return operator_forward.forward(alias, arguments, project_id=project_id, idempotency_key=idempotency_key)
 
 

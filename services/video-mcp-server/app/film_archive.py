@@ -84,7 +84,7 @@ def _verified_file(store, project, aid, expected, operation):
 
 
 def archive(store, actor, job, result, *, tela=False, jimeng=False, stage="generation"):
-    if stage not in {"generation", "regenerate_2k", "postprocess_rife"}:
+    if stage not in {"generation", "regenerate_2k", "postprocess_rife", "depth"}:
         raise ValueError("invalid_archive_stage")
     operation = "tela.output" if tela else ("video.result" if jimeng else "videoh3." + stage)
     # Keep the existing single-shot tables. vec- and video_task_ keys are disjoint.
@@ -169,10 +169,12 @@ def h3_receipt(store, org, project, task):
                           (org, project, task)).fetchone()
 
 
-def h3_result(executor, task, restricted):
+def h3_result(executor, task, restricted, *, expected=None):
     """Read previously verified results or collect only eligible new, owned single shots."""
     from . import h3_history
-    record = h3_history.get(executor.tasks, task, read_client=executor.client)
+    record = h3_history.get(executor.tasks, task, read_client=executor.client, processing=True)
+    if expected and record.service != expected:
+        raise ValueError("result_not_ready")
     state = record.provider_state or {}
     stage = state.get("archive_stage")
     if state.get("postprocessed") and not stage:
@@ -228,6 +230,14 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="gen
         raise ValueError("result_not_ready")
     store = executor.artifacts
     key = actor["organization_id"], project, task
+    state = record.provider_state or {}
+    if "fixed_inputs" in state:
+        from .tela_inputs import resolve
+        versions = []
+        resolve(store, actor, project, state["fixed_inputs"], restore=False, resolved_versions=versions,
+                admitted={"source": record.request["source_artifact_id"]})
+        if len(versions) != 1 or versions[0]["sha256"] != state["source_sha256"]:
+            raise ValueError("film_source_mismatch")
     row = h3_receipt(store, *key)
     if row is None:
         if (not (record.provider_state or {}).get("archive_on_result")

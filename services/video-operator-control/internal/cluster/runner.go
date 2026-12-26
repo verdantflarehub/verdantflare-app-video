@@ -689,10 +689,10 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 			}
 			// A later post-processing stage produces a different file. Do not
 			// attribute the first H3 stage's digest or duration to that file.
-			if t.Tool == "videoh3.generate" {
+			if t.Tool == "videoh3.generate" || t.ProcessesVideo() {
 				delete(t.StageOutputs, "output_sha256")
 				delete(t.StageOutputs, "media")
-				if w.Endpoint == "videos" || w.Endpoint == "regenerate-2k" || w.Endpoint == "interpolate" {
+				if w.Endpoint == "videos" || w.Endpoint == "regenerate-2k" || w.Endpoint == "interpolate" || w.Endpoint == "depth" {
 					t.StageOutputs[w.StageID+"_sha256"] = res.Output["output_sha256"]
 					if w.Endpoint != "videos" {
 						t.StageOutputs[w.StageID+"_input_sha256"] = res.Output["input_sha256"]

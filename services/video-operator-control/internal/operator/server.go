@@ -1083,9 +1083,20 @@ func (s *Server) submitLocal(ctx context.Context, source string, p principal, to
 		return Task{}, false, 400, errors.New("INVALID_ARGUMENT: missing or invalid fixed inputs")
 	}
 	_, normalized := params["postprocess"].(map[string]any)
+	archive := tool.Name == "videoh3.generate" && normalized
+	if tool.Name == "videoh3.regenerate2k" || tool.Name == "videoh3.interpolate" || tool.Name == "videoh3.depth" {
+		if fixed, supplied := args["fixed_source_id"]; supplied {
+			id, _ := fixed.(string)
+			if source != "mcp" || !fixedMedia.MatchString(id) || input == "" || params["output_format"] == "npz" {
+				return Task{}, false, 400, errors.New("INVALID_ARGUMENT: invalid video source")
+			}
+			fixedInputs = map[string]string{"source": id}
+			archive = true
+		}
+	}
 	task, replayed, err := s.Ledger.CreateOrReplay(Task{
 		FixedInputs:     fixedInputs,
-		ArchiveOnResult: source == "mcp" && tool.Name == "videoh3.generate" && normalized,
+		ArchiveOnResult: source == "mcp" && archive,
 		ArchivePending:  tool.Name == "tela.render", ParentTaskID: parentID, Relation: relation,
 		AppID: s.Profile.AppID, Tool: tool.Name, Source: source, UserID: p.UserID, OrganizationID: p.OrgID,
 		ProjectID: projectID, IdempotencyKey: idemKey, ParamsDigest: Digest(tool.Name, params), Params: params,

@@ -812,7 +812,7 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 		}
 		return res, nil
 	}
-	post := w.Endpoint == "interpolate" || w.Endpoint == "regenerate-2k"
+	post := w.Endpoint == "interpolate" || w.Endpoint == "regenerate-2k" || w.Endpoint == "depth"
 	if post && st == "succeeded" {
 		if asStr(raw["video_task_id"]) != remoteID {
 			return StageResult{Status: "failed", WorkerSettled: settled, ErrorCode: "ARTIFACT_IDENTITY_MISMATCH"}, nil

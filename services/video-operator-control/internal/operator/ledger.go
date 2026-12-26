@@ -101,8 +101,21 @@ func Digest(tool string, params map[string]any) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// Independent H3 operations consume one immutable video source.
+func (t Task) ProcessesVideo() bool {
+	switch t.Tool {
+	case "videoh3.regenerate2k", "videoh3.interpolate", "videoh3.depth":
+		return true
+	}
+	return false
+}
+
 // MatchesSubmission keeps retries bound to the recipe selected on first submission.
 func (cur Task) MatchesSubmission(t Task) bool {
+	if (cur.ProcessesVideo() || t.ProcessesVideo()) && (len(cur.FixedInputs) > 0 || len(t.FixedInputs) > 0) &&
+		(cur.UserID != t.UserID || !maps.Equal(cur.FixedInputs, t.FixedInputs)) {
+		return false
+	}
 	if cur.ParentTaskID != t.ParentTaskID {
 		return false
 	}

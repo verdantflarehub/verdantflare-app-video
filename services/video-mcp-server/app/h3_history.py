@@ -20,16 +20,26 @@ def linked_runs(manifest):
             and isinstance(r.get("run_id"), str)}
 
 
+PROCESSING = {"videoh3.regenerate2k": "regenerate_2k", "videoh3.interpolate": "postprocess_rife",
+              "videoh3.depth": "depth"}
+
+
 def _archive_stage(task, params, stages):
     """Only the verified last output of a normalized generation chain is deliverable."""
     if task.get("archiveOnResult") is not True or task.get("source") != "mcp":
         return None
     post = params.get("postprocess")
-    if post in (None, {}):
+    if task.get("tool") == "videoh3.generate" and post in (None, {}):
         return None if "regenerate_2k" in stages or "postprocess_rife" in stages else "generation"
+    if post is None:
+        post = {}
     if not isinstance(post, dict) or set(post) - {"regenerate_2k", "rife"}:
         return None
-    chain = ["generation"]
+    initial = PROCESSING.get(task.get("tool"), "generation")
+    if initial != "generation" and (post and (initial != "regenerate_2k" or set(post) != {"rife"})
+                                    or initial == "depth" and params.get("output_format") != "mp4"):
+        return None
+    chain = [initial]
     if "regenerate_2k" in post:
         regen = post["regenerate_2k"]
         if not isinstance(regen, dict) or regen.get("grid_mode") not in {"budget_1440p", "exact_2x"}:
@@ -39,7 +49,7 @@ def _archive_stage(task, params, stages):
         if post["rife"] != {"target_fps_num": 48, "target_fps_den": 1}:
             return None
         chain.append("postprocess_rife")
-    if any(k in stages and k not in chain for k in ("regenerate_2k", "postprocess_rife")):
+    if any(k in stages and k not in chain for k in ("generation", "depth", "regenerate_2k", "postprocess_rife")):
         return None
     previous = None
     ids = set()
@@ -60,7 +70,7 @@ def _archive_stage(task, params, stages):
     return chain[-1]
 
 
-def _project(t, org, user, project, task_id, *, links=None):
+def _project(t, org, user, project, task_id, *, links=None, processing=False):
     if not isinstance(t, dict) or t.get("organizationId") != org:
         return None
     tid, pid = t.get("taskId"), t.get("projectId")
@@ -68,7 +78,8 @@ def _project(t, org, user, project, task_id, *, links=None):
         return None
     if not isinstance(pid, str) or not pid or (project and pid != project):
         return None
-    if t.get("appId") != op.ENGINE_CLUSTER or t.get("tool") != "videoh3.generate" or t.get("hidden"):
+    initial = PROCESSING.get(t.get("tool")) if processing and task_id else None
+    if t.get("appId") != op.ENGINE_CLUSTER or (not initial and t.get("tool") != "videoh3.generate") or t.get("hidden"):
         return None
     owner = t.get("userId")
     shared = owner != user
@@ -77,6 +88,22 @@ def _project(t, org, user, project, task_id, *, links=None):
                    or not re.fullmatch(r"art_[0-9a-f]{32}", t["outputArtifactId"]) or tid not in links(pid)):
         return None
     params = t.get("params") or {}
+    if initial:
+        native, fixed = t.get("inputArtifactId"), t.get("fixedInputs")
+        stages = t.get("stageOutputs") or {}
+        stage = _archive_stage(t, params, stages)
+        if (shared or not stage or t.get("status") != "succeeded" or t.get("stage") != "completed"
+                or not isinstance(native, str) or not re.fullmatch(r"art_[0-9a-f]{32}", native)
+                or native != params.get("source_artifact_id") or not isinstance(fixed, dict)
+                or set(fixed) != {"source"} or native == t.get("outputArtifactId")):
+            return None
+        return TaskRecord(video_task_id=tid, runtime_task_id=tid, project_id=pid, service=initial,
+            runtime_route=initial, status="succeeded", request={"source_artifact_id": native},
+            authority={"organization_id": org, "user_id": owner}, idempotency_key="", input_digest="",
+            provider_state={"archive_on_result": True, "archive_stage": stage, "fixed_inputs": fixed,
+                            "source_sha256": stages.get(initial + "_input_sha256")},
+            created_at=t["createdAt"], updated_at=t["updatedAt"], artifact_id=t["outputArtifactId"],
+            media=stages["media"])
     route = t.get("route") or params.get("route")
     if route not in _ROUTES:
         return None
@@ -107,7 +134,7 @@ def _project(t, org, user, project, task_id, *, links=None):
     )
 
 
-def records(project: str = "", *, task_id: str = "", read_client=None, output_id="") -> list[TaskRecord]:
+def records(project: str = "", *, task_id: str = "", read_client=None, output_id="", processing=False) -> list[TaskRecord]:
     caller = CALLER.get() or {}
     user, org = caller.get("user_id"), caller.get("organization_id")
     url = op.operator_url(op.ENGINE_CLUSTER)
@@ -144,7 +171,7 @@ def records(project: str = "", *, task_id: str = "", read_client=None, output_id
         for t in items:
             matches_output = output_id and isinstance(t, dict) and t.get("outputArtifactId") == output_id
             scoped = read_client is not None and (task_id or matches_output or (project and project != "all"))
-            record = _project(t, org, user, project, task_id, links=links if scoped else None)
+            record = _project(t, org, user, project, task_id, links=links if scoped else None, processing=processing)
             if record is not None:
                 rows[record.video_task_id] = record
         return list(rows.values())
@@ -155,10 +182,10 @@ def records(project: str = "", *, task_id: str = "", read_client=None, output_id
             client.close()
 
 
-def get(store, task_id, *, read_client=None):
+def get(store, task_id, *, read_client=None, processing=False):
     if not task_id.startswith("vec-"):
         return store.get(task_id)
-    rows = records(task_id=task_id, read_client=read_client)
+    rows = records(task_id=task_id, read_client=read_client, processing=processing)
     if not rows:
         raise TaskNotFound("not_found")
     return rows[0]

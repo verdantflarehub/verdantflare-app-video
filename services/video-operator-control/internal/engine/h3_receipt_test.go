@@ -49,7 +49,7 @@ func TestH3PostprocessVerifiesSettledOutput(t *testing.T) {
 	const data = "final mp4"
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(data)))
 	input := strings.Repeat("b", 64)
-	for _, endpoint := range []string{"regenerate-2k", "interpolate"} {
+	for _, endpoint := range []string{"regenerate-2k", "interpolate", "depth"} {
 		for _, mode := range []string{"ok", "wrong task", "wrong input", "wrong output", "unsettled"} {
 			t.Run(endpoint+"/"+mode, func(t *testing.T) {
 				result := map[string]any{"input_sha256": input, "output_sha256": digest, "preview_sha256": input}

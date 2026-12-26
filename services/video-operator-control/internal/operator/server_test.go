@@ -662,3 +662,36 @@ func TestMotionDashboardTaskScopeAndCancellation(t *testing.T) {
 		t.Fatal(current, err)
 	}
 }
+
+func TestFixedProcessingReplay(t *testing.T) {
+	stopped := false
+	p := profiles.EngineClusterProfile()
+	const src = "vfa1_019b1234-4321-7123-8123-123456789abc"
+	for _, tool := range []string{"videoh3.depth", "videoh3.regenerate2k", "videoh3.interpolate"} {
+		t.Run(tool, func(t *testing.T) {
+			s, _ := newServer(p, profiles.EngineClusterPlanner(p.Workloads), &stopped)
+			s.ProjectACL = allowProject{}
+			args := map[string]any{"source_artifact_id": "art_" + strings.Repeat("a", 32), "fixed_source_id": src, "project_id": "mine", "request_id": "fixed"}
+			submit := func(h map[string]string) int { return do(s, "POST", "/mcp", mcpCall(tool, args), h).Code }
+			if submit(user) != 200 || submit(user) != 200 {
+				t.Fatal("valid retry rejected")
+			}
+			if submit(map[string]string{"X-Organization-Id": "org-1", "X-User-Id": "other"}) != 409 {
+				t.Fatal("owner changed")
+			}
+			args["fixed_source_id"] = src[:len(src)-1] + "d"
+			if submit(user) != 409 {
+				t.Fatal("source changed")
+			}
+			delete(args, "fixed_source_id")
+			if submit(user) != 409 {
+				t.Fatal("source removed")
+			}
+			rows := s.Ledger.List("org-1", "mine")
+			if len(rows) != 1 || !rows[0].ArchiveOnResult || rows[0].FixedInputs["source"] != src ||
+				rows[0].InputArtifact != args["source_artifact_id"] {
+				t.Fatal("fixed source missing")
+			}
+		})
+	}
+}
