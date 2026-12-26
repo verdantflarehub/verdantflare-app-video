@@ -7,7 +7,7 @@ import httpx
 from PIL import Image, ImageOps
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from . import titles
@@ -211,8 +211,17 @@ class MemberDashboard:
                                     'provider_charge':None, 'reconciliation_status':'unreconciled'}
                 return value
             if parts[2] == 'content':
-                return FileResponse(self.adapter.content_path(record), media_type='video/mp4',
-                    filename=record.video_task_id+'.mp4', headers={'Cache-Control':'private, no-store'})
+                raise MemberError('artifact_id_required', 410)
+            if parts[2] == 'receipt':
+                from .artifact_output import source, validate_media
+                from .native_orders import fixed_result
+                if record.status != 'succeeded' or not (record.provider_state or {}).get('content_ref'):
+                    raise MemberError('result_not_ready')
+                validate_media(record.media)
+                result = fixed_result(self.executor, record)
+                return dict(task_id=record.video_task_id, project_id=record.project_id,
+                            artifact_id=result['artifact_id'], source=source(record),
+                            sha256=record.media['sha256'], size=record.media['size'])
             if parts[2] == 'thumbnail':
                 return self.dashboard.thumbnail(record.video_task_id, request)
             if parts[2] == 'result':
@@ -264,7 +273,7 @@ class MemberDashboard:
 
     def routes(self):
         get = ('projects','capabilities','assets','assets/{asset_id:str}/thumbnail','tasks','tasks/{task_id:str}',
-               'tasks/{task_id:str}/content','tasks/{task_id:str}/thumbnail')
+               'tasks/{task_id:str}/receipt','tasks/{task_id:str}/content','tasks/{task_id:str}/thumbnail')
         post = ('preflight','tasks','attempt','assets/bind','imports/prepare','imports/chunk','imports/status','imports/commit',
                 'tasks/{task_id:str}/result')
         return [Route('/api/higgsfield/'+path, self.endpoint, methods=[method])

@@ -39,6 +39,30 @@ class MemberDashboardTest(unittest.TestCase):
     def post(self, path, body=None):
         return self.http.post('/api/higgsfield/'+path, json=self.body if body is None else body)
 
+    def test_member_receipt_only_reads_verified_final_slot(self):
+        from app.artifact_output import source, uuid7
+        self.post('preflight')
+        task = self.post('tasks').json()['video_task_id']
+        url = '/api/higgsfield/tasks/' + task
+        record = self.executor.tasks.get(task)
+        fixed = 'vfa1_' + uuid7()
+        with patch.object(self.executor.higgsfield, 'status', side_effect=AssertionError), \
+             patch.object(self.executor.higgsfield, 'content_path', side_effect=AssertionError), \
+             patch.object(self.executor.higgsfield, 'verified_version', return_value=fixed) as verify:
+            self.assertEqual(self.http.get(url+'/receipt').status_code, 409)
+            verify.assert_not_called()
+            media = dict(size=7, sha256='a'*64)
+            record = self.executor.tasks.update(record, status='succeeded', media=media,
+                provider_state={'content_ref': {'version_id': fixed[5:]}})
+            response = self.http.get(url+'/receipt')
+            self.assertEqual(response.json(), dict(task_id=task, project_id=fixture.PROJECT,
+                artifact_id=fixed, **media, source=source(record)))
+            verify.assert_called_once()
+            self.assertEqual(self.http.get(url+'/content').status_code, 410)
+            self.deny_project = True
+            self.assertEqual(self.http.get(url+'/receipt').status_code, 403)
+            verify.assert_called_once()
+
     def test_retired_uploads_and_private_ids_do_not_create_tasks(self):
         for op in ("prepare","chunk","status","commit"):
             response = self.http.post("/api/higgsfield/imports/"+op, content=b"x"*(1024*1024+1))
