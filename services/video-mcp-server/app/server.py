@@ -208,7 +208,11 @@ class VideoServer(MCPServer):
             reply = await super().call_tool(name, arguments, context)
             if reply.is_error:
                 return reply
-            return _result(_task_summary(reply.structured_content or {}))
+            raw = reply.structured_content or {}
+            summary = _task_summary(raw)
+            if name == "video.status" and raw.get("reference_mapping"):
+                summary["reference_mapping"] = raw["reference_mapping"]
+            return _result(summary)
         if name not in TOOLS or not isinstance(arguments, dict):
             return await super().call_tool(name, arguments, context)
         model = arguments.get("model")
@@ -1840,6 +1844,15 @@ def video_cancel(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
     })
 
 
+def _history_images(task, payload, mapping):
+    from .reference_inputs import history_images
+    if (not mapping or payload.get("error") or payload.get("task_id") != task
+            or payload.get("video_task_id", task) != task):
+        return {}
+    images = history_images(executor.imports, payload.get("project_id"), mapping)
+    return {"reference_mapping": images} if images else {}
+
+
 @mcp.tool(name="video.status")
 @tool_errors
 def video_status(video_task_id: str = "", task_id: str = "", project_id: str | None = None,
@@ -1860,11 +1873,15 @@ def video_status(video_task_id: str = "", task_id: str = "", project_id: str | N
             raise TaskNotFound("submission_not_found")
         return _result({"task_id": local.video_task_id, "video_task_id": local.video_task_id,
                         "project_id": project_id, "idempotency_key": key, "status": local.status})
+    if video_task_id and task_id and video_task_id != task_id:
+        raise ValueError("invalid_request")
     tid = video_task_id or task_id
     if not tid:
         return _result({"error": "task_id is required"})
     if (forwarded := _operator_task(tid)) is not None:
-        return forwarded
+        data = dict(forwarded.structured_content or {})
+        mapping = data.pop("reference_mapping", None)
+        return _result({**data, **_history_images(tid, data, mapping)})
     t_store = _active_tasks()
     existing = t_store.get(tid)
     _check_task_access(existing)
@@ -1891,7 +1908,14 @@ def video_status(video_task_id: str = "", task_id: str = "", project_id: str | N
     gpu_queue = public_gpu_queue(record)
     admission_reconciliation = public_admission_reconciliation(record)
     from .generation_orders import receipt
-    return _result({**receipt(record), **titles.project(t_store, record), "task_id": record.video_task_id, "video_task_id": record.video_task_id, "status": record.status,
+    mapping = record.request.get("reference_mapping")
+    refs = record.request.get("references")
+    if mapping is None and isinstance(refs, dict) and isinstance(refs.get("images"), list):
+        mapping = [dict(role="images", artifact_id=item.get("artifact_id")) if isinstance(item, dict) else None
+                   for item in refs["images"]]
+    identity = dict(task_id=record.video_task_id, video_task_id=record.video_task_id, project_id=record.project_id)
+    return _result({**receipt(record), **titles.project(t_store, record), **identity, "status": record.status,
+                    **_history_images(tid, identity, mapping),
                     "created_at": record.created_at, "updated_at": record.updated_at, "error": record.error,
                     "timing": record.timing, "runtime_metrics": record.runtime_metrics, "delivery": record.delivery,
                     "collection": public_collection(record),

@@ -118,6 +118,34 @@ class ImageImportTest(unittest.TestCase):
     def prepare(self, **overrides):
         return server.video_import_prepare(**{**self.args, **overrides}).structured_content
 
+    def test_history_only_returns_committed_images_in_actual_order(self):
+        import asyncio
+        fixed = "vfa1_" + REF["version_id"]
+        imported = image_source.import_station(
+            self.executor, server.authorize, **dict(self.args, artifact_id=fixed, image_task_id=None,
+                                                   source_content_ref=None, filename=None, size=None, sha256=None))
+        native = imported["artifact"]["artifact_id"]
+        task = "vec-20261201000000-0012"
+        row = dict(role="images", tag="<Picture 1>", artifact_id=native, purpose="private")
+        raw = dict(status="succeeded", task_id=task, video_task_id=task, project_id=PROJECT,
+                   reference_mapping=[row])
+        def status(**changes):
+            with (patch.object(server.operator_forward, "operator_url", return_value="https://operator.test"),
+                  patch.object(server.operator_forward, "status", return_value=dict(raw, **changes))):
+                result = asyncio.run(server.mcp.call_tool("video.status", {"task_id": task}))
+            self.assertFalse(result.is_error)
+            for secret in (native, "private", REF["store_id"]):
+                self.assertNotIn(secret, result.content[0].text)
+                self.assertNotIn(secret, str(result.structured_content))
+            return result.structured_content
+        self.assertEqual(status()["reference_mapping"],
+                         [dict(role="images", artifact_id=fixed, sha256=self.args["sha256"])])
+        for change in (dict(project_id=ACTOR["user_id"]), dict(task_id="other"), dict(error={"code":"denied"}),
+                       dict(reference_mapping=[dict(row, tag="<Picture 2>")]),
+                       dict(reference_mapping=[dict(row, sha256="0"*64)]),
+                       dict(reference_mapping=[row, dict(row, tag="<Picture 2>", artifact_id="unknown")])):
+            self.assertNotIn("reference_mapping", status(**change))
+
     def test_approved_single_frame_resolves_image_provenance(self):
         frame = dict(artifact_id="vfa1_" + REF["version_id"], content_ref=REF,
                      sha256=self.args["sha256"], image_task_id=self.args["image_task_id"])
@@ -224,6 +252,17 @@ class ImageImportTest(unittest.TestCase):
             first = call("create", idempotency_key="jimeng-mixed")
             self.assertFalse(first.is_error, first.content)
             self.assertEqual(first.structured_content["reference_mapping"], refs)
+            tid = first.structured_content["task_id"]
+            with (patch.object(server, "_active_tasks", return_value=self.executor.tasks),
+                  patch.object(self.executor, "status", side_effect=self.executor.tasks.get)):
+                history = asyncio.run(server.mcp.call_tool("video.status", dict(task_id=tid)))
+            self.assertFalse(history.is_error, history.content)
+            self.assertEqual(history.structured_content["project_id"], PROJECT)
+            self.assertEqual(history.structured_content["reference_mapping"],
+                             [dict(role="images", artifact_id=r["artifact_id"],
+                                   sha256=hashlib.sha256(assets[r["artifact_id"]][1]).hexdigest())
+                              for r in refs["images"]])
+            self.assertNotIn("art_", history.content[0].text)
             again = call("generate", idempotency_key="jimeng-mixed")
             self.assertEqual(first.structured_content["task_id"], again.structured_content["task_id"])
             self.assertEqual(len(submitted), 1)

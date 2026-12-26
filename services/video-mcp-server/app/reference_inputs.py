@@ -1,6 +1,7 @@
 """Bind video references to private cache entries and verify the actual tag order."""
 import hashlib
 import json
+import sqlite3
 
 from .image_source import import_station
 from .imports import SHA256, UUID7
@@ -118,3 +119,33 @@ def project_reply(payload, expected, preflight):
             raise ValueError("reference_mapping_mismatch")
         data["reference_mapping"].append(public)
     return data
+
+
+def history_images(imports, project, mapping):
+    """Publish only committed Station bindings, preserving all image positions or none."""
+    if not isinstance(project, str) or not UUID7.fullmatch(project) or not isinstance(mapping, list):
+        return []
+    result = []
+    for row in mapping:
+        if not isinstance(row, dict) or row.get("role") not in tuple(KINDS):
+            return []
+        if row["role"] != "images":
+            continue
+        native = row.get("artifact_id")
+        if (len(result) >= KINDS["images"][1] or not isinstance(native, str)
+                or row.get("tag", f"<Picture {len(result)+1}>") != f"<Picture {len(result)+1}>"):
+            return []
+        try:
+            meta = imports.managed_binding(project, native)
+        except (ValueError, sqlite3.Error):
+            return []
+        ref = meta.get("source_content_ref")
+        version = ref.get("version_id") if isinstance(ref, dict) else None
+        sha = meta.get("sha256")
+        if (not isinstance(version, str) or not UUID7.fullmatch(version)
+                or meta.get("station_id", "vfa1_" + version) != "vfa1_" + version
+                or meta.get("media_type") not in ("image/png", "image/webp", "image/jpeg")
+                or not isinstance(sha, str) or not SHA256.fullmatch(sha) or row.get("sha256", sha) != sha):
+            return []
+        result.append(dict(role="images", artifact_id="vfa1_" + version, sha256=sha))
+    return result
