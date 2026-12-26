@@ -86,7 +86,7 @@ class VideoServer(MCPServer):
                 reply.is_error = True
                 return reply
             for key in ("project_id", "request_id", "image_guidance", "prompt", "reference_media",
-                        "postprocess", "paid", "budget_limit_required", "requires_channel_account"):
+                        "postprocess", "paid", "requires_channel_account"):
                 if key in payload:
                     data[key] = payload[key]
             return _result(dict(data, reference_mapping=[dict(frames[0], tag="<Picture 1>", role="images")]))

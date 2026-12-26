@@ -162,3 +162,17 @@ def test_pinned_workflow_budget():
         assert read()["status"] == "unknown"
         downstream.side_effect = PermissionError()
         assert read()["error"]["code"] == "project_access_denied"
+
+
+def test_h3_start_projection_does_not_reintroduce_a_budget_requirement():
+    fixed = dict(artifact_id="vfa1_01990000-0000-7000-8000-000000000001", purpose="first_frame")
+    args = dict(route="h3-singularity", mode="reference_to_video", image_guidance="first_frame",
+                references={"images": [fixed]})
+    payload = dict(can_submit=True, paid=True, budget_limit_required=True,
+                   reference_mapping=[dict(fixed, role="images", tag="<Picture 1>")])
+    with (patch("app.frame_inputs.bind_pair", return_value=args),
+          patch.object(server.MCPServer, "call_tool", return_value=server._result(payload))):
+        result = asyncio.run(server.mcp.call_tool("video.preflight", args))
+    assert not result.is_error
+    assert result.structured_content["paid"] is True
+    assert "budget_limit_required" not in result.structured_content
