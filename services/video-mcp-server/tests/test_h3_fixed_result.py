@@ -15,26 +15,52 @@ from app.artifacts import ArtifactStore
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
-def test_h3_result_resumes_original_and_rechecks_scope(tmp_path, monkeypatch):
+@pytest.mark.parametrize("jimeng", [False, True], ids=["h3", "jimeng"])
+def test_result_resumes_original_and_rechecks_scope(tmp_path, monkeypatch, jimeng):
     monkeypatch.setenv("VIDEO_ARTIFACT_SERVICE_URL", "https://station.invalid")
     monkeypatch.setenv("VIDEO_ARTIFACT_SERVICE_TOKEN", "x"*40)
     task = "vec-20261226000000-0001"
     project, org, user = uuid7(), uuid7(), uuid7()
     actor = dict(user_id=user, organization_id=org)
     raw = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
-        "color=blue:s=128x72:d=1:r=24", "-c:v", "libx264", "-threads", "1",
+        ("color=blue:s=1280x720:d=4:r=24" if jimeng else "color=blue:s=128x72:d=1:r=24"), "-c:v", "libx264", "-threads", "1",
         "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"])
     digest = hashlib.sha256(raw).hexdigest()
     store = ArtifactStore(tmp_path)
-    asset = store.create_from_chunks(project_id=project, operation="videoh3.generation",
-        filename="shot.mp4", media_type="video/mp4", chunks=[raw])
-    data = dict(taskId=task, projectId=project, userId=user, organizationId=org,
-                appId="video-engine-cluster", tool="videoh3.generate", source="mcp",
-                params=dict(postprocess={}), status="succeeded", route="h3-singularity",
-                createdAt="now", updatedAt="now", outputArtifactId=asset.artifact_id,
-                stageOutputs=dict(media=dict(sha256=digest, frames=24, width=128, height=72)))
-    monkeypatch.setattr(server, "executor", SimpleNamespace(tasks=None, client=None, artifacts=store))
-    monkeypatch.setattr(h3_history, "get", lambda *a, **kw: h3_history._project(data, org, user, project, task))
+    if jimeng:
+        from app.providers.jimeng import JimengAdapter
+        from app.tasks import TaskStore
+
+        tasks = TaskStore(tmp_path)
+        executor = SimpleNamespace(tasks=tasks, client=None, artifacts=store)
+        adapter = executor.jimeng = JimengAdapter(executor)
+        executor.result = lambda tid: adapter.result(tasks.get(tid))
+        monkeypatch.setattr(server, "executor", executor)
+        monkeypatch.setattr(server, "_active_tasks", lambda: tasks)
+        monkeypatch.setattr(server, "_active_artifacts", lambda: store)
+        monkeypatch.setattr("app.providers.jimeng.authorize", lambda *a, **kw: actor)
+        monkeypatch.setattr(adapter, "_resolve_endpoint", lambda: ("https://gateway.invalid", "x"*40))
+        downloads = []
+        monkeypatch.setattr(adapter, "download_result", lambda *a, **kw: downloads.append(a) or raw)
+        with tasks.exclusive():
+            record = tasks.create(project_id=project, authority=actor, idempotency_key="one",
+                input_digest=digest, runtime_task_id="jm_1", runtime_route="jimeng", status="running",
+                request=dict(route="jimeng", mode="image_to_video", resolution="720p",
+                             aspect_ratio="16:9", duration_seconds=4))
+        task = record.video_task_id
+        record = adapter.collect_media(record)
+        assert record.status == "succeeded"
+        asset = store.get(record.artifact_id, project)
+    else:
+        asset = store.create_from_chunks(project_id=project, operation="videoh3.generation",
+            filename="shot.mp4", media_type="video/mp4", chunks=[raw])
+        data = dict(taskId=task, projectId=project, userId=user, organizationId=org,
+                    appId="video-engine-cluster", tool="videoh3.generate", source="mcp",
+                    params=dict(postprocess={}), status="succeeded", route="h3-singularity",
+                    createdAt="now", updatedAt="now", outputArtifactId=asset.artifact_id,
+                    stageOutputs=dict(media=dict(sha256=digest, frames=24, width=128, height=72)))
+        monkeypatch.setattr(server, "executor", SimpleNamespace(tasks=None, client=None, artifacts=store))
+        monkeypatch.setattr(h3_history, "get", lambda *a, **kw: h3_history._project(data, org, user, project, task))
     monkeypatch.setattr(server, "_is_task_nsfw", lambda _: False)
     monkeypatch.setattr("app.delivery.authorize", lambda *a, **kw: actor)
     ref = {k: uuid7() for k in ("store_id", "artifact_id", "version_id")}
@@ -79,10 +105,18 @@ def test_h3_result_resumes_original_and_rechecks_scope(tmp_path, monkeypatch):
         return asyncio.run(server.mcp.call_tool("video.result", dict(task_id=task)))
 
     assert read().is_error  # Historical, no marker.
-    data["archiveOnResult"] = True
-    data["params"]["postprocess"] = {"rife": True}
-    assert read().is_error
-    data["params"]["postprocess"] = {}
+    if jimeng:
+        state = dict(record.provider_state, archive_on_result=True)
+        for bad in [dict(postprocess={"rife": True}), dict(resolution="1080p"),
+                    dict(duration_seconds=6), dict(aspect_ratio="9:16")]:
+            tasks.update(record, provider_state=state, request=dict(record.request, **bad))
+            assert read().is_error
+        tasks.update(record, provider_state=state, request=record.request)
+    else:
+        data["archiveOnResult"] = True
+        data["params"]["postprocess"] = {"rife": True}
+        assert read().is_error
+        data["params"]["postprocess"] = {}
     assert not writes
     assert read().is_error  # Commit reached Station, reply lost.
     assert len(puts) == 1
@@ -98,7 +132,12 @@ def test_h3_result_resumes_original_and_rechecks_scope(tmp_path, monkeypatch):
     denied = True
     assert read().is_error
     denied = False
+    version["created_by"] = uuid7()
+    assert read().is_error
+    version["created_by"] = user
     version["source"]["project_id"] = uuid7()
     assert read().is_error
     assert len(writes) == 2 and writes[0] == writes[1]
-    assert len(puts) == len(gets) == 1 and len(resolutions) == 4
+    assert len(puts) == len(gets) == 1 and len(resolutions) == 5
+    if jimeng:
+        assert len(downloads) == 1

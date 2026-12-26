@@ -534,7 +534,7 @@ class JimengAdapter:
                 status="queued",
                 runtime_route="jimeng",
                 authority=actor,
-                provider_state={"gateway_url": url},
+                provider_state={"gateway_url": url, "archive_on_result": True},
             )
             record = self.executor.tasks.update(record, runtime_stage="submitting")
 

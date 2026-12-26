@@ -1815,6 +1815,9 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
         record = existing
     if _is_task_nsfw(record):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
+    if record.service == 'jimeng':
+        from .film_archive import jimeng_result
+        return _result(jimeng_result(executor, tid, _is_task_nsfw))
     if record.service == 'comfyui':
         return _result(executor.comfyui.public_result(record))
     if getattr(record, "order_id", None) and (record.provider_state or {}).get("content_ref"):

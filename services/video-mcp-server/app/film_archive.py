@@ -83,8 +83,9 @@ def _verified_file(store, project, aid, expected, operation):
     return asset, path
 
 
-def archive(store, actor, job, result, *, tela=False):
-    operation = "tela.output" if tela else "videoh3.generation"
+def archive(store, actor, job, result, *, tela=False, jimeng=False):
+    operation = "tela.output" if tela else ("video.result" if jimeng else "videoh3.generation")
+    # Keep the existing single-shot tables. vec- and video_task_ keys are disjoint.
     table = "tela_originals" if tela else "h3_originals"
     job = dict(job)  # Automatic collection passes a sqlite3.Row.
     project, task = job["project"], job["task"]
@@ -112,6 +113,8 @@ def archive(store, actor, job, result, *, tela=False):
         row = lookup()
         if row is None:
             asset, local = _verified_file(store, project, aid, expected, operation)
+            if jimeng and asset.size != result["media"]["size"]:
+                raise ValueError("film_media_mismatch")
             with db:
                 db.execute(f"""INSERT INTO {table} VALUES(?,?,?,?,?,?,?,?)
                               ON CONFLICT(org, project, task) DO NOTHING""",
@@ -167,15 +170,50 @@ def h3_receipt(store, org, project, task):
 def h3_result(executor, task, restricted):
     """Read previously verified results or collect only eligible new, owned single shots."""
     from . import h3_history
+    record = h3_history.get(executor.tasks, task, read_client=executor.client)
+    return _shot_result(executor, task, record, restricted)
+
+
+def jimeng_result(executor, task, restricted):
+    with executor.tasks.task_lock(task):
+        record = executor.tasks.get(task)
+        _validate_jimeng(record)
+        return _shot_result(executor, task, record, restricted, jimeng=True)
+
+
+def _validate_jimeng(record):
+    state, media, request = record.provider_state or {}, record.media or {}, record.request
+    if (record.service != "jimeng" or record.runtime_route != "jimeng" or record.order_id
+            or state.get("archive_on_result") is not True or record.delivery or request.get("postprocess")
+            or state.get("result_sha256") != media.get("sha256")
+            or any(type(media.get(k)) is not int or media[k] <= 0 for k in ("width", "height", "duration_ms", "size"))):
+        raise ValueError("result_not_ready")
+    width, height = media["width"], media["height"]
+    ratio = request.get("aspect_ratio")
+    seconds = request.get("duration_seconds")
+    if request.get("operation") != "video.promote_sample" and (
+            not ratio or type(seconds) is not int or seconds <= 0):
+        raise ValueError("film_result_mismatch")
+    if ratio:
+        a, b = map(int, ratio.split(":"))
+        if abs(width*b - height*a) > max(a, b):
+            raise ValueError("film_result_mismatch")
+    if seconds and abs(media["duration_ms"] - seconds*1000) > 100:
+        raise ValueError("film_result_mismatch")
+    minimum = {"480p": 480, "720p": 720, "1080p": 1080, "4k": 2160}.get(request.get("resolution"))
+    if not minimum or min(width, height) < minimum:
+        raise ValueError("film_result_mismatch")
+
+
+def _shot_result(executor, task, record, restricted, *, jimeng=False):
     from .delivery import authorize
     from .imports import SHA256
 
-    record = h3_history.get(executor.tasks, task, read_client=executor.client)
     project = record.project_id
     actor = authorize(executor.client, project, require_write=False)
     owner = record.authority or {}
     if (actor["organization_id"] != owner.get("organization_id") or record.video_task_id != task
-            or restricted(record)):
+            or (jimeng and owner.get("user_id") != actor["user_id"]) or restricted(record)):
         raise PermissionError("project_access_denied")
     media = record.media or {}
     digest = media.get("sha256")
@@ -193,7 +231,7 @@ def h3_result(executor, task, restricted):
             raise PermissionError("project_access_denied")
         result = dict(task_id=task, project_id=project, output_sha256=digest, media=media,
                       artifact_id=record.artifact_id, output_artifact_id=record.artifact_id)
-        archive(store, actor, dict(project=project, task=task, write_id=uuid7()), result)
+        archive(store, actor, dict(project=project, task=task, write_id=uuid7()), result, jimeng=jimeng)
         row = h3_receipt(store, *key)
     if (not row or row["owner"] != owner.get("user_id") or row["native"] != record.artifact_id
             or row["sha256"] != digest or media.get("size", row["size"]) != row["size"]):
@@ -213,7 +251,7 @@ def h3_result(executor, task, restricted):
         response.raise_for_status()
         version = response.json()
     source = dict(kind="task_output", service_id="video", project_id=project, run_id=task)
-    expected = dict(ref, source=source, organization_id=key[0], sha256=digest, size=row["size"], mime="video/mp4")
+    expected = dict(ref, source=source, created_by=row["owner"], organization_id=key[0], sha256=digest, size=row["size"], mime="video/mp4")
     if not isinstance(version, dict) or any(version.get(k) != v for k, v in expected.items()):
         raise ValueError("film_result_mismatch")
     return dict(project_id=project, task_id=task, video_task_id=task, route=record.runtime_route,

@@ -299,6 +299,7 @@ class JimengAdapterTests(unittest.TestCase):
                 done = adapter.result(first)
                 self.assertEqual(done.status, "succeeded")
                 self.assertTrue(done.artifact_id)
+                self.assertIs(done.provider_state["archive_on_result"], True)
                 self.assertEqual(done.media["width"], 1280)
                 self.assertEqual(done.media["height"], 720)
                 self.assertEqual(done.media["sha256"], hashlib.sha256(mp4_bytes).hexdigest())
