@@ -44,8 +44,10 @@ def collect(executor, project, revision, operation, task, digest, direction, res
             or any(type(media.get(k)) is not int or media[k] <= 0 for k in ("width", "height"))):
         raise ValueError("candidate_source_mismatch")
     try:
-        receipt = film_archive.archive(executor.artifacts, actor,
-            {"project": project, "task": task, "write_id": operation, "expected_sha256": digest}, result)
+        receipt = film_archive.project_receipt(executor.artifacts, actor,
+            {"project": project, "task": task, "write_id": operation, "expected_sha256": digest}, result, row)
+    except PermissionError:
+        raise
     except (subprocess.SubprocessError, OSError) as exc:
         raise RuntimeError("candidate_media_unavailable") from exc
     if receipt.get("sha256") != digest:

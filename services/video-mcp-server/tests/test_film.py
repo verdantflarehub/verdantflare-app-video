@@ -120,6 +120,10 @@ class FilmTests(unittest.TestCase):
             db.execute("UPDATE film SET retry_after=0")
         # A restarted collector has no client state.
         restarted = Mock(artifacts=SimpleNamespace(root=self.executor.artifacts.root))
+        restarted.tasks.is_record_nsfw.return_value = False
+        self.patch(film.h3_history, "get", return_value=SimpleNamespace(
+            project_id=self.project, video_task_id="vec-test", authority=self.actor,
+            status="succeeded", provider_state={}))
         film.sync(restarted)
         self.assertEqual(self.state["phase"], "archived")
         received = self.submit()

@@ -9,7 +9,7 @@ import re
 import sqlite3
 import time
 
-from . import film_archive, image_source, operator_forward
+from . import film_archive, h3_history, image_source, operator_forward
 from .artifact_output import uuid7
 from .delivery import CALLER, authorize
 from .imports import UUID7
@@ -217,7 +217,10 @@ def collect(executor, job, actor):
         return "failed"
     if result.get("status") != "succeeded":
         return "submitted"
-    media = film_archive.archive(executor.artifacts, actor, job, result)
+    record = h3_history.get(executor.tasks, job["task"], read_client=executor.client)
+    if executor.tasks.is_record_nsfw(record):
+        raise PermissionError("project_access_denied")
+    media = film_archive.project_receipt(executor.artifacts, actor, job, result, record)
     authorize(executor.client, project, actor)
     saved = event("archived", job["finish_id"], **media)
     if not saved.get("file_id") or saved.get("media") != media["media"]:

@@ -352,10 +352,18 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="gen
         size = row["size"]
     # Tela's read-only dashboard projection includes the digest but no byte count.
     tela = read_only and record.service == "tela" and record.video_task_id.startswith("tela-")
+    version = _resolve_version(actor, owner, project, task, ref, digest, size, tela=tela)
+    return dict(project_id=project, task_id=task, video_task_id=task, route=record.runtime_route,
+                status="succeeded", artifact_id=fixed, output_artifact_id=fixed,
+                media=dict(sha256=digest, size=version["size"], mime="video/mp4"))
+
+
+def _resolve_version(actor, owner, project, task, ref, digest, size, *, tela=False):
+    fixed = "vfa1_" + ref["version_id"]
     if not tela and (type(size) is not int or not 0 < size <= 1 << 30):
         raise ValueError("film_result_mismatch")
     headers = {"Authorization": "Bearer " + os.environ["VIDEO_ARTIFACT_SERVICE_TOKEN"],
-               "X-User-Id": actor["user_id"], "X-Organization-Id": key[0],
+               "X-User-Id": actor["user_id"], "X-Organization-Id": actor["organization_id"],
                "X-Project-Id": project, "X-Request-Id": uuid7()}
     with _client() as client:
         response = client.post(os.environ["VIDEO_ARTIFACT_SERVICE_URL"].rstrip("/") + "/v2/artifacts/media/resolve",
@@ -369,11 +377,43 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="gen
         if type(size) is not int or not 0 < size <= 1 << 30:
             raise ValueError("film_result_mismatch")
     source = dict(kind="task_output", service_id="video", project_id=project, run_id=task)
-    expected = dict(ref, source=source, created_by=owner["user_id"], organization_id=key[0], sha256=digest, size=size, mime="video/mp4")
+    expected = dict(ref, source=source, created_by=owner["user_id"], organization_id=actor["organization_id"],
+                    sha256=digest, size=size, mime="video/mp4")
     if (not isinstance(version, dict) or any(version.get(k) != v for k, v in expected.items())
             or not all(isinstance(version.get(k), str) and UUID7.fullmatch(version[k])
                        for k in ("store_id", "artifact_id", "version_id"))):
         raise ValueError("film_result_mismatch")
-    return dict(project_id=project, task_id=task, video_task_id=task, route=record.runtime_route,
-                status="succeeded", artifact_id=fixed, output_artifact_id=fixed,
-                media=dict(sha256=digest, size=size, mime="video/mp4"))
+    return version
+
+
+def project_receipt(store, actor, job, result, record):
+    """Reuse operator-owned receipts. Only unmarked legacy jobs use local upload."""
+    from .imports import SHA256
+
+    project, task = job["project"], job["task"]
+    state = record.provider_state or {}
+    owner = record.authority or {}
+    if (record.project_id != project or record.video_task_id != task or record.status != "succeeded"
+            or owner.get("organization_id") != actor["organization_id"]):
+        raise PermissionError("project_access_denied")
+    fixed = state.get("fixed_media_id")
+    if not (state.get("archive_requested") or state.get("archive_on_result") or state.get("archive_pending")
+            or state.get("postprocessed") or fixed is not None):
+        return archive(store, actor, job, result)
+    if owner.get("user_id") != actor["user_id"]:
+        raise PermissionError("project_access_denied")
+    if state.get("archive_pending") or not fixed:
+        raise ShotPending("result_not_ready")
+    media = record.media or {}
+    digest = media.get("sha256")
+    if (not state.get("archive_on_result") or not state.get("archive_stage")
+            or not isinstance(fixed, str) or not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:])
+            or not record.artifact_id or result.get("task_id") != task or result.get("project_id") != project
+            or result.get("route") != record.runtime_route or result.get("status") != "succeeded"
+            or result.get("artifact_id") != record.artifact_id or result.get("output_artifact_id") != record.artifact_id
+            or not isinstance(digest, str) or not SHA256.fullmatch(digest) or result.get("output_sha256") != digest
+            or result.get("media") != media
+            or any(type(media.get(k)) is not int or media[k] <= 0 for k in ("width", "height", "frames"))):
+        raise ValueError("film_result_mismatch")
+    version = _resolve_version(actor, owner, project, task, {"version_id": fixed[5:]}, digest, media.get("size"))
+    return {"media": {k: version[k] for k in ("store_id", "artifact_id", "version_id")}, "sha256": digest}

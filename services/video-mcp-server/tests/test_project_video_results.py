@@ -55,6 +55,8 @@ def shared(tmp_path, monkeypatch):
             return httpx.Response(200, json={"items": [{"project_id": pid, "name": "Dance"}]})
         assert req.url.path == "/internal/v1/project/open"
         assert json.loads(req.content)["project_id"] == pid
+        if json.loads(req.content).get("require_write") and not head["can_write"]:
+            return httpx.Response(403)
         return httpx.Response(200 if state.allowed else 403, json=head)
 
     token = CALLER.set(actor)
@@ -200,6 +202,104 @@ def test_must_be_current_link_and_project(shared, monkeypatch):
     monkeypatch.delenv("VIDEO_PROJECT_SERVICE_TOKEN")
     with pytest.raises(TaskNotFound):
         s.get()
+
+
+@pytest.mark.parametrize("processed", [False, True])
+def test_operator_receipt_for_film_and_candidate(shared, monkeypatch, tmp_path, processed):
+    from app import film, film_archive
+    s = shared
+    ref = {key: uuid7() for key in ("store_id", "artifact_id", "version_id")}
+    fixed = "vfa1_" + ref["version_id"]
+    digest = s.asset.sha256
+    media = dict(sha256=digest, size=8, frames=158, width=1344, height=768)
+    s.row.update(userId=s.actor["user_id"], route="h3-singularity", source="mcp", archiveOnResult=True,
+                 archivePending=True, stage="completed", stageOutputs=dict(media=media, output_sha256=digest))
+    monkeypatch.setattr(s.executor, "artifacts", ArtifactStore(tmp_path / "empty"))
+    if processed:
+        s.row["params"]["postprocess"] = dict(regenerate_2k=dict(grid_mode="budget_1440p"),
+                                               rife=dict(target_fps_num=48, target_fps_den=1))
+        s.row["stageOutputs"].update(generation="art_" + "1"*32, generation_sha256="a"*64,
+            regenerate_2k="art_" + "2"*32, regenerate_2k_input_sha256="a"*64, regenerate_2k_sha256="b"*64,
+            postprocess_rife=s.asset.artifact_id, postprocess_rife_input_sha256="b"*64, postprocess_rife_sha256=digest)
+    job = dict(project=s.project, task=s.task, draft=uuid7(), first_image="first", attempt=uuid7(),
+               phase="submitted", finish_id=uuid7())
+    result = dict(task_id=s.task, project_id=s.project, status="succeeded", route=s.row["route"],
+                  output_sha256=digest, artifact_id=s.asset.artifact_id, output_artifact_id=s.asset.artifact_id,
+                  media=media.copy(), image_guidance="first_frame", request_id="film-" + job["draft"],
+                  reference_mapping=[dict(tag="<Picture 1>", artifact_id="first")])
+    monkeypatch.setattr(operator_forward, "status", Mock(return_value=result))
+    monkeypatch.setattr(film_archive, "archive", Mock(side_effect=AssertionError("duplicate archive")))
+    monkeypatch.setenv("VIDEO_ARTIFACT_SERVICE_URL", "https://station.invalid")
+    monkeypatch.setenv("VIDEO_ARTIFACT_SERVICE_TOKEN", "test")
+    version = dict(ref, sha256=digest, size=8, mime="video/mp4", created_by=s.actor["user_id"],
+                   organization_id=s.actor["organization_id"],
+                   source=dict(kind="task_output", service_id="video", project_id=s.project, run_id=s.task))
+    def resolve(req):
+        assert req.method == "POST" and req.url.path == "/v2/artifacts/media/resolve"
+        assert json.loads(req.content) == dict(project_id=s.project, artifact_id=fixed)
+        assert req.headers["X-User-Id"] == s.actor["user_id"]
+        return httpx.Response(200, json=version)
+    station = Mock(side_effect=resolve)
+    monkeypatch.setattr(film_archive, "_client", lambda: httpx.Client(transport=httpx.MockTransport(station)))
+    event = Mock(return_value=dict(file_id=uuid7(), media=ref))
+    monkeypatch.setattr(film, "project_call", event)
+    operation = uuid7()
+    def candidate():
+        return video_candidate.collect(s.executor, s.project, s.revision, operation, s.task,
+                                       digest, "advertisement", lambda _: False)
+    def automatic():
+        return film.collect(s.executor, job, s.actor)
+    for collect in (automatic, candidate):
+        with pytest.raises(film_archive.ShotPending):
+            collect()
+    s.row.update(archivePending=False)
+    with pytest.raises(film_archive.ShotPending):
+        candidate()
+    s.row.update(fixedMediaId=fixed)
+    if processed:
+        with monkeypatch.context() as patch:
+            patch.setitem(s.row["stageOutputs"], "postprocess_rife_input_sha256", "c"*64)
+            with pytest.raises(ValueError):
+                candidate()
+    with monkeypatch.context() as patch:
+        patch.setitem(s.row, "userId", uuid7())
+        with pytest.raises(PermissionError):
+            candidate()
+    with monkeypatch.context() as patch:
+        patch.setitem(media, "frames", 159)
+        with pytest.raises(ValueError):
+            automatic()
+    station.assert_not_called()
+    for key in ("source", "created_by", "version_id"):
+        with monkeypatch.context() as patch:
+            patch.setitem(version, key, uuid7())
+            with pytest.raises(ValueError):
+                candidate()
+    event.assert_not_called()
+    s.commit.assert_not_called()
+    assert automatic() == "archived"
+    assert event.call_args.kwargs["media"] == ref
+    doc = dict(s.head["manifest"], domain_documents=[{"document_type": "project-content"}],
+               files=[dict(file_id=uuid7(), role="video", path=f"Candidates/{s.task}.mp4", content_ref=ref)])
+    s.commit.return_value = httpx.Response(200, json=dict(revision_id=uuid7(), manifest=doc, project_id=s.project))
+    saved = candidate()
+    assert saved["artifact_id"] == fixed and "media" not in saved
+    assert s.commit.call_args.args[0]["media"] == ref
+    def revoke(req):
+        s.head["can_write"] = False
+        return resolve(req)
+    station.side_effect = revoke
+    with pytest.raises(PermissionError):
+        automatic()
+    event.assert_called_once()
+    s.head["can_write"] = True
+    def concurrent(req):
+        s.head["revision_id"] = s.head["head_revision_id"] = uuid7()
+        return resolve(req)
+    station.side_effect = concurrent
+    with pytest.raises(ValueError, match="project_revision_conflict"):
+        candidate()
+    s.commit.assert_called_once()
 
 
 def test_collect_fixed_output_only(shared, monkeypatch):
