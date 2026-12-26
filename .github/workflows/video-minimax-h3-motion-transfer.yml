@@ -23,7 +23,7 @@ concurrency:
 env:
   SERVICE: video-minimax-h3-motion-transfer
   VERSION: 0.1.2
-  CONTROL_VERSION: 0.1.3
+  CONTROL_VERSION: 0.1.4
 
 jobs:
   select:
