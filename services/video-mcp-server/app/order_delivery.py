@@ -62,8 +62,63 @@ def transcode(source, dst, record, method, width):
         raise ValueError("correction_failed") from exc
 
 
+def order_receipt(adapter, record, role):
+    """A private download never promotes a rejected original to final output."""
+    from .artifact_output import source, validate_media
+    from .generation_orders import snapshot
+    from .imports import UUID7
+    fixed = adapter.verified_version(record, original=True)
+    media = record.media
+    origin = source(record)
+    if role == "corrected":
+        media = snapshot(record)["correction"]
+        if not media or media.get("validation") != "passed":
+            raise ValueError("missing_correction")
+        fixed = media.get("artifact_id")
+        origin = dict(kind="task_output", service_id="video", project_id=record.project_id, run_id=record.order_id)
+    elif role != "original":
+        raise ValueError("invalid_role")
+    validate_media(media)
+    if not isinstance(fixed, str) or not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:]):
+        raise ValueError("missing_version")
+    return dict(task_id=record.video_task_id, project_id=record.project_id, artifact_id=fixed,
+                source=origin, sha256=media["sha256"], size=media["size"])
+
+
+def _fetch_original(record, fixed, path):
+    from .artifact_output import uuid7
+    from .image_source import _client, _download
+    url = os.environ["VIDEO_ARTIFACT_SERVICE_URL"].rstrip("/") + "/v2/artifacts/media/" + fixed
+    headers = {"Authorization": "Bearer " + os.environ["VIDEO_ARTIFACT_SERVICE_TOKEN"],
+               "X-Organization-Id": record.authority["organization_id"], "X-User-Id": record.authority["user_id"],
+               "X-Request-Id": uuid7(), "X-Project-Id": record.project_id, "Accept-Encoding": "identity"}
+    with _client() as client, path.open("xb") as stream:
+        _download(client, url, {}, headers, stream, record.media["size"], record.media["sha256"])
+
+
+def _render(tasks, record, fixed, method, width, expected=None):
+    from pathlib import Path
+    with tempfile.TemporaryDirectory(dir=tasks.root) as d:
+        source = Path(d) / "original.mp4"
+        _fetch_original(record, fixed, source)
+        tmp = Path(d) / "corrected.mp4"
+        transcode(source, tmp, record, method, width)
+        digest = fingerprint(tmp)
+        if expected and digest != expected:
+            raise TaskConflict("correction_changed")
+        dest = corrected_path(tasks, record, digest)
+        if dest.is_symlink() or (dest.exists() and fingerprint(dest) != digest):
+            raise TaskConflict("version_conflict")
+        if not dest.exists():
+            os.replace(tmp, dest)
+        return digest, dest.stat().st_size
+
+
 def correct(adapter, task_id, body):
+    from .artifact_output import uuid7, validate_media
+    from .film_archive import upload
     from .generation_orders import event, replayed, snapshot
+    from .image_source import _client
     op, method = body.get("operation_id"), body.get("method")
     if (set(body) != {"operation_id", "method", "source_sha256"} or method not in ("pad", "stretch")
             or not isinstance(op, str) or not re.fullmatch("[0-9a-f]{32}", op)):
@@ -71,49 +126,61 @@ def correct(adapter, task_id, body):
     tasks = adapter.executor.tasks
     with tasks.task_lock(task_id):
         record = tasks.get(task_id)
-        source = adapter.content_path(record, original=True)
-        sha = record.media["sha256"]
-        if body["source_sha256"] != sha or fingerprint(source) != sha:
+        original = order_receipt(adapter, record, "original")
+        sha = original["sha256"]
+        if body["source_sha256"] != sha:
             raise TaskConflict("source_changed")
         if replayed(record, op, "correction"):
             prior = next(e for e in record.order_events if e.get("operation_id") == op)
-            if prior["method"] != method:
+            if prior["method"] != method or prior["source_sha256"] != sha:
                 raise TaskConflict("operation_conflict")
             return snapshot(record)
         width = target_width(record)
         if not width or snapshot(record)["correction"]:
             raise TaskConflict("correction_unavailable")
-        with tempfile.TemporaryDirectory(dir=tasks.root) as d:
-            from pathlib import Path
-            tmp = Path(d) / "corrected.mp4"
-            transcode(source, tmp, record, method, width)
-            digest = fingerprint(tmp)
-            dest = corrected_path(tasks, record, digest)
-            if dest.is_symlink() or (dest.exists() and fingerprint(dest) != digest):
-                raise TaskConflict("version_conflict")
-            if not dest.exists():
-                os.replace(tmp, dest)
-        receipt = event("correction", operation_id=op, source_sha256=sha, sha256=digest, method=method,
-                        width=width, height=record.media["height"], validation="passed", rule="video-v1")
-        return snapshot(tasks.update(record, order_events=[*record.order_events, receipt]))
+        state = dict(record.provider_state or {})
+        pending = state.get("pending_correction")
+        if not pending:
+            digest, size = _render(tasks, record, original["artifact_id"], method, width)
+            pending = dict(source_sha256=sha, method=method, width=width, height=record.media["height"],
+                           write_id=uuid7(), sha256=digest, size=size, operation_id=op)
+            validate_media(pending)
+            state["pending_correction"] = pending
+            record = tasks.update(record, provider_state=state)
+        elif pending["source_sha256"] != sha or pending["method"] != method or pending["width"] != width:
+            raise TaskConflict("pending_correction_conflict")
+
+        def verified_path():
+            path = corrected_path(tasks, record, pending["sha256"])
+            if not path.exists():
+                _render(tasks, record, original["artifact_id"], method, width, pending["sha256"])
+            if fingerprint(path) != pending["sha256"] or path.stat().st_size != pending["size"]:
+                raise TaskConflict("version_changed")
+            return path
+
+        row = dict(pending, task=record.order_id, project=record.project_id, output_id="1")
+        with _client() as client:
+            ref = upload(client, record.authority, row, verified_path)
+        adapter.verified_version(record, original=True)
+        state.pop("pending_correction")
+        public = {k: v for k, v in pending.items() if k != "write_id"}
+        receipt = event("correction", **public, artifact_id="vfa1_" + ref["version_id"],
+                        validation="passed", rule="video-v1")
+        return snapshot(tasks.update(record, provider_state=state, order_events=[*record.order_events, receipt]))
 
 
-def read_chunk(adapter, record, body, reader):
+def read_legacy_correction(adapter, record, body, reader):
     from .generation_orders import snapshot
     index = body.get("index")
+    correction = snapshot(record)["correction"]
     if (type(index) is not int or index < 0 or set(body) != {"index", "version", "sha256"}
-            or body["version"] not in ("original", "corrected")):
+            or body["version"] != "corrected" or not correction or "artifact_id" in correction):
         raise ValueError("invalid_chunk")
-    path = adapter.content_path(record, original=True)
-    digest = record.media["sha256"]
-    if body["version"] == "corrected":
-        correction = snapshot(record)["correction"]
-        if not correction:
-            raise ValueError("version_missing")
-        digest = correction["sha256"]
-        path = corrected_path(adapter.executor.tasks, record, digest)
-        if fingerprint(path) != digest:
-            raise ValueError("version_changed")
+    adapter.verified_version(record, original=True)
+    digest = correction["sha256"]
+    path = corrected_path(adapter.executor.tasks, record, digest)
+    if fingerprint(path) != digest:
+        raise ValueError("version_changed")
     if body["sha256"] != digest:
         raise TaskConflict("version_changed")
     part = reader(path, index)

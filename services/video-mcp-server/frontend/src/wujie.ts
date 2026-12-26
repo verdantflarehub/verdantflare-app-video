@@ -304,7 +304,7 @@ export async function fetchChunkedMediaBlob(
 export async function readOrderFilm(task: {
   video_task_id: string; project_id: string; artifact_id?: string | null
   media?: {sha256?: string; size?: number} | null
-}): Promise<Blob> {
+}, role?: 'original' | 'corrected'): Promise<Blob> {
   const { appSDK, isWujie } = getWujieHost()
   const { video_task_id, project_id, artifact_id } = task
   const { sha256, size } = task.media ?? {}
@@ -313,7 +313,7 @@ export async function readOrderFilm(task: {
       || !project_id || !sha256 || !/^[a-f0-9]{64}$/.test(sha256)
       || !size || !Number.isSafeInteger(size) || size < 1 || size > 1 << 30) throw Error('成片读取权限或版本信息不完整')
   const receipt = await appSDK.capabilities.call<Record<string, unknown>>('artifact.read', {
-    mode: 'download', video_task_id, project_id, artifact_id,
+    mode: 'download', video_task_id, project_id, artifact_id, ...(role ? {video_role:role} : {}),
   })
   const handle = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
   const path = receipt?.content_path

@@ -68,7 +68,14 @@ class MemberDashboardTest(unittest.TestCase):
                     self.assertEqual(detail.json()["artifact_id"], fixed)
                     for field in ("download_path", "content_ref", "version_id"):
                         self.assertNotIn(field, detail.text)
-            self.assertEqual(verify.call_count, 5)
+                    route = prefix + task + '/order/'
+                    self.assertEqual(admin.get(route+'original').json(), response.json())
+                    args = dict(version="original", sha256=media["sha256"])
+                    self.assertEqual(admin.post(route+'read', json=args).json(), response.json())
+                    self.assertEqual(verify.call_args.kwargs, {"original":True})
+                    self.assertEqual(admin.post(route+'read', json=dict(args,index=0)).status_code, 410)
+                    self.assertEqual(admin.post(route+'read', json=dict(args,sha256='c'*64)).status_code, 409)
+            self.assertEqual(verify.call_count, 11)
             verify.reset_mock()
             self.deny_project = True
             self.assertEqual(self.http.get(url+'/receipt').status_code, 403)

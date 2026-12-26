@@ -30,7 +30,7 @@ type ReferenceAsset = {
 type VideoOrder = {
   can_recover?: boolean
   target_width?: number
-  correction?: {width:number; height:number; sha256:string; method:string}
+  correction?: {artifact_id?:string; width:number; height:number; sha256:string; method:string}
   generation: string; collection: string; integrity: string; validation: string; delivery: string
   measured: {width?: number; height?: number; ratio_error_px?: number; ratio_tolerance_px?: number; sha256?: string}
   expected: {width_at_measured_height?: number; aspect_ratio?: string; resolution?: string}
@@ -676,23 +676,36 @@ async function downloadOrder(corrected: boolean) {
   actionBusy.value = true
   orderMessage.value = '正在校验所选版本…'
   try {
-    const parts: ArrayBuffer[] = []
-    let total = 1
-    for (let index = 0; index < total; index++) {
-      const chunk: {sha256:string; data_b64:string; total_chunks:number; chunk_index:number} = await apiRequest({
-        method:'POST',path:`/api/tasks/${encodeURIComponent(task.video_task_id)}/order/read`,
-        body:{version:corrected ? 'corrected' : 'original', sha256:digest, index}, token:token.value, base,
+    let blob: Blob
+    const version = corrected ? 'corrected' : 'original'
+    const path = `/api/tasks/${encodeURIComponent(task.video_task_id)}/order/read`
+    if (corrected && !task.order?.correction?.artifact_id) {
+      // Historical corrections have no central version. Never migrate on read.
+      const parts: ArrayBuffer[] = []
+      let total = 1
+      for (let index = 0; index < total; index++) {
+        const chunk: {sha256:string; data_b64:string; total_chunks:number; chunk_index:number} = await apiRequest({
+          method:'POST',path,body:{version, sha256:digest, index}, token:token.value, base,
+        })
+        if (detailTaskId.value !== task.video_task_id) return
+        if (chunk.sha256 !== digest || chunk.chunk_index !== index || !Number.isSafeInteger(chunk.total_chunks) ||
+            chunk.total_chunks < 1 || chunk.total_chunks > 683 || (index && chunk.total_chunks !== total)) throw Error()
+        total = chunk.total_chunks
+        parts.push(Uint8Array.from(atob(chunk.data_b64), c => c.charCodeAt(0)).buffer)
+        orderMessage.value = `已读取 ${index+1}/${total} 块`
+      }
+      blob = new Blob(parts,{type:'video/mp4'})
+      await verifySource(blob,digest)
+    } else {
+      const receipt = await apiRequest<{task_id:string; project_id:string; artifact_id:string; sha256:string; size:number}>({
+        method:'POST',path,body:{version,sha256:digest},token:token.value,base,
       })
       if (detailTaskId.value !== task.video_task_id) return
-      if (chunk.sha256 !== digest || chunk.chunk_index !== index || !Number.isSafeInteger(chunk.total_chunks) ||
-          chunk.total_chunks < 1 || (index && chunk.total_chunks !== total)) throw Error()
-      total = chunk.total_chunks
-      parts.push(Uint8Array.from(atob(chunk.data_b64), c => c.charCodeAt(0)).buffer)
-      orderMessage.value = `已读取 ${index+1}/${total} 块`
+      if (receipt.task_id!==task.video_task_id || receipt.project_id!==task.project_id || receipt.sha256!==digest ||
+          (corrected && receipt.artifact_id!==task.order?.correction?.artifact_id)) throw Error()
+      blob = await readOrderFilm({video_task_id:task.video_task_id,project_id:task.project_id,
+        artifact_id:receipt.artifact_id,media:{sha256:digest,size:receipt.size}}, version)
     }
-    const blob = new Blob(parts,{type:'video/mp4'})
-    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer()))
-    if (Array.from(hash,x=>x.toString(16).padStart(2,'0')).join('')!==digest) throw Error()
     if (detailTaskId.value !== task.video_task_id) return
     const link=document.createElement('a')
     const url=URL.createObjectURL(blob)
