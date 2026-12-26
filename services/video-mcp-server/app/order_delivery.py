@@ -1,4 +1,6 @@
 """Explicit local derivatives. Only the authenticated order grants access."""
+from contextlib import contextmanager
+from pathlib import Path
 import base64
 import hashlib
 import json
@@ -85,22 +87,44 @@ def order_receipt(adapter, record, role):
                 source=origin, sha256=media["sha256"], size=media["size"])
 
 
-def _fetch_original(record, fixed, path):
+def _fetch_original(record, fixed, path, actor):
     from .artifact_output import uuid7
     from .image_source import _client, _download
     url = os.environ["VIDEO_ARTIFACT_SERVICE_URL"].rstrip("/") + "/v2/artifacts/media/" + fixed
     headers = {"Authorization": "Bearer " + os.environ["VIDEO_ARTIFACT_SERVICE_TOKEN"],
-               "X-Organization-Id": record.authority["organization_id"], "X-User-Id": record.authority["user_id"],
+               "X-Organization-Id": actor["organization_id"], "X-User-Id": actor["user_id"],
                "X-Request-Id": uuid7(), "X-Project-Id": record.project_id, "Accept-Encoding": "identity"}
     with _client() as client, path.open("xb") as stream:
         _download(client, url, {}, headers, stream, record.media["size"], record.media["sha256"])
 
 
+@contextmanager
+def verified_input(adapter, record, *, original):
+    """Use the same caller for metadata and bytes. Never repair historical files."""
+    from .artifact_output import validate_media
+    try:
+        local = adapter.content_path(record, original=original)
+    except ValueError as exc:
+        if str(exc) != "media_integrity_failed":
+            raise
+    else:
+        yield local
+        return
+    validate_media(record.media)
+    fixed = adapter.verified_version(record, original=original)
+    actor = adapter.authorize_record(record)
+    with tempfile.TemporaryDirectory(dir=adapter.executor.tasks.root) as d:
+        path = Path(d) / "verified.mp4"
+        _fetch_original(record, fixed, path, actor)
+        if adapter.verified_version(record, original=original) != fixed:
+            raise PermissionError("version_changed")
+        yield path
+
+
 def _render(tasks, record, fixed, method, width, expected=None):
-    from pathlib import Path
     with tempfile.TemporaryDirectory(dir=tasks.root) as d:
         source = Path(d) / "original.mp4"
-        _fetch_original(record, fixed, source)
+        _fetch_original(record, fixed, source, record.authority)
         tmp = Path(d) / "corrected.mp4"
         transcode(source, tmp, record, method, width)
         digest = fingerprint(tmp)

@@ -470,7 +470,7 @@ class DashboardTest(unittest.TestCase):
             request={"route": "higgsfield", "prompt": "hf video"},
             input_digest="thumb-hf", runtime_task_id="rt-hf", status="succeeded",
         )
-        self.tasks.update(hf_task, media={"sha256": "b" * 64, "width": 720, "height": 1280, "frame_rate": 24})
+        self.tasks.update(hf_task, media={"sha256": "b" * 64, "size": hf_file.stat().st_size, "width": 720, "height": 1280, "frame_rate": 24})
 
         # Queued/failed tasks with input reference images must NEVER impersonate result thumbnails.
         queued_with_ref = self.tasks.create(
@@ -501,6 +501,7 @@ class DashboardTest(unittest.TestCase):
         with mock.patch("app.dashboard.subprocess.run", side_effect=fake_ffmpeg), \
              mock.patch.object(self.executor.fal, "authorize_record"), \
              mock.patch.object(self.executor.higgsfield, "authorize_record"), \
+             mock.patch.object(self.executor.higgsfield, "verified_version") as version, \
              mock.patch.object(self.executor.higgsfield, "content_path", return_value=hf_file):
             for tid in (queued_with_ref.video_task_id, failed_with_ref.video_task_id, non_video_result.video_task_id):
                 res = self.client.get(f"/api/tasks/{tid}/thumbnail", headers=self.headers)
@@ -538,9 +539,16 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(res_lockfree.status_code, 200)
                 self.assertTrue(res_lockfree.content.startswith(b"\xff\xd8"))
 
+            with mock.patch.object(self.executor.higgsfield, "content_path", side_effect=PermissionError("revoked")):
+                self.assertEqual(self.client.get(f"/api/tasks/{hf_task.video_task_id}/thumbnail",
+                                                 headers=self.headers).status_code, 403)
             res_hf = self.client.get(f"/api/tasks/{hf_task.video_task_id}/thumbnail", headers=self.headers)
             self.assertEqual(res_hf.status_code, 200)
             self.assertTrue(res_hf.content.startswith(b"\xff\xd8"))
+            self.assertIn("no-store", res_hf.headers["cache-control"])
+            version.side_effect = PermissionError("revoked")
+            self.assertEqual(self.client.get(f"/api/tasks/{hf_task.video_task_id}/thumbnail",
+                                             headers=self.headers).status_code, 403)
             self.assertEqual(len(ffmpeg_calls), 2)
 
         # Permission denied must return 403 and never leak file paths or existence.

@@ -4,6 +4,7 @@ import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
+from contextlib import ExitStack
 import hashlib
 import json
 import logging
@@ -1312,11 +1313,15 @@ class Dashboard:
                     request, "preview_unavailable", 404, code="PREVIEW_UNAVAILABLE", always_include_code=always_include_code
                 )
             try:
-                source_path = self.member_adapter(record).content_path(record)
+                from .artifact_output import validate_media
+                validate_media(record.media)
+                self.member_adapter(record).verified_version(record)
             except (ArtifactNotFound, FileNotFoundError):
                 return None, "", {}, _error_response(
                     request, "preview_unavailable", 404, code="PREVIEW_UNAVAILABLE", always_include_code=always_include_code
                 )
+            except PermissionError:
+                raise
             except (ExecutionError, ArtifactError, OSError, ValueError):
                 return None, "", {}, _error_response(
                     request, "preview_extraction_failed", 422, code="PREVIEW_EXTRACTION_FAILED", always_include_code=always_include_code
@@ -1342,7 +1347,7 @@ class Dashboard:
                 return None, "", {}, _error_response(
                     request, "preview_extraction_failed", 422, code="PREVIEW_EXTRACTION_FAILED", always_include_code=always_include_code
                 )
-        if not Path(source_path).is_file():
+        if not native and not Path(source_path).is_file():
             return None, "", {}, _error_response(
                 request, "preview_unavailable", 404, code="PREVIEW_UNAVAILABLE", always_include_code=always_include_code
             )
@@ -1350,7 +1355,7 @@ class Dashboard:
         output = directory / f"{digest}.jpg"
         etag = f'"{digest}-v1"'
         cache_headers = {
-            "Cache-Control": "private, no-store" if _shared_result(record) else "private, max-age=2592000, immutable",
+            "Cache-Control": "private, no-store" if native or _shared_result(record) else "private, max-age=2592000, immutable",
             "ETag": etag,
         }
         if _is_valid_jpeg(output):
@@ -1361,7 +1366,10 @@ class Dashboard:
             if not _is_valid_jpeg(output):
                 temp_path = None
                 try:
-                    with self._ffmpeg_sem:
+                    with self._ffmpeg_sem, ExitStack() as stack:
+                        if native:
+                            from .order_delivery import verified_input
+                            source_path = stack.enter_context(verified_input(self.member_adapter(record), record, original=False))
                         with tempfile.NamedTemporaryFile(suffix=".jpg", dir=directory, delete=False) as temporary:
                             temp_path = Path(temporary.name)
                         subprocess.run(
@@ -1379,6 +1387,8 @@ class Dashboard:
                             raise ValueError("Invalid JPEG preview")
                         temp_path.replace(output)
                         temp_path = None
+                except PermissionError:
+                    raise
                 except (subprocess.SubprocessError, OSError, ValueError):
                     output.unlink(missing_ok=True)
                     return None, "", {}, _error_response(

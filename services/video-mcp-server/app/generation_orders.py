@@ -193,10 +193,10 @@ def specifications_match(record, media):
 
 
 def revalidate(adapter, record, operation):
-    # content_path authorizes this exact version and rehashes the saved bytes.
-    adapter.content_path(record, original=True)
-    media = record.media
-    passed = specifications_match(record, media)
+    from .order_delivery import verified_input
+    with verified_input(adapter, record, original=True):
+        media = record.media
+        passed = specifications_match(record, media)
     validation = "passed" if passed else "mismatch"
     receipt = event("validation", operation_id=operation, rule="video-v1", validation=validation,
                     version_id=record.provider_state["content_ref"]["version_id"], ratio_error_px=snapshot(record)["measured"].get("ratio_error_px"))

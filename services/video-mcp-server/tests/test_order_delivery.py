@@ -81,6 +81,12 @@ def test_original_and_verified_correction(tmp_path, method, monkeypatch):
     monkeypatch.setenv("VIDEO_ARTIFACT_SERVICE_URL","https://station.invalid")
     monkeypatch.setenv("VIDEO_ARTIFACT_SERVICE_TOKEN","s"*48)
     monkeypatch.setattr("app.image_source._client", lambda: httpx.Client(transport=httpx.MockTransport(station)))
+    adapter.content_path.side_effect = ValueError("media_integrity_failed")
+    adapter.authorize_record = Mock(return_value=actor)
+    record = revalidate(adapter, record, "e"*32)
+    assert len(gets) == 1 and not list(tmp_path.rglob("verified.mp4"))
+    gets.clear()
+    adapter.content_path.side_effect = AssertionError("no local original")
     with pytest.raises(httpx.ReadTimeout):
         correct(adapter, task_id, body)
     pending = tasks.get(task_id)
