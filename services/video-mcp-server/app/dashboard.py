@@ -224,12 +224,35 @@ class Submission(BaseModel):
         return self
 
 
-class ImportRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    project_id: str
-    source_url: str = Field(max_length=4096)
-    filename: str = Field(max_length=128)
-    expected_sha256: str = Field(min_length=64, max_length=64)
+def bind_dashboard_references(executor, args):
+    """Resolve management-page inputs with the same rules as the MCP tools."""
+    from . import cloud_inputs, reference_inputs
+    from .frame_inputs import bind_pair, frame_pair
+    from .imports import UUID7
+
+    refs = args["references"]
+    for items in refs.values():
+        for item in items:
+            fixed = item["artifact_id"]
+            if not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:]):
+                raise ValueError("invalid_reference")
+    if args["route"] == "comfyui":
+        # The workflow adapter resolves its own exposed slots.
+        return args
+    if (args["route"] == "h3-singularity" and args.get("mode") in (None, "reference_to_video")
+            and len(refs["images"]) == 1 and refs["images"][0]["purpose"] == "first_frame"
+            and not refs["videos"] and not refs["audios"]):
+        args = dict(args, mode="reference_to_video", image_guidance="first_frame")
+    frames = frame_pair(args)
+    if frames:
+        return bind_pair(executor, delivery_authorize, args, frames)
+    if not any(refs.values()):
+        return args
+    cloud = cloud_inputs.select(executor, args)
+    if cloud is None and not reference_inputs.applies(executor, args):
+        raise ValueError("invalid_reference")
+    bound, _ = reference_inputs.bind(executor, delivery_authorize, cloud or args, cloud=cloud is not None)
+    return bound
 
 
 class TitleUpdate(BaseModel):
@@ -1735,6 +1758,8 @@ class Dashboard:
             )
             if action.startswith(("/api/dashboard", "/api/tasks", "/api/artifacts/", "/api/orders/")):
                 _require_history_identity()
+            if action == "/api/artifacts/import":
+                return _error_response(request, "artifact_id_required", 410, code="ARTIFACT_ID_REQUIRED", always_include_code=True)
             if action == "/api/model-catalog":
                 value = self.executor.catalog_view()
             elif action == "/api/capabilities":
@@ -1950,10 +1975,6 @@ class Dashboard:
                             "content_rating": new_rating,
                         }
                     value = await run_in_threadpool(_update_rating)
-                elif action == "/api/artifacts/import":
-                    inputs = ImportRequest.model_validate_json(body)
-                    artifact = await run_in_threadpool(self.executor.import_asset, **inputs.model_dump())
-                    value = artifact.model_dump()
                 else:
                     inputs = Submission.model_validate_json(body)
                     effective_route = (
@@ -1988,9 +2009,10 @@ class Dashboard:
                     if service == "h3-singularity":
                         if (effective_route not in self.executor.runtime_routes and effective_route != self.executor.runtime_route) or not self.executor.singularity_token:
                             return _error_response(request, "service_not_connected", 409, code="SERVICE_NOT_CONNECTED")
-                    kwargs = inputs.model_dump(exclude={"model"})
+                    kwargs = inputs.model_dump()
                     kwargs["route"] = effective_route
-                    record, naming = await run_in_threadpool(titles.create, self.executor, model=inputs.model, **kwargs)
+                    kwargs = await run_in_threadpool(bind_dashboard_references, self.executor, kwargs)
+                    record, naming = await run_in_threadpool(titles.create, self.executor, **kwargs)
                     caller = CALLER.get() or {}
                     caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
                     caller_user = str(caller.get("user_id") or "").strip() if isinstance(caller, dict) else ""

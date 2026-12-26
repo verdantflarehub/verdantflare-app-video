@@ -1325,32 +1325,9 @@ document.addEventListener("visibilitychange", () => {
   else clearTimeout(timer);
 });
 $("openImport").addEventListener("click", () => {
-  $("importForm").elements.project_id.value =
-    $("dispatchForm").elements.project_id.value;
-  openModal("importModal");
-});
-$("importForm").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const button = event.target.querySelector("button[type=submit]");
-  button.disabled = true;
-  $("importMessage").textContent = "正在导入并校验…";
-  try {
-    const artifact = await api("/api/artifacts/import", {
-      method: "POST",
-      body: JSON.stringify(Object.fromEntries(new FormData(event.target))),
-    });
-    const kind = artifact.media_type.split("/")[0];
-    if (artifact.project_id === $("dispatchForm").elements.project_id.value) {
-      $("referenceInput").value +=
-        `${$("referenceInput").value ? "\n" : ""}${kind} | ${artifact.artifact_id} | reference`;
-    }
-    $("importMessage").textContent =
-      `导入成功：${artifact.artifact_id} · SHA-256 ${artifact.sha256}`;
-  } catch (error) {
-    $("importMessage").textContent = error.message;
-  } finally {
-    button.disabled = false;
-  }
+  $("referenceInput").focus();
+  $("dispatchMessage").textContent =
+    "请填写已登记的 Artifact ID，每行一项。例如 image | vfa1_版本号 | first_frame。";
 });
 $("dispatchForm").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -1375,6 +1352,8 @@ $("dispatchForm").addEventListener("submit", async (event) => {
         throw new Error(
           "每行请填写：image / video / audio | Artifact ID | 用途",
         );
+      if (!/^vfa1_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(parts[1]))
+        throw new Error("请填写已登记的固定 Artifact ID。");
       references[kinds[parts[0]]].push({
         artifact_id: parts[1],
         purpose: parts[2],

@@ -130,9 +130,9 @@
 <option hidden="" value="4:3">4:3 · 横屏</option>
 <option hidden="" value="1:1">1:1 · 方形</option>
 <option hidden="" value="3:4">3:4 · 竖屏</option>
-</select></label><label class="full">参考素材（每行：类型 | Artifact ID | 用途）<textarea id="referenceInput" name="references" placeholder="image | art_… | identity
-video | art_… | motion
-audio | art_… | rhythm" required="" rows="4"></textarea>
+</select></label><label class="full">参考素材（每行：类型 | Artifact ID | 用途）<textarea id="referenceInput" name="references" placeholder="image | vfa1_… | identity
+video | vfa1_… | motion
+audio | vfa1_… | rhythm" required="" rows="4"></textarea>
 </label>
 <div class="full postprocess-fieldset" id="postprocessGroup">
 <div class="postprocess-head"><strong>可选增强（本地 H3 交付链 · 默认关闭）</strong><span>按需串联 P2 2K 同源重生成与 P3 RIFE 48 FPS 补帧</span></div>
@@ -154,23 +154,6 @@ audio | art_… | rhythm" required="" rows="4"></textarea>
             </button>
 </div>
 <p id="dispatchMessage" role="status"></p>
-</form>
-</div>
-</div>
-<div aria-labelledby="importTitle" aria-modal="true" class="modal-backdrop" hidden="" id="importModal" role="dialog">
-<div class="modal-window">
-<div class="modal-head">
-<strong id="importTitle">导入参考素材</strong><button class="button" data-close="importModal">关闭</button>
-</div>
-<form class="dialog-body" id="importForm">
-<div class="form-grid">
-<label>项目 ID<input name="project_id" required=""/></label><label>文件名<input name="filename" placeholder="reference.png" required=""/></label><label class="full">受支持的 HTTPS 素材地址<input name="source_url" required="" type="url"/></label><label class="full">文件 SHA-256<input maxlength="64" minlength="64" name="expected_sha256" pattern="[0-9a-fA-F]{64}" required=""/></label>
-</div>
-<p>仅允许服务已配置的素材来源；导入时检查文件完整性。</p>
-<div class="actions">
-<button class="button primary" type="submit">校验并导入</button>
-</div>
-<p id="importMessage" role="status"></p>
 </form>
 </div>
 </div>

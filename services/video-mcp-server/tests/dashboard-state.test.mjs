@@ -17,7 +17,9 @@ function setup() {
   const context = vm.createContext({
     window: { studioEmbedded: true, studioNavigate: path => messages.push(path), addEventListener: (type, fn) => listeners.set('window:' + type, fn), innerHeight: 900, scrollY: 0 },
     Option: function(text, value) { this.text = text; this.value = value },
-    document: { hidden: false, documentElement: { scrollHeight: 2000 }, createElement: () => ({ innerHTML: '', content: { children: [], firstElementChild: null } }), querySelectorAll: () => [], getElementById: id => { if (!nodes.has(id)) nodes.set(id, node()); return nodes.get(id) }, addEventListener: (type, fn) => listeners.set(type, fn) },
+    document: { hidden: false, documentElement: { scrollHeight: 2000 }, createElement: () => ({ innerHTML: '', content: { children: [], firstElementChild: null } }), querySelectorAll: () => [], getElementById: id => { if (!nodes.has(id)) nodes.set(id, { ...node(), addEventListener(type, fn) {
+      listeners.set('el:' + type, fn); listeners.set(id + ':' + type, fn)
+    } }); return nodes.get(id) }, addEventListener: (type, fn) => listeners.set(type, fn) },
     location: { pathname: '/dashboard', hash: '#tasks', search: '' }, URLSearchParams, URL: urlGlobal,
     queueMicrotask: fn => microtasks.push(fn), setTimeout: () => 1, clearTimeout() {},
     refreshBusiness() {}, clearBusiness() {}, clearTaskDetail() {}, taskDisplayName: t => t.title || t.video_task_id,
@@ -27,6 +29,29 @@ function setup() {
   const flush = () => { while (microtasks.length) microtasks.shift()() };
   return { listeners, messages, revoked, nodes, flush, run: code => vm.runInContext(code, context) };
 }
+
+test('management dispatch only submits the fixed start frame and never imports URLs', async () => {
+  const app = setup();
+  const submit = app.listeners.get('dispatchForm:submit');
+  const fixed = 'vfa1_01980000-0000-7000-8000-000000000011';
+  app.run(`
+    globalThis.FormData = function (input) { return Object.entries(input) }
+    globalThis.sent = []
+    window.studioRequest = async (path, options) => {
+      sent.push({path,body:JSON.parse(options.body)})
+      throw Error('stop before provider')
+    }
+  `);
+  for (const value of ['art_old', 'https://example.invalid/ref.png', fixed]) {
+    await submit({preventDefault() {}, target:{route:'grok', duration_seconds:'5',
+      references:'image | ' + value + ' | first_frame'}});
+    assert.equal(app.run('sent.length'), value === fixed ? 1 : 0);
+  }
+  const [call] = JSON.parse(app.run('JSON.stringify(sent)'));
+  assert.equal(call.path, '/api/tasks');
+  assert.equal(call.body.mode, 'image_to_video');
+  assert.deepEqual(call.body.references, {images:[{artifact_id:fixed,purpose:'first_frame'}],videos:[],audios:[]});
+});
 
 test('HTTP 503 keeps distinct channel reasons and original acceptance metadata', async () => {
   const app = setup();

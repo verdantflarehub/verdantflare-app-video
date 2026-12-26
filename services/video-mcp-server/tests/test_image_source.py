@@ -518,6 +518,33 @@ class ImageImportTest(unittest.TestCase):
             self.assertTrue(asyncio.run(server.mcp.call_tool("video.create", args)).is_error)
             self.assertEqual(len(seen), 2)
 
+    def test_dashboard_binds_fixed_start_without_inventing_an_end(self):
+        from app.dashboard import bind_dashboard_references, Submission
+        from app.frame_inputs import MODE
+        first = dict(artifact_id="vfa1_" + REF["version_id"], purpose="first_frame")
+        args = Submission(project_id=PROJECT, model="seedance_2_6", prompt="move", route="jimeng",
+                          aspect_ratio="16:9", duration_seconds=8, mode=MODE, idempotency_key="web",
+                          references=dict(images=[first])).model_dump()
+        for route, model, mode in (("jimeng", "seedance_2_6", MODE), ("jimeng", "seedance_2_6_flash", MODE),
+                                   ("h3-singularity", "minimax-h3-ref2va", None)):
+            bound = bind_dashboard_references(self.executor, dict(args, route=route, model=model, mode=mode))
+            if mode is None:
+                self.assertEqual(bound["image_guidance"], "first_frame")
+            self.assertEqual(bound["mode"], mode or "reference_to_video")
+            images = bound["references"]["images"]
+            self.assertEqual([i["purpose"] for i in images], ["first_frame"])
+            self.assertTrue(images[0]["artifact_id"].startswith("art_"))
+        self.assertEqual(self.calls.count("content"), 1)
+        before = list(self.calls)
+        with self.assertRaisesRegex(ValueError, "dual_frame_not_supported"):
+            bind_dashboard_references(self.executor, dict(args, route="h3-singularity",
+                references=dict(images=[first, dict(first, purpose="last_frame")], videos=[], audios=[])))
+        self.assertEqual(self.calls, before)
+        self.deny = True
+        with self.assertRaises(PermissionError):
+            bind_dashboard_references(self.executor, args)
+        self.assertEqual(self.calls.count("content"), 1)
+
     def test_single_fixed_start_frame_preserves_seedance_mode(self):
         import asyncio
         from types import SimpleNamespace

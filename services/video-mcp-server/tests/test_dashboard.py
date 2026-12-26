@@ -232,6 +232,15 @@ class DashboardTest(unittest.TestCase):
                         'prompt':'Continuous camera motion', 'duration_seconds':5, 'aspect_ratio':'9:16',
                         'references':{'images':[{'artifact_id':self.image.artifact_id, 'purpose':'identity'}]}}
 
+        self.web_payload = copy.deepcopy(self.payload)
+        self.web_payload["references"]["images"][0]["artifact_id"] = "vfa1_01980000-0000-7000-8000-000000000011"
+        def import_fixture(*args, **kwargs):
+            return {"status":"committed", "artifact_id":kwargs["artifact_id"],
+                    "artifact":self.image.model_dump(), "sha256":self.image.sha256, "size":self.image.size}
+        patcher = mock.patch("app.reference_inputs.import_station", side_effect=import_fixture)
+        self.web_import = patcher.start()
+        self.addCleanup(patcher.stop)
+
     def tearDown(self):
         self.client.close()
         self.executor.client.close()
@@ -244,7 +253,7 @@ class DashboardTest(unittest.TestCase):
             with self.subTest(code=code):
                 error = ChannelError(code, source='higgsfield', http_status=503, accepted=False)
                 with mock.patch('app.dashboard.titles.create', side_effect=error):
-                    response = self.client.post('/api/tasks', json=self.payload, headers=self.headers)
+                    response = self.client.post('/api/tasks', json=self.web_payload, headers=self.headers)
                 self.assertEqual(response.status_code, 503)
                 self.assertEqual(response.json(), {'error': error.public()})
                 self.assertFalse(response.json()['error']['accepted'])
@@ -257,7 +266,7 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("script-src 'self'", page.headers['content-security-policy'])
         for path in ('/api/dashboard', '/api/tasks/video_task_'+'a'*32):
             self.assertEqual(self.client.get(path).status_code, 401)
-        self.assertEqual(self.client.post('/api/tasks', json=self.payload).status_code, 401)
+        self.assertEqual(self.client.post('/api/tasks', json=self.web_payload).status_code, 401)
         self.assertEqual(self.client.get('/dashboard/frontend/index.html').status_code, 200)
         self.assertEqual(self.client.get('/dashboard/tasks/video_task_example').status_code, 200)
         self.assertEqual(self.client.get('/dashboard/frontend/dashboard.js').status_code, 200)
@@ -272,7 +281,7 @@ class DashboardTest(unittest.TestCase):
             self.assertEqual(self.client.get('/api/dashboard').status_code, 503)
 
     def test_submit_detail_and_background_status(self):
-        response = self.client.post('/api/tasks', json=self.payload, headers=self.headers)
+        response = self.client.post('/api/tasks', json=self.web_payload, headers=self.headers)
         self.assertEqual(response.status_code, 200, response.text)
         task_id = response.json()['video_task_id']
         self.assertNotIn('private-runtime-id', response.text)
@@ -356,17 +365,26 @@ class DashboardTest(unittest.TestCase):
             self.assertNotIn('higgsfield', {c['id'] for c in result['channels']})
 
     def test_sol_rejected_without_fallback_and_inputs_are_strict(self):
-        self.assertEqual(self.client.post('/api/tasks', json={**self.payload,'route':'h3-sol'}, headers=self.headers).status_code, 409)
+        self.assertEqual(self.client.post('/api/tasks', json={**self.web_payload,'route':'h3-sol'}, headers=self.headers).status_code, 409)
         self.assertEqual(len(self.calls), 0)
         for change in ({'duration_seconds':True}, {'duration_seconds':16}, {'seed':42}, {'aspect_ratio':'16:9'}, {'references':{'images':[]}}):
-            self.assertEqual(self.client.post('/api/tasks', json={**self.payload,**change}, headers=self.headers).status_code, 400)
+            self.assertEqual(self.client.post('/api/tasks', json={**self.web_payload,**change}, headers=self.headers).status_code, 400)
         self.assertEqual(self.client.post('/api/tasks', content=b'x'*65537, headers=self.headers).status_code, 413)
 
-    def test_import_rejects_untrusted_source_and_does_not_leak_it(self):
-        response = self.client.post('/api/artifacts/import', json={'project_id':'demo','source_url':'https://untrusted.example/private?secret=value',
-                                    'filename':'ref.png', 'expected_sha256':'a'*64}, headers=self.headers)
-        self.assertEqual(response.status_code, 400)
-        self.assertNotIn('secret', response.text)
+    def test_retired_url_import_and_invalid_references_never_dispatch(self):
+        with mock.patch.object(self.executor, "import_asset") as old:
+            for prefix in ("", "/video"):
+                response = self.client.post(prefix+"/api/artifacts/import", content=b"x"*70000, headers=self.headers)
+                self.assertEqual(response.status_code, 410)
+                self.assertEqual(response.json()["code"], "ARTIFACT_ID_REQUIRED")
+                for invalid in (self.image.artifact_id, "https://example.invalid", "vfa1_bad"):
+                    bad = copy.deepcopy(self.web_payload)
+                    bad["references"]["images"].append({"artifact_id":invalid,"purpose":"identity"})
+                    response = self.client.post(prefix+"/api/tasks", json=bad, headers=self.headers)
+                    self.assertEqual(response.status_code, 400)
+            old.assert_not_called()
+            self.web_import.assert_not_called()
+            self.assertFalse(self.calls)
 
     def test_duplicate_concurrent_submissions_only_call_runtime_once(self):
         kwargs = dict(self.payload)
@@ -379,12 +397,12 @@ class DashboardTest(unittest.TestCase):
         def fail(request):
             raise httpx.ReadTimeout('private request payload')
         self.executor.client = httpx.Client(transport=httpx.MockTransport(fail))
-        first = self.client.post('/api/tasks', json=self.payload, headers=self.headers)
+        first = self.client.post('/api/tasks', json=self.web_payload, headers=self.headers)
         self.assertEqual(first.status_code, 200)
         self.assertEqual(first.json()["status"], "failed")
         self.assertEqual(first.json()["error"]["code"], "submission_unconfirmed")
         self.assertNotIn('private', first.text)
-        second = self.client.post('/api/tasks', json=self.payload, headers=self.headers)
+        second = self.client.post('/api/tasks', json=self.web_payload, headers=self.headers)
         self.assertEqual(second.status_code, 200)
         self.assertEqual(second.json()['error']['code'], 'submission_unconfirmed')
         self.assertEqual(first.json()['video_task_id'], second.json()['video_task_id'])
@@ -582,7 +600,7 @@ class DashboardTest(unittest.TestCase):
                         "regenerate_2k": {"profile": "open_h3_2k_ic", "grid_mode": "budget_1440p"},
                         "interpolate": {"profile": "rife_2x"},
                     },
-                    "references": {"images": [{"artifact_id": "art_ref", "purpose": "identity"}]},
+                    "references": self.web_payload["references"],
                 },
             )
         self.assertEqual(res.status_code, 200)

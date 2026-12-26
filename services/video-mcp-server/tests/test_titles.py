@@ -26,7 +26,7 @@ class TitleTest(unittest.TestCase):
                 client.close()
 
     def create(self, title=None, key=None):
-        return self.client.post('/api/tasks', headers=self.headers, json={**self.payload, 'title': title,
+        return self.client.post('/api/tasks', headers=self.headers, json={**self.web_payload, 'title': title,
             'idempotency_key': key or self.payload['idempotency_key']})
 
     def test_title_is_not_generation_input_or_idempotency(self):
@@ -104,7 +104,8 @@ class TitleTest(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
 
     def test_mcp_create_status_and_schema_share_title(self):
-        with mock.patch.object(server, 'executor', self.executor), mock.patch.object(server, 'tasks', self.tasks):
+        with (mock.patch.object(server, 'executor', self.executor), mock.patch.object(server, 'tasks', self.tasks),
+              mock.patch.object(server.app.state, 'tasks', self.tasks)):
             args = {**self.payload, 'title':'纸船'}
             created = server.video_create(**args).structured_content
             status = server.video_status(created['video_task_id']).structured_content
