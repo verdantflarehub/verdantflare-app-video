@@ -153,6 +153,11 @@ class VideoServer(MCPServer):
                                               "message": UPGRADE}})
                     reply.is_error = True
                     return reply
+            if name in {"video.create", "video.generate", "video.preflight"} and muse.selected(
+                    arguments.get("route"), arguments.get("model")):
+                reply = _result(muse.unavailable())
+                reply.is_error = True
+                return reply
         base = ".".join(name.split(".")[:2])
         if base in _PROCESSING:
             try:
@@ -332,7 +337,7 @@ IMAGE_GUIDANCE_DESCRIPTION = (
     "but multi-reference cross-style conversion acts as soft conditioning without hard geometry lock "
     "(render a matching photoreal first-frame keyframe before motion generation)."
 )
-from . import budget
+from . import budget, muse
 from .execution_fields import UPGRADE
 from .image_guides import DESCRIPTION as IMAGE_GUIDES_DESCRIPTION, SCHEMA as IMAGE_GUIDES_SCHEMA
 

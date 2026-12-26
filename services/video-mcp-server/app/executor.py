@@ -1912,6 +1912,9 @@ class VideoExecutor:
             project_id = require_project_id(project_id)
             if not idempotency_key.strip() or len(idempotency_key) > 128:
                 raise ValueError("idempotency_key is invalid")
+            from . import muse
+            if muse.selected(route, model):
+                raise ValueError("channel_unavailable")
             explicit_route = route
             if explicit_route in {None, "local"} and isinstance(model, str) and model.strip().startswith("comfyui:"):
                 explicit_route = "comfyui"

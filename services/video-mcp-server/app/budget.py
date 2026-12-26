@@ -7,6 +7,8 @@ import re
 import httpx
 from jsonschema import Draft202012Validator
 
+from . import muse
+
 from . import operator_forward
 from .channel_errors import ChannelError
 from .execution_fields import LIMITS as LIMITS
@@ -315,8 +317,14 @@ def estimate(executor, authorize, tool, args, schema):
     if tool not in GENERATORS:
         result["items"] = [dict(source=None, unit=None, amount=None)]
         return result
-    route = args.get("route") or executor.runtime_route
-    if route not in UNITS and route not in {"local", "comfyui", "h3", "h3-fasth3", "h3-vdn",
+    route = args.get("route")
+    if muse.apimart_only(args.get("model")) and args.get("route") != "apimart":
+        return invalid("route")
+    if muse.selected(route, args.get("model")):
+        route = "muse"
+    route = route or executor.runtime_route
+    personal = route == "muse"
+    if not personal and route not in UNITS and route not in {"local", "comfyui", "h3", "h3-fasth3", "h3-vdn",
                                           "h3-sol", "h3-singularity"}:
         return invalid("route")
     duration = args.get("duration_seconds", 5)
@@ -332,6 +340,8 @@ def estimate(executor, authorize, tool, args, schema):
     for key in ("model", "aspect_ratio", "resolution", "mode", "quality_profile", "upscale"):
         if args.get(key) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", args[key]):
             basis[key] = args[key]
+    if personal:
+        return muse.quote(result)
     item = dict(source=route, unit=UNITS.get(route), amount=None)
     result["items"] = [item]
     if route in {"h3-fasth3", "h3-singularity"} or (
