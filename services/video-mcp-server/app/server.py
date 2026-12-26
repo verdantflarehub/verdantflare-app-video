@@ -79,6 +79,11 @@ class VideoServer(MCPServer):
         # The private Tela bridge invokes its tools by name with separate credentials.
         return [tool for tool in await super().list_tools() if not tool.name.startswith("video.tela.")]
 
+    async def budget_schema(self, name):
+        # Quote the render specification without exposing a callable bridge tool.
+        tools = await super().list_tools() if name == "video.tela.render" else await self.list_tools()
+        return next((tool.input_schema for tool in tools if tool.name == name), None)
+
     async def _processing(self, name, base, arguments, context):
         from .film_archive import h3_result
         from .imports import UUID7
@@ -159,6 +164,13 @@ class VideoServer(MCPServer):
             return reply
 
     async def call_tool(self, name, arguments, context=None):
+        from .media_arguments import valid_arguments
+        bridge = name.startswith("video.tela.") and (CALLER.get() or {}).get("tela_bridge")
+        if not bridge and arguments is not None and not valid_arguments(name, arguments):
+            reply = _result(budget.invalid("parameters") if name == "video.budget"
+                            else {"error": {"code": "invalid_media_arguments"}})
+            reply.is_error = True
+            return reply
         if isinstance(arguments, dict):
             if name.startswith("video.h3.latent.upscale."):
                 allowed = ({"source_video_task_id", "project_id", "idempotency_key", "profile_id",
@@ -1337,7 +1349,7 @@ def _operator_task(task_id: str, action: str = "status") -> types.CallToolResult
 @mcp.tool(name="video.budget")
 async def video_budget(tool: str, arguments: dict[str, object]) -> types.CallToolResult:
     """Estimate native costs without uploading media, reserving funds or starting a job."""
-    schema = next((t.input_schema for t in await mcp.list_tools() if t.name == tool), None)
+    schema = await mcp.budget_schema(tool)
     data = await asyncio.to_thread(budget.estimate, executor, authorize, tool, arguments, schema)
     reply = _result(data)
     reply.is_error = "error" in data
