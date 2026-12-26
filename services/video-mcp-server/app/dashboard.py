@@ -35,6 +35,7 @@ from .tasks import TaskConflict, TaskNotFound, TaskRecord, TaskStore, is_generat
 from .collection import public_collection
 from . import __version__, h3_history, tela_history, titles
 from .project_labels import project_options
+from .native_orders import NATIVE_CHANNELS, check_actor, order_adapter, private_order_output, uses_order_film
 
 _PACKAGE_FRONTEND = Path(__file__).parent.parent / "frontend"
 _WORKSPACE_FRONTEND = Path.cwd() / "services" / "video-mcp-server" / "frontend"
@@ -529,7 +530,8 @@ def public_task(record, store=None, ratings_store=None, catalog=None, *, naming=
             "seed": record.request.get("seed", None if record.service in {"fal", "grok", "google", "comfyui", "jimeng", "apimart"} else 7),
             "status": record.status, "created_at": record.created_at, "updated_at": record.updated_at,
             "completed_at": record.completed_at or (record.updated_at if record.status in {"succeeded", "failed", "cancelled"} else None),
-            "artifact_id": (record.delivery or {}).get("final_artifact_id") or record.artifact_id,
+            "order_film": uses_order_film(record),
+            "artifact_id": None if uses_order_film(record) else (record.delivery or {}).get("final_artifact_id") or record.artifact_id,
             "media": media, "delivery": sanitized_delivery, "error": record.error, "collection": public_collection(record),
             "input_digest": record.input_digest, "execution_instance_id": record.execution_instance_id, "association_source": "runtime" if record.execution_instance_id else None, "runtime_stage": record.runtime_stage,
             "dispatched_at": record.dispatched_at, "timing": record.timing, "runtime_metrics": record.runtime_metrics,
@@ -707,6 +709,11 @@ class Dashboard:
         if record.service in {"higgsfield", "google-flow"}:
             self.member_adapter(record).authorize_record(record)
             return
+        if uses_order_film(record):
+            check_actor(self.executor, record, write=require_write)
+            if record.service == "fal":
+                self.executor.fal.authorize_record(record)
+            return
         if record.service == "fal":
             self.executor.fal.authorize_record(record)
             return
@@ -755,6 +762,14 @@ class Dashboard:
             if record.service in {"higgsfield", "google-flow"}:
                 org_id = (record.authority or {}).get("organization_id") if isinstance(record.authority, dict) else rec_org or None
                 key = (record.service, record.project_id, org_id)
+                auth_groups.setdefault(key, record)
+                record_keys.append((record, key))
+            elif uses_order_film(record):
+                owner = record.authority or {}
+                if not caller_user or caller_user != owner.get("user_id") or caller_org != owner.get("organization_id"):
+                    continue
+                fal_scope = (self.executor.fal._gateway_record(record), record.request.get("organization_id")) if record.service == "fal" else None
+                key = ("order_film", record.service, record.project_id, caller_org, caller_user, fal_scope)
                 auth_groups.setdefault(key, record)
                 record_keys.append((record, key))
             elif record.service == "fal":
@@ -1274,13 +1289,13 @@ class Dashboard:
                     value["references"].append({"kind": kind, "purpose": purpose, **artifact.model_dump()})
                 except (ArtifactError, ValueError):
                     value["references"].append({"kind": kind, "purpose": purpose, "unavailable": True})
-        if record.service in {"higgsfield", "google-flow"} and record.status == "succeeded":
+        if uses_order_film(record) and record.status == "succeeded":
             from .native_orders import film_receipt
             film = film_receipt(self.executor, record)
             value.update(artifact_id=film["artifact_id"], runtime_route=record.service,
                          quoted_credits=(record.provider_state or {}).get("quoted_credits"))
         artifact_id = (record.delivery or {}).get("final_artifact_id") or record.artifact_id
-        if artifact_id and record.service not in {"higgsfield", "google-flow"}:
+        if artifact_id and not uses_order_film(record):
             value["artifact"] = artifacts_store.get(artifact_id, record.project_id).model_dump()
         return value
 
@@ -1304,7 +1319,7 @@ class Dashboard:
             return None, "", {}, _error_response(
                 request, "preview_unavailable", 404, code="PREVIEW_UNAVAILABLE", always_include_code=always_include_code
             )
-        native = record.service in {"higgsfield", "google-flow"}
+        native = uses_order_film(record)
         artifact_id = (record.delivery or {}).get("final_artifact_id") or record.artifact_id
         if native:
             digest = (record.media or {}).get("sha256")
@@ -1315,7 +1330,7 @@ class Dashboard:
             try:
                 from .artifact_output import validate_media
                 validate_media(record.media)
-                self.member_adapter(record).verified_version(record)
+                order_adapter(self.executor, record).verified_version(record)
             except (ArtifactNotFound, FileNotFoundError):
                 return None, "", {}, _error_response(
                     request, "preview_unavailable", 404, code="PREVIEW_UNAVAILABLE", always_include_code=always_include_code
@@ -1369,7 +1384,7 @@ class Dashboard:
                     with self._ffmpeg_sem, ExitStack() as stack:
                         if native:
                             from .order_delivery import verified_input
-                            source_path = stack.enter_context(verified_input(self.member_adapter(record), record, original=False))
+                            source_path = stack.enter_context(verified_input(order_adapter(self.executor, record), record, original=False))
                         with tempfile.NamedTemporaryFile(suffix=".jpg", dir=directory, delete=False) as temporary:
                             temp_path = Path(temporary.name)
                         subprocess.run(
@@ -1452,7 +1467,7 @@ class Dashboard:
             return _error_response(
                 request, "media_unavailable", 404, code="MEDIA_UNAVAILABLE", always_include_code=True
             )
-        if record.service in {"higgsfield", "google-flow"}:
+        if uses_order_film(record):
             return JSONResponse({"error": "artifact_id_required"}, status_code=410,
                                 headers={"Cache-Control": "no-store"})
         artifact_id = (record.delivery or {}).get("final_artifact_id") or record.artifact_id
@@ -1528,6 +1543,9 @@ class Dashboard:
             if not include_nsfw and tasks_store.is_record_nsfw(owner, ratings_store):
                 raise ArtifactNotFound(f"NOT_FOUND: {artifact_id}")
             self._authorize_record_for_caller(owner, require_write=False)
+            if private_order_output(owner, artifact_id):
+                return JSONResponse({"error": "artifact_id_required"}, status_code=410,
+                                    headers={"Cache-Control": "no-store"})
             artifact = artifacts_store.get(artifact_id, owner.project_id)
         else:
             if caller_org:
@@ -1826,11 +1844,10 @@ class Dashboard:
             elif action.endswith(("/order/recover", "/order/revalidate", "/order/original", "/order/corrected", "/order/read", "/order/correct")):
                 tasks_store, _, ratings_store = self._stores(request)
                 record = tasks_store.get(request.path_params["task_id"])
-                if (tasks_store is not self.executor.tasks or record.service not in {"higgsfield", "google-flow", "google", "grok", "fal"} or
+                if (tasks_store is not self.executor.tasks or record.service not in NATIVE_CHANNELS | {"higgsfield", "google-flow"} or
                         (not include_nsfw_from_headers(request.headers) and
                          tasks_store.is_record_nsfw(record, ratings_store))):
                     raise TaskNotFound("order_not_found")
-                from .native_orders import order_adapter
                 await run_in_threadpool(self._authorize_record_for_caller, record, require_write=request.method == "POST" and not action.endswith("/read"))
                 adapter = order_adapter(self.executor, record)
                 from .order_delivery import order_receipt
@@ -1865,7 +1882,7 @@ class Dashboard:
                 from .native_orders import film_receipt
                 tasks_store, _, ratings_store = self._stores(request)
                 record = tasks_store.get(request.path_params["task_id"])
-                if (record.service not in {"higgsfield", "google-flow"} or
+                if (not uses_order_film(record) or
                         (not include_nsfw_from_headers(request.headers) and
                          tasks_store.is_record_nsfw(record, ratings_store))):
                     raise TaskNotFound("order_not_found")

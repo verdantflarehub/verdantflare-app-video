@@ -179,9 +179,23 @@ def fixed_result(executor, record):
                 status="succeeded", order_id=record.order_id, service=record.service, artifact_id=fixed, media=public)
 
 
+def uses_order_film(record):
+    if record.service in {"higgsfield", "google-flow"}:
+        return True
+    # Never substitute a generation original for the final postprocessed film.
+    return (record.service in NATIVE_CHANNELS and bool(record.order_id)
+            and "content_ref" in (record.provider_state or {})
+            and not record.delivery and not record.request.get("postprocess"))
+
+
+def private_order_output(record, artifact_id):
+    return (record is not None and uses_order_film(record)
+            and artifact_id in (record.artifact_id, (record.delivery or {}).get("final_artifact_id")))
+
+
 def film_receipt(executor, record):
     from .artifact_output import source, validate_media
-    if record.service not in {'higgsfield', 'google-flow'}:
+    if not uses_order_film(record):
         raise ValueError('unsupported_channel')
     validate_media(record.media)
     result = fixed_result(executor, record)

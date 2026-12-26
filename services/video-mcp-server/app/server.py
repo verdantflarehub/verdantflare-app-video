@@ -2260,10 +2260,14 @@ async def artifact_content(request: Request) -> Response:
                 return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
             except (ExecutionError, httpx.HTTPError):
                 return JSONResponse({"code": "AUTHORITY_UNAVAILABLE"}, status_code=503)
+        from .native_orders import private_order_output
+        linked_task = t_store.find_by_artifact_or_task(artifact_id)
+        if private_order_output(linked_task, artifact_id):
+            return JSONResponse({"error": "artifact_id_required"}, status_code=410,
+                                headers={"Cache-Control": "no-store"})
         if not include_nsfw_from_headers(request.headers):
             if r_store.is_nsfw(artifact_id):
                 return JSONResponse({"error": "artifact_not_found"}, status_code=404)
-            linked_task = t_store.find_by_artifact_or_task(artifact_id)
             if linked_task is not None and t_store.is_record_nsfw(linked_task, r_store):
                 return JSONResponse({"error": "artifact_not_found"}, status_code=404)
         etag = f'"{record.sha256}"'

@@ -61,6 +61,82 @@ class TestVideoWujieDashboard(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    @mock.patch.dict(os.environ, {
+        "STUDIO_APP_VIDEO_MCP_TOKEN":"video-test", "VIDEO_PROJECT_SERVICE_TOKEN":"project-test",
+        "VIDEO_PROJECT_SERVICE_URL":"http://project.invalid", "VIDEO_ARTIFACT_SERVICE_TOKEN":"a"*48,
+        "VIDEO_ARTIFACT_SERVICE_URL":"http://artifact.invalid",
+    })
+    def test_archived_native_orders_use_only_verified_versions(self):
+        from app.artifact_output import source, uuid7
+        from app.delivery import CALLER
+        from app.native_orders import uses_order_film
+        actor = dict(organization_id=uuid7(), user_id=uuid7())
+        project = uuid7()
+        headers = {"Authorization":"Bearer video-test", "X-Organization-Id":actor["organization_id"],
+                   "X-User-Id":actor["user_id"]}
+        other = uuid7()
+        foreign = {**headers, "X-User-Id":other}
+        for service in ("google", "grok", "fal", "apimart"):
+            with self.subTest(service=service):
+                ref = dict(store_id=uuid7(),artifact_id=uuid7(),version_id=uuid7())
+                media = dict(size=7,sha256="d"*64,integrity="passed",validation="passed")
+                local = self.artifacts.create_from_chunks(project_id=project, operation="video.result",
+                    filename="test.mp4", media_type="video/mp4", chunks=[service.encode()])
+                task = self.tasks.create(project_id=project, idempotency_key=service, input_digest="digest",
+                    request={"route":service,"model":"mock"}, runtime_task_id=uuid7(),status="succeeded",
+                    authority=actor, provider_state={"content_ref":ref})
+                task = self.tasks.update(task, artifact_id=local.artifact_id, media=media)
+                self.assertFalse(uses_order_film(task.model_copy(update={"delivery":{"status":"pending"}})))
+                self.assertFalse(uses_order_film(task.model_copy(update={"provider_state":{}})))
+                version = dict(ref,source=source(task),organization_id=actor["organization_id"],
+                               created_by=actor["user_id"],size=7,sha256=media["sha256"],mime="video/mp4")
+                def metadata(req):
+                    self.assertEqual(req.method,"GET")
+                    self.assertEqual(req.headers["X-User-Id"],actor["user_id"])
+                    self.assertEqual(req.url.path,"/v2/artifacts/"+ref["version_id"])
+                    return httpx.Response(200,json=version)
+                client = httpx.Client
+                url = "/api/tasks/"+task.video_task_id
+                fixed = "vfa1_"+ref["version_id"]
+                with mock.patch("httpx.Client",side_effect=lambda **kw:client(transport=httpx.MockTransport(metadata))), \
+                     mock.patch.object(self.executor, "result", side_effect=AssertionError):
+                    detail = self.client.get(url,headers=headers)
+                    self.assertEqual(detail.status_code,200,detail.text)
+                    self.assertTrue(detail.json()["order_film"])
+                    self.assertEqual(detail.json()["artifact_id"],fixed)
+                    for secret in (local.artifact_id, "content_ref", "download_path"):
+                        self.assertNotIn(secret,detail.text)
+                    self.assertEqual(self.client.get(url+"/receipt",headers=headers).json()["artifact_id"],fixed)
+                    self.assertEqual(self.client.get(url+"/order/original",headers=headers).json()["artifact_id"],fixed)
+                    for suffix in ("", "/receipt", "/order/original", "/thumbnail", "/video-chunk/0"):
+                        self.assertEqual(self.client.get(url+suffix,headers=foreign).status_code,403)
+                    for route in (url+"/video-chunk/0",url+"/content","/api/artifacts/"+local.artifact_id+"/chunk/0"):
+                        self.assertEqual(self.client.get(route,headers=headers).status_code,410)
+                    from app import server
+                    from starlette.routing import Route
+                    routes = [Route(prefix+"/{artifact_id:str}/content", server.artifact_content)
+                              for prefix in ("/artifacts","/video/artifacts","/runtime-artifacts")]
+                    with mock.patch.object(server,"executor",self.executor), \
+                         mock.patch.object(server.app.state,"tasks",self.tasks), \
+                         mock.patch.object(server.app.state,"artifacts",self.artifacts), \
+                         TestClient(Starlette(routes=routes,middleware=[])) as raw:
+                        token = CALLER.set(actor)
+                        try:
+                            for prefix in ("/artifacts","/video/artifacts","/runtime-artifacts"):
+                                reply = raw.get(prefix+"/"+local.artifact_id+"/content",headers={"X-VF-Include-NSFW":"1"})
+                                self.assertEqual(reply.status_code,410,reply.text)
+                        finally:
+                            CALLER.reset(token)
+                    token = CALLER.set(actor)
+                    try:
+                        sibling = task.model_copy(update={"authority":dict(actor,user_id=other)})
+                        for rows in ([task,sibling],[sibling,task]):
+                            self.assertEqual(self.dashboard._filter_authorized_records(rows),[task])
+                    finally:
+                        CALLER.reset(token)
+                    version["source"] = dict(version["source"],run_id="different")
+                    self.assertNotEqual(self.client.get(url+"/receipt",headers=headers).status_code,200)
+
     def test_internal_dashboard_auth_and_chart_digest_self_consistency(self) -> None:
         env = {
             "STUDIO_APP_VIDEO_MCP_TOKEN": "studio-video-secret",

@@ -38,6 +38,7 @@ type VideoOrder = {
   events: {kind: string; at: string; rule?: string; validation?: string}[]
 }
 type Task = {
+  order_film?: boolean
   order?: VideoOrder
   order_summary?: {readable_count: number; output_count: number; mismatch_count: number; recovery_count: number}
   video_task_id: string
@@ -329,7 +330,8 @@ const queueReasonText = (task: Task) => {
   }
   return `${baseLabel}（当前占用：${holderMap[holderPrefix] || '前序 GPU 实例'}）`
 }
-const hasResultPreview = (task: Task) => task.status === 'succeeded' && Boolean(task.artifact_id || task.delivery?.final_artifact_id || (['higgsfield', 'google-flow'].includes(task.service) && task.media?.sha256))
+const usesOrderFilm = (task: Task) => task.order_film === true || ['higgsfield', 'google-flow'].includes(task.service)
+const hasResultPreview = (task: Task) => task.status === 'succeeded' && Boolean(task.artifact_id || task.delivery?.final_artifact_id || (usesOrderFilm(task) && task.media?.sha256))
 const thumbStatusText = (task: Task) => {
   if (task.order?.delivery === 'original_only') return '原片已保存，可在订单详情下载。校正版单独提供。'
   if (task.order?.collection === 'failed' || task.order?.can_recover) return '尚未取回原片，请在订单详情核对并按原单恢复。'
@@ -579,11 +581,11 @@ let detailRevision = 0
 async function loadTaskDetailMedia(task: Task, rev: number) {
   detailVideoError.value = ''
   const finalArtId = task.artifact?.artifact_id || task.delivery?.final_artifact_id || task.artifact_id || ''
-  const isNativeVideo = ['higgsfield', 'google-flow'].includes(task.service) && Boolean(task.media?.sha256)
+  const isNativeVideo = usesOrderFilm(task) && Boolean(task.media?.sha256)
   if (task.status === 'succeeded' && (finalArtId || isNativeVideo)) {
     detailVideoLoading.value = true
     try {
-      const blob = ['higgsfield', 'google-flow'].includes(task.service) ? await readOrderFilm(task)
+      const blob = usesOrderFilm(task) ? await readOrderFilm(task)
         : finalArtId && task.service !== 'tela'
         ? await fetchChunkedMediaBlob('artifact', finalArtId, token.value, base, task.artifact?.media_type || 'video/mp4')
         : await fetchChunkedMediaBlob('task', task.video_task_id, token.value, base, 'video/mp4')
@@ -1030,7 +1032,7 @@ onMounted(() => {
           prompt: task.prompt,
           cover: () => fetchTaskThumbnailBlob(id, token.value, base),
           media: async () => {
-            if (['higgsfield', 'google-flow'].includes(task.service)) return readOrderFilm(task)
+            if (usesOrderFilm(task)) return readOrderFilm(task)
             const file = await fetchChunkedMediaBlob(art ? 'artifact' : 'task',art || id,token.value,base,'video/mp4')
             if (id.startsWith('vec-') || task.artifact?.sha256)
               await verifySource(file, task.artifact?.sha256, task.artifact?.size ?? task.artifact?.size_bytes)
