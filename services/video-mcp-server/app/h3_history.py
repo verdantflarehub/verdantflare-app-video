@@ -208,6 +208,13 @@ def records(project: str = "", *, task_id: str = "", read_client=None, output_id
             client.close()
 
 
+def output_owner(artifact, *, read_client):
+    """Only the visible producer can authorize a legacy shot, never a consumer."""
+    rows = records(artifact.project_id, read_client=read_client, output_id=artifact.artifact_id)
+    matches = [row for row in rows if row.artifact_id == artifact.artifact_id and row.status == "succeeded"]
+    return matches[0] if len(matches) == 1 else None
+
+
 def get(store, task_id, *, read_client=None, processing=False):
     if not task_id.startswith("vec-") and not (processing and any(pattern.fullmatch(task_id) for pattern in (LIP_ID, motion_fixed.ID, motion_fixed.SWAP_ID))):
         return store.get(task_id)

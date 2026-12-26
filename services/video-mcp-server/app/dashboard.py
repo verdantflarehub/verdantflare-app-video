@@ -1561,7 +1561,19 @@ class Dashboard:
     def artifact_chunk_json(self, artifact_id: str, chunk_index: int, request: Request) -> JSONResponse:
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers)
-        owner = self._find_owning_task_for_artifact(tasks_store, artifact_id)
+        artifact = artifacts_store.get(artifact_id)
+        if artifact.operation == "tela.station_input":
+            raise ArtifactNotFound("private execution cache")
+        if artifact.operation.startswith("videoh3."):
+            try:
+                owner = h3_history.output_owner(artifact, read_client=self.executor.client)
+            except RuntimeError:
+                return _error_response(request, "history_unavailable", 503, code="HISTORY_UNAVAILABLE",
+                                       always_include_code=True)
+            if owner is None:
+                raise ArtifactNotFound("shot_not_found")
+        else:
+            owner = self._find_owning_task_for_artifact(tasks_store, artifact_id)
         caller = CALLER.get() or {}
         caller_org = str(caller.get("organization_id") or "").strip() if isinstance(caller, dict) else ""
         if owner is not None:
@@ -1571,13 +1583,13 @@ class Dashboard:
             if private_order_output(owner, artifact_id):
                 return JSONResponse({"error": "artifact_id_required"}, status_code=410,
                                     headers={"Cache-Control": "no-store"})
-            artifact = artifacts_store.get(artifact_id, owner.project_id)
+            if artifact.project_id != owner.project_id:
+                raise ArtifactNotFound("artifact_project_mismatch")
         else:
             if caller_org:
                 raise ArtifactNotFound(f"NOT_FOUND: {artifact_id}")
             if not include_nsfw and ratings_store.is_nsfw(artifact_id):
                 raise ArtifactNotFound(f"NOT_FOUND: {artifact_id}")
-            artifact = artifacts_store.get(artifact_id)
         source_path = Path(artifacts_store.content_path(artifact))
         if not source_path.is_file():
             raise ArtifactNotFound(f"NOT_FOUND: {artifact_id}")

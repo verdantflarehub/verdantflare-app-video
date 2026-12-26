@@ -90,6 +90,47 @@ def test_marked_shot_cannot_use_native_url_or_chunks(shared, monkeypatch):
             assert client.get(url).status_code == 404
 
 
+def test_downstream_reference_does_not_grant_shot_access(shared, monkeypatch):
+    s = shared
+    s.executor.tasks.create(project_id=s.project, authority=s.actor, idempotency_key="consumer",
+                            input_digest="a" * 64, runtime_task_id=None, status="running",
+                            request=dict(service="sr", source_artifact_id=s.asset.artifact_id))
+    app = Starlette(routes=s.api.routes())
+    app.add_middleware(server.BearerAuthMiddleware)
+    headers = {"Authorization": "Bearer unit", "X-Organization-Id": s.actor["organization_id"],
+               "X-User-Id": s.actor["user_id"]}
+    path = f"/api/artifacts/{s.asset.artifact_id}/chunk/0"
+    with TestClient(app, headers=headers) as client:
+        assert "no-store" in client.get(path).headers["cache-control"]
+        with monkeypatch.context() as patch:
+            patch.setattr(h3_history, "records", Mock(side_effect=RuntimeError("unavailable")))
+            assert client.get(path).status_code == 503
+        with monkeypatch.context() as patch:
+            owner = s.get()
+            other = owner.model_copy(update={"video_task_id": "vec-20261224060000-0002"})
+            patch.setattr(h3_history, "records", Mock(return_value=[owner, other]))
+            assert client.get(path).status_code == 404
+        s.row.update(archiveOnResult=True, source="mcp", archivePending=True)
+        assert client.get(path).status_code == 410
+        s.head["manifest"]["run_refs"].clear()
+        assert client.get(path).status_code == 404
+
+
+def test_station_input_is_not_a_dashboard_download(shared):
+    s = shared
+    cache = s.executor.artifacts.create_from_chunks(project_id=s.project, operation="tela.station_input",
+                                                    filename="input.mp4", media_type="video/mp4", chunks=[b"cache"])
+    s.executor.tasks.create(project_id=s.project, authority=s.actor, idempotency_key="consumer",
+                            input_digest="b" * 64, runtime_task_id=None, status="running",
+                            request=dict(service="sr", source_artifact_id=cache.artifact_id))
+    app = Starlette(routes=s.api.routes())
+    app.add_middleware(server.BearerAuthMiddleware)
+    headers = {"Authorization": "Bearer unit", "X-Organization-Id": s.actor["organization_id"],
+               "X-User-Id": s.actor["user_id"]}
+    with TestClient(app, headers=headers) as client:
+        assert client.get(f"/api/artifacts/{cache.artifact_id}/chunk/0").status_code == 404
+
+
 def test_read_original_and_recheck_each_chunk(shared):
     s = shared
     record = s.get()

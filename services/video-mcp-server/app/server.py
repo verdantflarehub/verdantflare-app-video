@@ -2261,18 +2261,15 @@ async def artifact_content(request: Request) -> Response:
             except (ExecutionError, httpx.HTTPError):
                 return JSONResponse({"code": "AUTHORITY_UNAVAILABLE"}, status_code=503)
         from .native_orders import private_order_output
-        linked_task = t_store.find_by_artifact_or_task(artifact_id)
         if record.operation.startswith("videoh3."):
-            # Only a visible, explicitly historical final shot may use this old URL.
             try:
-                rows = await asyncio.to_thread(h3_history.records, record.project_id,
-                                               read_client=executor.client, output_id=artifact_id)
+                linked_task = await asyncio.to_thread(h3_history.output_owner, record, read_client=executor.client)
             except RuntimeError:
                 return JSONResponse({"error": "history_unavailable"}, status_code=503)
-            matches = [row for row in rows if row.artifact_id == artifact_id and row.status == "succeeded"]
-            if len(matches) != 1:
+            if linked_task is None:
                 raise ArtifactNotFound("shot_not_found")
-            linked_task = matches[0]
+        else:
+            linked_task = t_store.find_by_artifact_or_task(artifact_id)
         if private_order_output(linked_task, artifact_id):
             return JSONResponse({"error": "artifact_id_required"}, status_code=410,
                                 headers={"Cache-Control": "no-store"})
