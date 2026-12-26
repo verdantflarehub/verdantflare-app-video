@@ -6,6 +6,8 @@ from fractions import Fraction
 
 import yaml
 
+from .imports import UUID7
+
 
 class ShotDumper(yaml.SafeDumper):
     """Display frame-aligned intervals and dimensions as compact numeric pairs."""
@@ -84,9 +86,15 @@ def _digest(source, payload):
     return hashlib.sha256(json.dumps([source, payload], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
+def fixed_image(value):
+    return isinstance(value, str) and value.startswith("vfa1_") and UUID7.fullmatch(value[5:]) is not None
+
+
 def compile_shot(source: str, bindings: dict[str, str] | None = None, crew_yaml: str | None = None):
     if bindings is not None and not isinstance(bindings, dict):
         raise ValueError("bindings")
+    if any(not fixed_image(value) for value in (bindings or {}).values()):
+        raise ValueError("invalid_reference")
     shot = load_document(source)
     extra = {}
     if crew_yaml is not None:
@@ -141,10 +149,20 @@ def compile_shot(source: str, bindings: dict[str, str] | None = None, crew_yaml:
         if ident in index or item["role"] not in ("identity", "environment", "guide"):
             raise ValueError(path)
         index[ident] = i
-        artifact = (bindings or {}).get(asset, asset)
-        if not isinstance(artifact, str) or not re.fullmatch(r"art_[0-9a-f]{32}", artifact):
+        if fixed_image(asset):
+            if asset in (bindings or {}):
+                raise ValueError("invalid_reference")
+            artifact = asset
+        else:
+            if (asset.startswith("vfa1_") or re.fullmatch(r"(art|imp)_[0-9a-f]{32}", asset) or UUID7.fullmatch(asset)
+                    or any(c in asset for c in ("/", "\\", ":"))):
+                raise ValueError("invalid_reference")
+            artifact = (bindings or {}).get(asset)
+        if artifact is None:
             missing.append(asset)
-        images.append({"artifact_id": artifact, "purpose": item["role"]})
+            images.append({"asset": asset, "purpose": item["role"]})
+        else:
+            images.append({"artifact_id": artifact, "purpose": item["role"]})
         definitions.append(f"<Picture {i+1}> = {ident} ({item['role']})")
     for key, role in (("subject", "identity"), ("environment", "environment")):
         ident = string(d[key], "director." + key)

@@ -52,7 +52,8 @@ def test_local_and_fixed_shot_quotes():
     from test_h3_shot import ShotTests
     example = ShotTests()
     example.setUp()
-    bindings = {"person": "art_" + "1" * 32, "scene": "art_" + "2" * 32}
+    bindings = {"person": "vfa1_01990000-0000-7000-8000-000000000001",
+                "scene": "vfa1_01990000-0000-7000-8000-000000000002"}
     plan = compile_shot(example.text, bindings)
     with (patch.object(server, "authorize", return_value={}),
           patch.object(operator_forward, "operator_url", return_value=""),
@@ -60,6 +61,8 @@ def test_local_and_fixed_shot_quotes():
         args = dict(shot_yaml=example.text, preview_digest=plan["digest"], bindings=bindings)
         result = query("video.shot_generate", **args)
         assert result["basis"]["base_frames"] == 362 and "rain_01" not in json.dumps(result)
+        bad = dict(args, bindings=dict(bindings, person="art_" + "1" * 32))
+        assert query("video.shot_generate", **bad)["error"]["code"] == "invalid_argument"
         args["preview_digest"] = "wrong"
         assert query("video.shot_generate", **args)["error"]["field"] == "arguments.preview_digest"
         local = query("video.create", route="h3-singularity", prompt="private")

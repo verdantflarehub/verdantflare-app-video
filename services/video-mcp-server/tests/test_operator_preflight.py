@@ -108,9 +108,12 @@ director:
   guides: [{time_s: 4, image_id: turn}]
 """
         asset = self.args["references"]["images"][0]["artifact_id"]
-        bindings = dict.fromkeys(["portrait", "room", "pose"], asset)
+        fixed = "vfa1_01990000-0000-7000-8000-000000000001"
+        bindings = dict.fromkeys(["portrait", "room", "pose"], fixed)
         preview = server.video_shot_preview(shot, bindings).structured_content
-        with patch.object(operator_forward, "forward", return_value={"task_id": "vec-test"}) as send:
+        receipt = {"status": "committed", "artifact_id": fixed, "artifact": {"artifact_id": asset}}
+        with patch("app.reference_inputs.import_station", return_value=receipt), patch.object(
+                operator_forward, "forward", return_value={"task_id": "vec-test"}) as send:
             draft = server.video_shot_preview(shot).structured_content
             unbound = server.video_shot_generate("project-1", "key", shot, draft["digest"])
             self.assertTrue(unbound.is_error)

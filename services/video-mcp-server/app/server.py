@@ -1672,7 +1672,8 @@ def _shot_plan(shot_yaml, bindings, crew_yaml, preview_digest=None):
 @tool_errors
 def video_shot_preview(shot_yaml: str, bindings: dict[str, str] | None = None,
                        crew_yaml: str | None = None) -> types.CallToolResult:
-    """Offline FastH3 preview. With vf.shot.draft/1 or {draft, returns} in crew_yaml, supply only
+    """Offline FastH3 preview. Bind asset names to fixed vfa1_ image IDs.
+    With vf.shot.draft/1 or {draft, returns} in crew_yaml, supply only
     generation in shot_yaml or an exact complete projection. Review assembled_shot_yaml,
     handoff.blockers, request and digest. No provider call or GPU allocation."""
     return _result(_shot_plan(shot_yaml, bindings, crew_yaml))
@@ -1683,23 +1684,29 @@ def video_shot_preview(shot_yaml: str, bindings: dict[str, str] | None = None,
 def video_shot_generate(project_id: str, idempotency_key: str, shot_yaml: str,
                         preview_digest: str, bindings: dict[str, str] | None = None,
                         crew_yaml: str | None = None) -> types.CallToolResult:
-    """Submit the exact FastH3 preview. Reuse the original crew_yaml when supplied,
+    """Submit the exact FastH3 preview with fixed vfa1_ image IDs.
+    Reuse the original crew_yaml when supplied,
     identical generation settings, bindings and preview digest. Resolve all blockers first."""
     if not preview_digest:
         raise ValueError("shot_preview_changed")
     plan = _shot_plan(shot_yaml, bindings, crew_yaml, preview_digest)
-    # Don't change the idempotency inputs of existing untimed single shots.
+    # The preview binds public versions. The engine verifies the ordered
+    # private references it actually receives, after project authorization.
+    from .reference_inputs import bind
     from .shot_preflight import delivery_digest
+    project_id = require_project_id(project_id)
     request = {"postprocess": None, **plan["request"]}
+    bound, _ = bind(executor, authorize, dict(request, project_id=project_id))
+    request["references"] = bound["references"]
     if crew_yaml is not None or "image_guides" in request:
         request["shot_delivery_sha256"] = delivery_digest(request)
-    answer = _forward_h3_generation("video.generate", project_id=require_project_id(project_id),
+    answer = _forward_h3_generation("video.generate", project_id=project_id,
                                     idempotency_key=idempotency_key, **request)
     if answer is None:
         raise ValueError("shot_operator_unavailable")
     if answer.is_error:
         return answer
-    return _result({**answer.structured_content, "shot_id": plan["shot_id"],
+    return _result({**_task_summary(answer.structured_content), "shot_id": plan["shot_id"],
                     "preview_digest": preview_digest, "deferred_second_pass": plan["deferred_second_pass"]})
 
 

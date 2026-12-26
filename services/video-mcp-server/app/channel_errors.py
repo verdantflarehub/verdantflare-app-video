@@ -175,7 +175,7 @@ MESSAGES.update({
     "import_purpose_required": "Import purpose must contain 1 to 1000 characters.",
     "invalid_image_source": "Provide a fixed Image version, task, SHA-256, size and reference purpose.",
     "image_source_mismatch": "Image source, project, size, format or digest does not match.",
-    "image_source_managed": "Retry this server-side transfer through video.import_prepare with the original key.",
+    "image_source_managed": "Retry the original Video request with the same fixed Artifact ID and idempotency key.",
     "artifact_access_denied": "Station denied access to the source artifact.",
     "image_source_unavailable": "The source artifact or Station image endpoint is unavailable.",
     "fixed_content_ref_required": "Import source must use a fixed store, artifact and version reference.",

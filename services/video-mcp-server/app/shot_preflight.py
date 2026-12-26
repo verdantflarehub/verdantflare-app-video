@@ -79,7 +79,10 @@ def _request(shot, bindings, plan):
     for i, ref in enumerate(images):
         name, asset = ref["id"].strip(), ref["asset"].strip()
         index[name] = i
-        expected.append({"artifact_id": bindings.get(asset, asset), "purpose": ref["role"]})
+        if asset in bindings or asset.startswith("vfa1_"):
+            expected.append({"artifact_id": bindings.get(asset, asset), "purpose": ref["role"]})
+        else:
+            expected.append({"asset": asset, "purpose": ref["role"]})
         subjects.append(f"<Picture {i + 1}> = {name} ({ref['role']})")
     _same(req.get("references"), {"images": expected}, "request.references")
     events = [(p["time_s"], p["image_id"]) for p in d.get("guides", [])]

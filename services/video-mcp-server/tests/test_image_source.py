@@ -118,6 +118,58 @@ class ImageImportTest(unittest.TestCase):
     def prepare(self, **overrides):
         return server.video_import_prepare(**{**self.args, **overrides}).structured_content
 
+    def test_shot_mcp_fixed_bindings_and_revocation(self):
+        import asyncio
+        from test_crew_shot import SETTINGS, DRAFT
+        from app.shot_preflight import delivery_digest
+
+        def call(op, **args):
+            return asyncio.run(server.mcp.call_tool("video." + op, args))
+
+        fixed = "vfa1_" + REF["version_id"]
+        bindings = dict.fromkeys(("actor", "desk", "start"), fixed)
+        preview = dict(shot_yaml=SETTINGS, crew_yaml=DRAFT, bindings=bindings)
+        for invalid in ("art_" + "a" * 32, "file:///private", "https://private", "data:image/png;base64,QQ==", "vfa1_bad"):
+            with self.subTest(invalid=invalid):
+                bad = dict(preview, bindings=dict(bindings, actor=invalid))
+                self.assertTrue(call("shot_preview", **bad).is_error)
+                self.assertTrue(call("shot_preview", shot_yaml=SETTINGS, crew_yaml=DRAFT.replace("asset: actor", "asset: " + invalid)).is_error)
+        plan = call("shot_preview", **preview).structured_content
+        self.assertEqual(plan["unbound_assets"], [])
+        self.assertEqual(self.calls, [])
+        submit = dict(preview, project_id=PROJECT, preview_digest=plan["digest"], idempotency_key="shot-1")
+        quote = call("budget", tool="video.shot_generate", arguments=submit)
+        self.assertFalse(quote.is_error, quote.structured_content)
+        self.assertNotIn("resolve", self.calls)
+        self.assertNotIn("content", self.calls)
+        with patch.object(server, "_forward_h3_generation", return_value=server._result({
+                "task_id": "vec-shot", "reference_mapping": [{"artifact_id": "art_private"}],
+                "download_path": "private"})) as send:
+            stale = dict(submit, bindings=dict(bindings, actor=fixed[:-1] + "7"))
+            self.assertTrue(call("shot_generate", **stale).is_error)
+            send.assert_not_called()
+            self.assertNotIn("resolve", self.calls)
+            for attempt in range(2):
+                reply = call("shot_generate", **submit)
+                self.assertFalse(reply.is_error, reply.structured_content)
+                self.assertEqual(reply.structured_content["preview_digest"], plan["digest"])
+                self.assertNotIn("private", reply.content[0].text)
+                sent = send.call_args.kwargs
+                images = sent["references"]["images"]
+                self.assertEqual([r["purpose"] for r in images], ["identity", "environment", "guide"])
+                self.assertTrue(all(r["artifact_id"].startswith("art_") for r in images))
+                self.assertEqual(sent["shot_delivery_sha256"], delivery_digest(sent))
+                self.assertEqual(sent["image_guides"], plan["request"]["image_guides"])
+                if not attempt:
+                    first = sent
+                else:
+                    self.assertEqual(sent, first)
+                self.assertEqual(self.calls.count("content"), 1)
+            self.deny = True
+            self.assertTrue(call("shot_generate", **submit).is_error)
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(self.calls.count("content"), 1)
+
     def test_history_only_returns_committed_images_in_actual_order(self):
         import asyncio
         fixed = "vfa1_" + REF["version_id"]

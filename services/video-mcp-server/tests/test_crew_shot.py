@@ -56,7 +56,7 @@ director:
       lines: [{id: L1, speaker: 她, text: 我没说他偷了钱。}]
       delivery: {L1: {position: 画内, listener: 对方听完再应, stress: 强调“说”字, pause: 句末停顿}}
 """
-BINDINGS = {key: "art_" + str(i) * 32 for i, key in enumerate(("actor", "desk", "start"), 1)}
+BINDINGS = {key: f"vfa1_01990000-0000-7000-8000-{i:012d}" for i, key in enumerate(("actor", "desk", "start"), 1)}
 
 
 def dump(record):
@@ -94,10 +94,19 @@ class CrewShotTests(unittest.TestCase):
         self.assertIn("2–6s 松手时，钥匙圈，一声轻响", sound)
         self.assertIn("强调“说”字", sound)
         self.assertNotIn("强调", visual)
-        with patch.object(server, "_forward_h3_generation", return_value=server._result({"task_id": "mock"})) as send:
+        def resolve(*args, artifact_id, **kwargs):
+            return {"status": "committed", "artifact_id": artifact_id,
+                    "artifact": {"artifact_id": "art_" + artifact_id[-1] * 32}}
+
+        with patch("app.reference_inputs.import_station", side_effect=resolve), patch.object(
+                server, "_forward_h3_generation", return_value=server._result({"task_id": "mock"})) as send:
             result = server.video_shot_generate("project", "k", full, plan["digest"], BINDINGS, DRAFT)
             self.assertFalse(result.is_error)
-            self.assertEqual(send.call_args.kwargs["shot_delivery_sha256"], delivery_digest(req))
+            delivered = send.call_args.kwargs
+            self.assertEqual([r["artifact_id"] for r in delivered["references"]["images"]],
+                             ["art_" + str(i) * 32 for i in (1, 2, 3)])
+            self.assertEqual(delivered["shot_delivery_sha256"], delivery_digest(delivered))
+            self.assertNotEqual(delivered["shot_delivery_sha256"], delivery_digest(req))
             self.assertEqual(send.call_args.kwargs["prompt"], req["prompt"])
             self.assertNotIn("crew_yaml", send.call_args.kwargs)
 

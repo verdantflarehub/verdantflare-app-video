@@ -25,6 +25,16 @@ director:
       camera: {framing: close, angle: low, movement: push}
 """
 
+    def test_fixed_asset_cannot_be_rebound(self):
+        fixed = "vfa1_01990000-0000-7000-8000-000000000001"
+        source = self.text.replace("asset: person", "asset: " + fixed)
+        plan = compile_shot(source)
+        self.assertEqual(plan["unbound_assets"], ["scene"])
+        self.assertEqual(plan["request"]["references"]["images"], [
+            {"artifact_id": fixed, "purpose": "identity"}, {"asset": "scene", "purpose": "environment"}])
+        with self.assertRaisesRegex(ValueError, "invalid_reference"):
+            compile_shot(source, {fixed: fixed[:-1] + "2"})
+
     def test_regenerate_2k(self):
         shot = yaml.safe_load(self.text)
         generation = shot["generation"]
@@ -58,7 +68,8 @@ director:
         self.assertEqual(preview["request"]["image_guides"],
                          [dict(frame_index=t, image_index=2) for t in (96, 288)])
         self.assertIn("<Picture 3>", preview["request"]["prompt"])
-        bound = compile_shot(source, {k: "art_" + str(i)*32 for i, k in enumerate(preview["unbound_assets"])})
+        bound = compile_shot(source, {k: f"vfa1_01990000-0000-7000-8000-{i:012d}"
+                                      for i, k in enumerate(preview["unbound_assets"])})
         self.assertEqual(bound["unbound_assets"], [])
         self.assertNotEqual(preview["digest"], bound["digest"])
         for t in (4, 3, 15, 4.01, True):
