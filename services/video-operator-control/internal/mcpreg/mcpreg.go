@@ -378,12 +378,17 @@ func (p *Publisher) Tick(ctx context.Context) error {
 		if err == nil && ttl > 0 {
 			return nil
 		}
-		p.mu.Lock()
-		p.lease = ""
-		p.mu.Unlock()
+		// A canceled or failed heartbeat does not prove expiry. Keep the
+		// lease for shutdown until Publish has installed its replacement.
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			p.logf("mcp registration keepalive failed, republishing: %v", err)
 		} else {
+			p.mu.Lock()
+			p.lease = ""
+			p.mu.Unlock()
 			p.logf("mcp registration lease expired, republishing")
 		}
 	}

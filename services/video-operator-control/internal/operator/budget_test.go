@@ -1,16 +1,25 @@
 package operator_test
 
 import (
+	"context"
 	"encoding/json"
+	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/operator"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/profiles"
 	"github.com/verdantflarehub/verdantflare-app-video/services/video-operator-control/internal/tela"
 )
+
+func (allowProject) VerifyBudgetAccess(context.Context, string, string, string, bool) error {
+	return nil
+}
 
 func TestOperatorQuoteParity(t *testing.T) {
 	inv := tela.Inventory{Version: "0.5.22", GPU: "test", Driver: "test", Models: map[string]tela.Model{}}
@@ -83,5 +92,67 @@ func TestOperatorQuoteParity(t *testing.T) {
 	}
 	if tested != len(cases) || tested == 0 {
 		t.Fatal(tested)
+	}
+}
+
+func TestBudgetAccessTransport(t *testing.T) {
+	stopped := true
+	s, j := newServer(profiles.MotionTransferProfile(), nil, &stopped)
+	args := map[string]any{"project_id": "prj", "source_artifact_id": "src", "character_image_artifact_id": "char"}
+	var calls atomic.Int32
+	var mode atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var in map[string]any
+		if r.Method != "POST" || r.URL.Path != "/internal/v1/project/budget_access" ||
+			r.Header.Get("X-Project-Id") != "prj" || r.Header.Get("X-User-Id") != "u1" || r.Header.Get("X-Organization-Id") != "org-1" ||
+			r.Header.Get("Authorization") != "Bearer test" || json.NewDecoder(r.Body).Decode(&in) != nil ||
+			in["project_id"] != "prj" {
+			t.Error("unexpected preflight")
+		}
+		write, ok := in["require_write"].(bool)
+		if ok != write || write != (mode.Load() == "write") || !write && len(in) != 1 || write && len(in) != 2 {
+			t.Error("wrong permission")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", r.Header.Get("X-Request-Id"))
+		basis := map[string]any{"count": 1, "operation": "open", "require_write": write}
+		switch mode.Load() {
+		case "deny":
+			w.WriteHeader(403)
+			return
+		case "redirect":
+			http.Redirect(w, r, "/internal/v1/project/open", 307)
+			return
+		case "missing":
+			delete(basis, "require_write")
+		case "mismatch":
+			basis["require_write"] = !write
+		case "wrong request":
+			w.Header().Set("X-Request-Id", "wrong")
+		}
+		json.NewEncoder(w).Encode(map[string]any{"tool": "project.open", "basis": basis, "status": "free", "items": []any{}, "reason": nil, "points": nil, "estimated_at": "2026-12-26T12:00:00Z"})
+	}))
+	defer server.Close()
+	s.ProjectACL = &operator.AppProjectVerifier{BaseURL: server.URL, ServiceToken: "test"}
+	for _, tc := range []struct {
+		name string
+		want int
+	}{
+		{"write", 200}, {"read", 200}, {"deny", 403}, {"redirect", 503}, {"missing", 503}, {"mismatch", 503}, {"wrong request", 503},
+	} {
+		mode.Store(tc.name)
+		tool := "h3motion.preflight"
+		if tc.name == "write" {
+			tool = "h3motion.transfer"
+		}
+		before := calls.Load()
+		w := do(s, "POST", "/mcp", mcpCall("h3motion.budget", map[string]any{"tool": tool, "arguments": args}), user)
+		if w.Code != tc.want || calls.Load() != before+1 {
+			t.Fatalf("%s status=%d calls=%d", tc.name, w.Code, calls.Load()-before)
+		}
+	}
+	if len(j.Snapshot()) != 0 || len(s.Ledger.List("org-1", "prj")) != 0 {
+		t.Fatal("quote changed execution state")
 	}
 }

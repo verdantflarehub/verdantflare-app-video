@@ -1,10 +1,98 @@
 package operator
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
 )
+
+// A quote must never fall back to VerifyProject: that opens the manifest.
+type budgetVerifier interface {
+	VerifyBudgetAccess(context.Context, string, string, string, bool) error
+}
+
+func (v *AppProjectVerifier) VerifyBudgetAccess(ctx context.Context, userID, orgID, projectID string, write bool) error {
+	unavailable := errors.New("PROJECT_UNAVAILABLE: project preflight failed")
+	if v == nil || v.BaseURL == "" || v.ServiceToken == "" {
+		return unavailable
+	}
+	// The Project wire omits false optional fields.
+	input := map[string]any{"project_id": projectID}
+	if write {
+		input["require_write"] = true
+	}
+	body, _ := json.Marshal(input)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, v.BaseURL+"/internal/v1/project/budget_access", bytes.NewReader(body))
+	if err != nil {
+		return unavailable
+	}
+	rid := newRequestUUIDv7()
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Authorization", "Bearer "+v.ServiceToken)
+	req.Header.Set("X-User-Id", userID)
+	req.Header.Set("X-Organization-Id", orgID)
+	req.Header.Set("X-Project-Id", projectID)
+	req.Header.Set("X-Request-Id", rid)
+	hc := http.Client{Timeout: 15 * time.Second}
+	if v.Client != nil {
+		hc = *v.Client
+	}
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := hc.Do(req)
+	if err != nil {
+		return unavailable
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == 401 || resp.StatusCode == 403 {
+		return errors.New("PERMISSION_DENIED: project access denied")
+	}
+	if resp.Header.Get("Content-Type") != "application/json" || resp.Header.Get("X-Request-Id") != rid {
+		return unavailable
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	if err != nil || len(data) > 4096 {
+		return unavailable
+	}
+	if resp.StatusCode != 200 {
+		var failure struct {
+			Code      string
+			RequestID string `json:"request_id"`
+		}
+		if json.Unmarshal(data, &failure) != nil || failure.RequestID != rid {
+			return unavailable
+		}
+		if resp.StatusCode == 404 && failure.Code == "NOT_FOUND" {
+			return errors.New("NOT_FOUND: project revision unavailable")
+		}
+		if resp.StatusCode == 409 && failure.Code == "CONTENT_NOT_READY" {
+			return errors.New("CONTENT_NOT_READY: project not ready")
+		}
+		return unavailable
+	}
+	var q struct {
+		Tool, Status string
+		At           time.Time `json:"estimated_at"`
+		Basis        struct {
+			Operation string
+			Count     int
+			Write     *bool `json:"require_write"`
+		}
+		Items          []json.RawMessage
+		Points, Reason json.RawMessage
+	}
+	if json.Unmarshal(data, &q) != nil || q.Tool != "project.open" || q.Status != "free" || q.At.IsZero() ||
+		q.Basis.Operation != "open" || q.Basis.Count != 1 || q.Basis.Write == nil || *q.Basis.Write != write ||
+		q.Items == nil || len(q.Items) != 0 || string(q.Points) != "null" || string(q.Reason) != "null" {
+		return unavailable
+	}
+	return nil
+}
 
 func (p Profile) BudgetTool() ToolSpec {
 	prefix, _, _ := strings.Cut(p.StatusTool, ".")
@@ -83,14 +171,20 @@ func (s *Server) quote(w http.ResponseWriter, r *http.Request, id any, p princip
 		writeMCPToolError(w, 403, id, "PERMISSION_DENIED", "project mismatch")
 		return
 	}
-	if s.ProjectACL == nil {
+	verifier, ok := s.ProjectACL.(budgetVerifier)
+	if !ok {
 		writeMCPToolError(w, 503, id, "PROJECT_UNAVAILABLE", "verifier unavailable")
 		return
 	}
-	if err := s.ProjectACL.VerifyProject(r.Context(), p.UserID, p.OrgID, project); err != nil {
-		status := 403
-		if errCode(err) == "PROJECT_UNAVAILABLE" || errCode(err) == "PROJECT_OPEN_FAILED" {
-			status = 503
+	if err := verifier.VerifyBudgetAccess(r.Context(), p.UserID, p.OrgID, project, !task && !spec.Preflight); err != nil {
+		status := 503
+		switch errCode(err) {
+		case "PERMISSION_DENIED":
+			status = 403
+		case "NOT_FOUND":
+			status = 404
+		case "CONTENT_NOT_READY":
+			status = 409
 		}
 		writeMCPToolError(w, status, id, errCode(err), "project unavailable")
 		return

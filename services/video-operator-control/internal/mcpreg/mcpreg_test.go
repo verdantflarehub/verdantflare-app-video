@@ -244,6 +244,24 @@ func TestPublishKeepAliveRepublishAndRevoke(t *testing.T) {
 	}
 }
 
+func TestCanceledHeartbeatRetainsLeaseForClose(t *testing.T) {
+	f := newFakeEtcd("", "")
+	p := newPublisher(t, f, "", "")
+	if err := p.Publish(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	key := "/verdantflare/mcp/services/video-lipsync"
+	lease := p.Lease()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := p.Tick(ctx); err == nil || p.Lease() != lease || lease == "" {
+		t.Fatal("lost lease during shutdown")
+	}
+	if err := p.Close(context.Background()); err != nil || f.get(key) != nil {
+		t.Fatal("registration survived shutdown", err)
+	}
+}
+
 func TestRunRevokesOnShutdownWithoutAuth(t *testing.T) {
 	f := newFakeEtcd("", "")
 	p := newPublisher(t, f, "", "")
