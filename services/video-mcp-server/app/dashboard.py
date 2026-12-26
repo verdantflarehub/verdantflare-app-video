@@ -1829,26 +1829,23 @@ class Dashboard:
                     raise ValueError("invalid_order_action")
                 value = await run_in_threadpool(order_action, adapter, record.video_task_id,
                                                 action.rsplit("/", 1)[1], body["operation_id"])
-            elif action.endswith("/content"):
+            elif action.endswith(("/content", "/receipt")):
+                from .native_orders import film_receipt
                 tasks_store, _, ratings_store = self._stores(request)
-                include_nsfw = include_nsfw_from_headers(request.headers)
                 record = tasks_store.get(request.path_params["task_id"])
-                if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
-                    return _error_response(request, "not_found", 404, code="NOT_FOUND")
-                self._authorize_record_for_caller(record, require_write=False)
-                if record.service not in {"higgsfield", "google-flow"}:
-                    return _error_response(request, "not_found", 404, code="NOT_FOUND")
-                path = await run_in_threadpool(self.member_adapter(record).content_path, record)
-                digest = (record.media or {}).get("sha256") or record.video_task_id
-                etag = f'"{digest}"'
-                cache_headers = {
-                    "Cache-Control": "private, max-age=2592000, immutable",
-                    "ETag": etag,
-                }
-                if _etag_matches(request.headers.get("if-none-match"), etag):
-                    return Response(status_code=304, headers=cache_headers)
-                return FileResponse(path, media_type="video/mp4", filename=record.video_task_id + ".mp4",
-                                    headers=cache_headers)
+                if (record.service not in {"higgsfield", "google-flow"} or
+                        (not include_nsfw_from_headers(request.headers) and
+                         tasks_store.is_record_nsfw(record, ratings_store))):
+                    raise TaskNotFound("order_not_found")
+                await run_in_threadpool(self._authorize_record_for_caller, record, require_write=False)
+                if action.endswith("/content"):
+                    return JSONResponse({"error": "artifact_id_required"}, status_code=410,
+                                        headers={"Cache-Control": "no-store"})
+                if record.status != "succeeded" or not (record.provider_state or {}).get("content_ref"):
+                    return JSONResponse({"error": "result_not_ready"}, status_code=409,
+                                        headers={"Cache-Control": "no-store"})
+                value = await run_in_threadpool(film_receipt, self.executor, record)
+                return JSONResponse(value, headers={"Cache-Control": "no-store"})
             elif request.method == "GET":
                 value = await run_in_threadpool(self.detail, request.path_params["task_id"], request)
             elif action == "/api/tasks/cleanup" and request.method == "POST":
@@ -2157,6 +2154,8 @@ class Dashboard:
                 *[Route(prefix + "/tasks/{task_id:str}/order/" + kind, self.endpoint,
                         methods=["GET" if kind == "original" else "POST"])
                   for prefix in ("/api", "/video/api") for kind in ("recover", "revalidate", "original", "correct", "read")],
+                Route("/api/tasks/{task_id:str}/receipt", self.endpoint),
+                Route("/video/api/tasks/{task_id:str}/receipt", self.endpoint),
                 Route("/api/tasks/{task_id:str}/content", self.endpoint),
                 Route("/video/api/tasks/{task_id:str}/content", self.endpoint),
                 Route("/api/tasks/{task_id:str}/result", self.endpoint, methods=["POST"]),

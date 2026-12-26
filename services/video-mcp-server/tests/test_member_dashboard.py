@@ -59,9 +59,15 @@ class MemberDashboardTest(unittest.TestCase):
                 artifact_id=fixed, **media, source=source(record)))
             verify.assert_called_once()
             self.assertEqual(self.http.get(url+'/content').status_code, 410)
+            with TestClient(Starlette(routes=self.member.dashboard.routes())) as admin:
+                for prefix in ('/api/tasks/', '/video/api/tasks/'):
+                    self.assertEqual(admin.get(prefix+task+'/receipt').json(), response.json())
+                    self.assertEqual(admin.get(prefix+task+'/content').status_code, 410)
+            self.assertEqual(verify.call_count, 3)
+            verify.reset_mock()
             self.deny_project = True
             self.assertEqual(self.http.get(url+'/receipt').status_code, 403)
-            verify.assert_called_once()
+            verify.assert_not_called()
 
     def test_retired_uploads_and_private_ids_do_not_create_tasks(self):
         for op in ("prepare","chunk","status","commit"):

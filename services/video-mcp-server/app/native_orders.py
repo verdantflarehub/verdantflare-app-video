@@ -177,3 +177,14 @@ def fixed_result(executor, record):
             public[key] = media[key]
     return dict(project_id=record.project_id, task_id=record.video_task_id, video_task_id=record.video_task_id,
                 status="succeeded", order_id=record.order_id, service=record.service, artifact_id=fixed, media=public)
+
+
+def film_receipt(executor, record):
+    from .artifact_output import source, validate_media
+    if record.service not in {'higgsfield', 'google-flow'}:
+        raise ValueError('unsupported_channel')
+    validate_media(record.media)
+    result = fixed_result(executor, record)
+    return dict(task_id=record.video_task_id, project_id=record.project_id,
+                artifact_id=result['artifact_id'], source=source(record),
+                sha256=record.media['sha256'], size=record.media['size'])

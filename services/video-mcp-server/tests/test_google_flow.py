@@ -69,6 +69,9 @@ class GoogleFlowTests(unittest.TestCase):
                                              "task_id":str(uuid.UUID(self.call)),"project_id":self.project})
             self.source = data["source"]
             phase, result = "prepare", {"upload_id":self.upload}
+        elif path == "/v2/artifacts/" + self.receipt["version_id"]:
+            return httpx.Response(200, json=self.receipt | dict(source=self.source, organization_id=self.org,
+                created_by=self.user, mime="video/mp4", sha256=self.digest, size=len(self.media)))
         elif path.endswith(self.upload):
             return httpx.Response(200,json={"state":"committed" if self.committed else "prepared"})
         elif req.method=="PUT":
@@ -212,6 +215,16 @@ class GoogleFlowTests(unittest.TestCase):
         self.assertEqual(result["delivery"], "validated")
         ready=self.exe.tasks.get(rec.video_task_id)
         self.assertEqual(ready.status,"succeeded")
+        from app.native_orders import film_receipt
+        with patch("app.providers.membership.httpx.Client",
+                   side_effect=lambda **kw:self.client_type(transport=self.transport,**kw)):
+            film = film_receipt(self.exe, ready)
+            self.assertEqual(film, dict(task_id=rec.video_task_id, project_id=self.project,
+                artifact_id="vfa1_"+self.receipt["version_id"], source=self.source,
+                sha256=self.digest, size=len(self.media)))
+            self.denied = True
+            with self.assertRaises(PermissionError):
+                film_receipt(self.exe, ready)
         self.assertEqual(self.posts,1)
         self.assertEqual(self.reads,1)
         self.assertEqual(set(self.prepares),{partial.provider_state["artifact_write_id"]})

@@ -213,15 +213,10 @@ class MemberDashboard:
             if parts[2] == 'content':
                 raise MemberError('artifact_id_required', 410)
             if parts[2] == 'receipt':
-                from .artifact_output import source, validate_media
-                from .native_orders import fixed_result
+                from .native_orders import film_receipt
                 if record.status != 'succeeded' or not (record.provider_state or {}).get('content_ref'):
                     raise MemberError('result_not_ready')
-                validate_media(record.media)
-                result = fixed_result(self.executor, record)
-                return dict(task_id=record.video_task_id, project_id=record.project_id,
-                            artifact_id=result['artifact_id'], source=source(record),
-                            sha256=record.media['sha256'], size=record.media['size'])
+                return film_receipt(self.executor, record)
             if parts[2] == 'thumbnail':
                 return self.dashboard.thumbnail(record.video_task_id, request)
             if parts[2] == 'result':
