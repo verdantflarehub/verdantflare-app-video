@@ -179,7 +179,17 @@ def fixed_result(executor, record):
                 status="succeeded", order_id=record.order_id, service=record.service, artifact_id=fixed, media=public)
 
 
+def station_shot(record):
+    state = record.provider_state or {}
+    if record.service == "jimeng":
+        return state.get("archive_on_result") is True
+    return (record.video_task_id.startswith("vec-") and
+            bool(state.get("archive_requested") or state.get("archive_on_result") or state.get("fixed_media_id")))
+
+
 def uses_order_film(record):
+    if station_shot(record):
+        return True
     if record.service in {"higgsfield", "google-flow"}:
         return True
     # Never substitute a generation original for the final postprocessed film.
@@ -195,6 +205,9 @@ def private_order_output(record, artifact_id):
 
 def film_receipt(executor, record):
     from .artifact_output import source, validate_media
+    if station_shot(record):
+        from .film_archive import dashboard_shot
+        return dashboard_shot(executor, record)
     if not uses_order_film(record):
         raise ValueError('unsupported_channel')
     validate_media(record.media)

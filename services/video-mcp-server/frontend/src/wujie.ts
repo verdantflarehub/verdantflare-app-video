@@ -308,7 +308,7 @@ export async function readOrderFilm(task: {
   const { appSDK, isWujie } = getWujieHost()
   const { video_task_id, project_id, artifact_id } = task
   const { sha256, size } = task.media ?? {}
-  if (!isWujie || !appSDK?.capabilities?.call || !/^video_task_[a-f0-9]{32}$/.test(video_task_id)
+  if (!isWujie || !appSDK?.capabilities?.call || !/^video_task_[a-f0-9]{32}$/.test(video_task_id) && (role || !/^vec-[0-9]{14}-[0-9]{4,}$/.test(video_task_id))
       || !artifact_id || !/^vfa1_[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(artifact_id)
       || !project_id || !sha256 || !/^[a-f0-9]{64}$/.test(sha256)
       || !size || !Number.isSafeInteger(size) || size < 1 || size > 1 << 30) throw Error('成片读取权限或版本信息不完整')

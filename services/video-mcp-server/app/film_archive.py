@@ -259,7 +259,30 @@ def _validate_jimeng(record):
         raise ValueError("film_result_mismatch")
 
 
-def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="generation", authority=None):
+class ShotPending(ValueError):
+    """Only the archive workflow may create the missing receipt."""
+
+
+def dashboard_shot(executor, record):
+    from .native_orders import station_shot
+    if not station_shot(record):
+        raise ValueError("unsupported_shot")
+    state = record.provider_state or {}
+    jimeng = record.service == "jimeng"
+    if jimeng:
+        _validate_jimeng(record)
+    elif not state.get("archive_on_result") or state.get("archive_pending"):
+        raise ShotPending("result_not_ready")
+    # The dashboard checked visibility and ratings on this exact record.
+    task = record.video_task_id
+    result = _shot_result(executor, task, record, lambda _: False, jimeng=jimeng, read_only=True,
+                          stage=state.get("archive_stage") or "generation")
+    return dict(task_id=task, project_id=record.project_id, artifact_id=result["artifact_id"],
+                source=dict(kind="task_output", service_id="video", project_id=record.project_id, run_id=task),
+                sha256=result["media"]["sha256"], size=result["media"]["size"])
+
+
+def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="generation", authority=None, read_only=False):
     from .delivery import authorize
     from .imports import SHA256
 
@@ -308,6 +331,8 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="gen
     else:
         row = h3_receipt(store, *key)
         if row is None:
+            if read_only:
+                raise ShotPending("result_not_ready")
             if (not (record.provider_state or {}).get("archive_on_result")
                     or owner.get("user_id") != actor["user_id"]):
                 raise ValueError("result_not_ready")

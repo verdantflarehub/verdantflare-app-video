@@ -142,6 +142,7 @@ def _project(t, org, user, project, task_id, *, links=None, processing=False):
     return TaskRecord(
         video_task_id=tid, runtime_task_id=tid, project_id=pid, service=route, runtime_route=route,
         provider_state={"archive_on_result": bool(stage), "archive_stage": stage,
+                        "archive_requested": t.get("archiveOnResult") is True,
                         "archive_pending": t.get("archivePending") is True, "fixed_media_id": t.get("fixedMediaId"),
                         "postprocessed": bool(params.get("postprocess")) or
                         "regenerate_2k" in stages or "postprocess_rife" in stages},

@@ -138,6 +138,46 @@ def test_result_resumes_original_and_rechecks_scope(tmp_path, monkeypatch, chann
                 old, stages[key] = stages[key], bad
                 assert read().is_error
                 stages[key] = old
+    from app.dashboard import Dashboard
+    from app.delivery import CALLER
+    from app.tasks import TaskStore
+    from starlette.applications import Starlette
+    from starlette.testclient import TestClient
+    monkeypatch.setattr("app.image_source._client", lambda: httpx.Client(transport=httpx.MockTransport(station)))
+
+    def dashboard_read(pending):
+        executor = SimpleNamespace(client=None, higgsfield=None, runtime_version="test", artifacts=server.executor.artifacts,
+                                   tasks=server.executor.tasks or TaskStore(tmp_path))
+        dashboard = Dashboard(executor)
+        token = CALLER.set(actor)
+        try:
+            with TestClient(Starlette(routes=dashboard.routes())) as client:
+                url = "/api/tasks/" + task
+                detail = client.get(url)
+                assert detail.status_code == 200, detail.text
+                assert asset.artifact_id not in detail.text
+                assert client.get(url+"/video-chunk/0").status_code == 410
+                receipt = client.get(url+"/receipt")
+                if pending:
+                    assert detail.json()["archive_pending"] and not detail.json()["artifact_id"]
+                    assert receipt.status_code == 409
+                else:
+                    assert detail.json()["artifact_id"] == fixed and detail.json()["order_film"]
+                    assert detail.json()["media"]["size"] == len(raw)
+                    assert receipt.json()["artifact_id"] == fixed and receipt.json()["source"]["run_id"] == task
+                    thumb = client.get(url+"/thumbnail")
+                    assert thumb.status_code == 200 and thumb.content.startswith(b"\xff\xd8")
+                    assert "no-store" in thumb.headers["cache-control"]
+                    from app.content_rating import ContentRatingStore
+                    ratings = ContentRatingStore(executor.tasks.db_path, domain="video")
+                    ratings.mark_rating(version_id=ref["version_id"], project_id=project, actor_user_id=user)
+                    for suffix in ("","/receipt","/thumbnail"):
+                        assert client.get(url+suffix).status_code == 404
+        finally:
+            CALLER.reset(token)
+
+    dashboard_read(True)
+    assert not writes
     automatic = channel.startswith("auto-")
     if automatic:
         secret = "h"*48
@@ -182,6 +222,10 @@ def test_result_resumes_original_and_rechecks_scope(tmp_path, monkeypatch, chann
     assert json.loads(result.content[0].text) == out
     assert asset.artifact_id not in str(out) and "download_path" not in out
     assert read().structured_content == out
+    prior = len(resolutions)
+    dashboard_read(False)
+    assert len(resolutions) == prior+7
+    assert len(gets) == 2
     if regen or rife:
         stages[final+"_input_sha256"] = "d"*64
         assert read().is_error
@@ -195,6 +239,6 @@ def test_result_resumes_original_and_rechecks_scope(tmp_path, monkeypatch, chann
     version["source"]["project_id"] = uuid7()
     assert read().is_error
     assert len(writes) == 2 and writes[0] == writes[1]
-    assert len(puts) == len(gets) == 1 and len(resolutions) == (6 if automatic else 5)
+    assert len(puts) == 1 and len(gets) == 2 and len(resolutions) == (13 if automatic else 12)
     if jimeng:
         assert len(downloads) == 1

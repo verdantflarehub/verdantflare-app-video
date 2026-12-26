@@ -69,6 +69,27 @@ def shared(tmp_path, monkeypatch):
         CALLER.reset(token)
 
 
+def test_marked_shot_cannot_use_native_url_or_chunks(shared, monkeypatch):
+    from starlette.routing import Route
+    s = shared
+    monkeypatch.setattr(server, "_active_artifacts", lambda: s.executor.artifacts)
+    app = Starlette(routes=[*s.api.routes(), Route("/artifacts/{artifact_id}/content", server.artifact_content)])
+    app.add_middleware(server.BearerAuthMiddleware)
+    headers = {"Authorization":"Bearer unit", "X-Organization-Id":s.actor["organization_id"],
+               "X-User-Id":s.actor["user_id"]}
+    path = f"/artifacts/{s.asset.artifact_id}/content"
+    with TestClient(app, headers=headers) as client:
+        assert client.get(path).content == b"original"
+        s.row.update(archiveOnResult=True, source="mcp", archivePending=True)
+        urls = (path, f"/api/tasks/{s.task}/video-chunk/0", f"/api/artifacts/{s.asset.artifact_id}/chunk/0")
+        for url in urls:
+            assert client.get(url).status_code == 410
+        assert client.get(f"/api/tasks/{s.task}/receipt").status_code == 409
+        s.head["manifest"]["run_refs"].clear()
+        for url in urls:
+            assert client.get(url).status_code == 404
+
+
 def test_read_original_and_recheck_each_chunk(shared):
     s = shared
     record = s.get()

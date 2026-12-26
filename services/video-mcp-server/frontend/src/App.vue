@@ -589,7 +589,7 @@ async function loadTaskDetailMedia(task: Task, rev: number) {
         : finalArtId && task.service !== 'tela'
         ? await fetchChunkedMediaBlob('artifact', finalArtId, token.value, base, task.artifact?.media_type || 'video/mp4')
         : await fetchChunkedMediaBlob('task', task.video_task_id, token.value, base, 'video/mp4')
-      if (operatorTask(task.video_task_id)) {
+      if (operatorTask(task.video_task_id) && !usesOrderFilm(task)) {
         await verifySource(blob, task.artifact?.sha256, task.artifact?.size ?? task.artifact?.size_bytes)
       }
       if (rev !== detailRevision) return

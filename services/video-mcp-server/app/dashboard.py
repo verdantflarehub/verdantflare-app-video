@@ -35,7 +35,9 @@ from .tasks import TaskConflict, TaskNotFound, TaskRecord, TaskStore, is_generat
 from .collection import public_collection
 from . import __version__, h3_history, tela_history, titles
 from .project_labels import project_options
-from .native_orders import NATIVE_CHANNELS, check_actor, order_adapter, private_order_output, uses_order_film
+from .native_orders import (NATIVE_CHANNELS, check_actor, film_receipt, order_adapter,
+                            private_order_output, station_shot, uses_order_film)
+from .film_archive import ShotPending
 
 _PACKAGE_FRONTEND = Path(__file__).parent.parent / "frontend"
 _WORKSPACE_FRONTEND = Path.cwd() / "services" / "video-mcp-server" / "frontend"
@@ -709,7 +711,7 @@ class Dashboard:
         if record.service in {"higgsfield", "google-flow"}:
             self.member_adapter(record).authorize_record(record)
             return
-        if uses_order_film(record):
+        if uses_order_film(record) and not record.video_task_id.startswith("vec-"):
             check_actor(self.executor, record, write=require_write)
             if record.service == "fal":
                 self.executor.fal.authorize_record(record)
@@ -764,7 +766,7 @@ class Dashboard:
                 key = (record.service, record.project_id, org_id)
                 auth_groups.setdefault(key, record)
                 record_keys.append((record, key))
-            elif uses_order_film(record):
+            elif uses_order_film(record) and not record.video_task_id.startswith("vec-"):
                 owner = record.authority or {}
                 if not caller_user or caller_user != owner.get("user_id") or caller_org != owner.get("organization_id"):
                     continue
@@ -1238,6 +1240,14 @@ class Dashboard:
         )
         return payload
 
+    def _checked_film(self, record, ratings, include_nsfw):
+        receipt = film_receipt(self.executor, record)
+        fixed = receipt["artifact_id"]
+        # A cold operator record may have only a native name until resolution.
+        if not include_nsfw and (ratings.is_nsfw(fixed) or ratings.is_nsfw(fixed[5:])):
+            raise TaskNotFound("not_found")
+        return receipt
+
     def detail(self, task_id, request=None):
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers) if request is not None else False
@@ -1290,10 +1300,14 @@ class Dashboard:
                 except (ArtifactError, ValueError):
                     value["references"].append({"kind": kind, "purpose": purpose, "unavailable": True})
         if uses_order_film(record) and record.status == "succeeded":
-            from .native_orders import film_receipt
-            film = film_receipt(self.executor, record)
-            value.update(artifact_id=film["artifact_id"], runtime_route=record.service,
-                         quoted_credits=(record.provider_state or {}).get("quoted_credits"))
+            try:
+                film = self._checked_film(record, ratings_store, include_nsfw)
+            except ShotPending:
+                value.update(order_film=False, archive_pending=True)
+            else:
+                value.update(artifact_id=film["artifact_id"], runtime_route=record.service,
+                             media=dict(record.media or {}, size=film["size"], sha256=film["sha256"]),
+                             quoted_credits=(record.provider_state or {}).get("quoted_credits"))
         artifact_id = (record.delivery or {}).get("final_artifact_id") or record.artifact_id
         if artifact_id and not uses_order_film(record):
             value["artifact"] = artifacts_store.get(artifact_id, record.project_id).model_dump()
@@ -1329,8 +1343,11 @@ class Dashboard:
                 )
             try:
                 from .artifact_output import validate_media
-                validate_media(record.media)
-                order_adapter(self.executor, record).verified_version(record)
+                if station_shot(record):
+                    shot = self._checked_film(record, ratings_store, include_nsfw)
+                else:
+                    validate_media(record.media)
+                    order_adapter(self.executor, record).verified_version(record)
             except (ArtifactNotFound, FileNotFoundError):
                 return None, "", {}, _error_response(
                     request, "preview_unavailable", 404, code="PREVIEW_UNAVAILABLE", always_include_code=always_include_code
@@ -1382,7 +1399,15 @@ class Dashboard:
                 temp_path = None
                 try:
                     with self._ffmpeg_sem, ExitStack() as stack:
-                        if native:
+                        if native and station_shot(record):
+                            from .order_delivery import _fetch_original
+                            directory_name = stack.enter_context(tempfile.TemporaryDirectory(dir=directory))
+                            source_path = Path(directory_name) / "verified.mp4"
+                            sized = record.model_copy(update={"media": dict(record.media, size=shot["size"])})
+                            _fetch_original(sized, shot["artifact_id"], source_path, CALLER.get())
+                            if self._checked_film(record, ratings_store, include_nsfw) != shot:
+                                raise PermissionError("version_changed")
+                        elif native:
                             from .order_delivery import verified_input
                             source_path = stack.enter_context(verified_input(order_adapter(self.executor, record), record, original=False))
                         with tempfile.NamedTemporaryFile(suffix=".jpg", dir=directory, delete=False) as temporary:
@@ -1879,21 +1904,25 @@ class Dashboard:
                                                 action.rsplit("/", 1)[1], body["operation_id"])
                 value = dashboard_order(value)
             elif action.endswith(("/content", "/receipt")):
-                from .native_orders import film_receipt
                 tasks_store, _, ratings_store = self._stores(request)
-                record = tasks_store.get(request.path_params["task_id"])
+                record = await run_in_threadpool(tela_history.get, tasks_store, request.path_params["task_id"],
+                                                 read_client=self.executor.client)
+                include_nsfw = include_nsfw_from_headers(request.headers)
                 if (not uses_order_film(record) or
-                        (not include_nsfw_from_headers(request.headers) and
+                        (not include_nsfw and
                          tasks_store.is_record_nsfw(record, ratings_store))):
                     raise TaskNotFound("order_not_found")
                 await run_in_threadpool(self._authorize_record_for_caller, record, require_write=False)
                 if action.endswith("/content"):
                     return JSONResponse({"error": "artifact_id_required"}, status_code=410,
                                         headers={"Cache-Control": "no-store"})
-                if record.status != "succeeded" or not (record.provider_state or {}).get("content_ref"):
+                try:
+                    if record.status != "succeeded" or (not station_shot(record) and not (record.provider_state or {}).get("content_ref")):
+                        raise ShotPending("result_not_ready")
+                    value = await run_in_threadpool(self._checked_film, record, ratings_store, include_nsfw)
+                except ShotPending:
                     return JSONResponse({"error": "result_not_ready"}, status_code=409,
                                         headers={"Cache-Control": "no-store"})
-                value = await run_in_threadpool(film_receipt, self.executor, record)
                 return JSONResponse(value, headers={"Cache-Control": "no-store"})
             elif request.method == "GET":
                 value = await run_in_threadpool(self.detail, request.path_params["task_id"], request)
