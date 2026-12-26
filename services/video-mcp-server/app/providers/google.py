@@ -19,6 +19,7 @@ from PIL import Image, ImageOps
 from ..generation_orders import matches_native
 from ..native_orders import finish_download, has_download, transfer
 from ..artifacts import ArtifactNotFound
+from ..execution_fields import reject_pending, submitted
 from ..channel_errors import ChannelError, check_response, channel_error
 from ..tasks import TaskConflict
 
@@ -284,8 +285,9 @@ class GoogleVideoAdapter:
         }
 
     def submit(self, rec):
-        if (rec.provider_state or {}).get("budget_limit") is not None:
-            return self.error(rec, "unsupported_parameter", terminal=True)
+        rejected = reject_pending(self.executor.tasks, rec)
+        if rejected is not None:
+            return rejected
         p = rec.request
         if not self.enabled:
             return rec
@@ -353,7 +355,7 @@ class GoogleVideoAdapter:
                 return self.error(rec, "observation_window_exceeded", terminal=True)
             if time.time() < state.get("next_poll_at", 0):
                 return rec
-            if rec.runtime_stage == "prepared":
+            if rec.runtime_stage == "prepared" and not submitted(rec):
                 try:
                     return self.submit(rec)
                 except (OSError, ValueError):

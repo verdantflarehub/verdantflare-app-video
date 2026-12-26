@@ -23,6 +23,7 @@ from PIL import Image, ImageOps
 from ..generation_orders import matches_native
 from ..native_orders import finish_download, has_download, transfer
 from ..tasks import TaskConflict
+from ..execution_fields import reject_pending, submitted
 from ..channel_errors import ChannelError, check_response, channel_error
 from ..artifacts import ArtifactNotFound
 
@@ -226,8 +227,9 @@ class GrokVideoAdapter:
                 "X-Organization-Id": str(org), "X-Caller-Id": "video-mcp"}
 
     def submit(self, rec):
-        if (rec.provider_state or {}).get("budget_limit") is not None:
-            raise ValueError("unsupported_parameter")
+        rejected = reject_pending(self.executor.tasks, rec)
+        if rejected is not None:
+            return rejected
         p = rec.request
         if not self.enabled:
             return rec  # Disabling the channel stops undispatched work only.
@@ -311,7 +313,7 @@ class GrokVideoAdapter:
                 return self.error(rec, "observation_window_exceeded", terminal=True)
             if time.time() < state.get("next_poll_at", 0):
                 return rec
-            if rec.runtime_stage == "prepared":
+            if rec.runtime_stage == "prepared" and not submitted(rec):
                 try:
                     return self.submit(rec)
                 except (OSError, ValueError):

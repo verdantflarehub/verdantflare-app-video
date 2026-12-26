@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ..execution_fields import reject_pending, submitted
 from ..channel_errors import ChannelError, channel_error
 from ..tasks import TaskConflict
 from .membership import MembershipAccess
@@ -272,9 +273,10 @@ class GoogleFlowAdapter(MembershipAccess):
                     raise ValueError("binding_changed")
                 actor = self.authorize(record.project_id, record.authority)
                 headers = self.headers(record.project_id,actor)
-                if not (record.provider_state or {}).get("submission_intent"):
-                    if record.request.get("budget_limit") is not None:
-                        raise ValueError("unsupported_parameter")
+                if not submitted(record):
+                    rejected = reject_pending(tasks, record)
+                    if rejected is not None:
+                        return rejected
                     self.check(record.request,actor)
                     for ref, expected in zip(record.request["references"]["images"],record.request["sources"],strict=True):
                         path, info = self.reference_source(record.project_id, ref["artifact_id"],"image")

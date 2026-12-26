@@ -16,6 +16,7 @@ import httpx
 from .membership import MembershipAccess
 from ..tasks import TaskConflict
 from ..media_validation import validate_reference_media
+from ..execution_fields import reject_pending, submitted
 from ..channel_errors import ChannelError, check_response, channel_error
 
 HAPPY_WAN_LIMITS = {"images": 50, "videos": 10, "audios": 10}
@@ -310,7 +311,10 @@ class HiggsfieldAdapter(MembershipAccess):
             return record
         try:
             self.authorize(record.project_id, record.authority)
-            if record.runtime_stage == "prepared":
+            if record.runtime_stage == "prepared" and not submitted(record):
+                rejected = reject_pending(self.executor.tasks, record)
+                if rejected is not None:
+                    return rejected
                 if not self.enabled:
                     return record
                 payload = self.payload(record)

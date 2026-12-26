@@ -1,0 +1,33 @@
+"""Compatibility with pre-migration Video orders. Never send old limits."""
+
+LIMITS = ("budget_limit", "budget_unit", "price_ceiling", "budget_per_call", "total_budget",
+          "points", "platform_points")
+UPGRADE = "Update the client and use video.budget."
+
+
+def submitted(record):
+    return bool(record.runtime_task_id or record.dispatched_at or
+                record.runtime_stage in {"submitting", "submission_unknown", "remote_pending", "collecting"} or
+                (record.provider_state or {}).get("submission_intent"))
+
+
+def reject_pending(tasks, record):
+    """Only finalize a known unsent order. Never overwrite a concurrent receipt."""
+    state = record.provider_state or {}
+    for field in LIMITS:
+        if field in state or field in record.request:
+            # Old Flow stored a null placeholder even when no limit was given.
+            if (record.service == "google-flow" and field == "budget_limit" and
+                    field not in state and record.request[field] is None):
+                continue
+            with tasks.task_lock(record.video_task_id, purpose="write"):
+                current = tasks.get(record.video_task_id)
+                if (current.status != "queued" or submitted(current)
+                        or current.runtime_stage != record.runtime_stage
+                        or current.input_digest != record.input_digest):
+                    return current
+                return tasks.update(current, status="failed", runtime_stage="failed", error={
+                    "code": "unsupported_parameter", "field": field, "message": UPGRADE,
+                    "source": current.service, "accepted": False, "retryable": False,
+                })
+    return None

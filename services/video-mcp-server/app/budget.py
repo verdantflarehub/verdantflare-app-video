@@ -7,10 +7,9 @@ import httpx
 from jsonschema import Draft202012Validator
 
 from .channel_errors import ChannelError
+from .execution_fields import LIMITS as LIMITS
 
 
-LIMITS = ("budget_limit", "budget_unit", "price_ceiling", "budget_per_call", "total_budget",
-          "points", "platform_points")
 SCHEMA = {
     "name": "video.budget",
     "description": "Estimate native costs without uploading media, reserving funds or starting a job.",
