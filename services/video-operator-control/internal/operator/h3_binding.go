@@ -139,7 +139,7 @@ func (s *Server) resolveH3Inputs(ctx context.Context, p principal, project, tool
 	if err != nil || len(body) > 128<<10 {
 		return nil, 400, invalidH3Input
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://video-mcp-server:8000/internal/h3/bind", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h3BridgeURL+"/internal/h3/bind", bytes.NewReader(body))
 	if err != nil {
 		return nil, 503, unavailable
 	}

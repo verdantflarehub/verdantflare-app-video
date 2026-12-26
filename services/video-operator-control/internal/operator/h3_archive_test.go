@@ -65,7 +65,7 @@ func TestH3ArchiveOnlyConfirmsMatchingPendingTask(t *testing.T) {
 	server.VideoTransport = archiveTransport(func(r *http.Request) (*http.Response, error) {
 		calls++
 		var body map[string]string
-		if r.URL.Path != "/internal/h3/archive" || r.Header.Get("Authorization") != "Bearer "+token ||
+		if r.URL.Host != "video-mcp-server:8001" || r.URL.Path != "/internal/h3/archive" || r.Header.Get("Authorization") != "Bearer "+token ||
 			r.Header.Get("X-User-Id") != "owner" || r.Header.Get("X-Organization-Id") != "org" ||
 			json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 3 || body["task_id"] != job.TaskID ||
 			body["project_id"] != "p" || body["sha256"] != digest {

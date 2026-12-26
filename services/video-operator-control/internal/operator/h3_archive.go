@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+const h3BridgeURL = "http://video-mcp-server:8001"
+
 func (t Task) addArchiveReceipt(out map[string]any) {
 	out["status"] = "unavailable"
 	if t.Hidden || t.Source != "mcp" || !t.ArchiveOnResult || t.Status != "succeeded" || t.Stage != "completed" || t.OutputArtifact == "" {
@@ -159,7 +161,11 @@ func (s *Server) archiveH3(ctx context.Context, t Task, token string) bool {
 		payload["comparison_sha256"], _ = t.StageOutputs["comparison_sha256"].(string)
 	}
 	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://video-mcp-server:8000"+path, bytes.NewReader(body))
+	base := h3BridgeURL
+	if path != "/internal/h3/archive" {
+		base = "http://video-mcp-server:8000"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(body))
 	if err != nil {
 		return false
 	}

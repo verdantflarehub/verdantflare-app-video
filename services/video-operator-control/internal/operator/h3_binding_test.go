@@ -96,7 +96,7 @@ func TestDirectH3FixedInputs(t *testing.T) {
 			mode := ""
 			s.VideoTransport = bindTransport(func(req *http.Request) (*http.Response, error) {
 				calls++
-				if req.URL.Path != "/internal/h3/bind" || req.Header.Get("Authorization") != "Bearer "+token || req.Header.Get("X-User-Id") != "u1" || req.Header.Get("X-Organization-Id") != "org-1" {
+				if req.URL.Host != "video-mcp-server:8001" || req.URL.Path != "/internal/h3/bind" || req.Header.Get("Authorization") != "Bearer "+token || req.Header.Get("X-User-Id") != "u1" || req.Header.Get("X-Organization-Id") != "org-1" {
 					t.Fatal("binding scope")
 				}
 				var body map[string]any
