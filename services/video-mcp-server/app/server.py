@@ -124,6 +124,29 @@ class VideoServer(MCPServer):
                 reply = _result({"error": {"code": code}})
                 reply.is_error = True
                 return reply
+        if (name == "video.preflight" and isinstance(arguments, dict)
+                and (arguments.get("source_artifact_id") is not None or arguments.get("route") == "regenerate_2k")
+                and not any(arguments.get(k) in ("motion_transfer", "character_swap", "lipsync")
+                            for k in ("route", "mode", "operation"))
+                and arguments.get("model") != "latentsync-1.6"
+                and arguments.get("audio_artifact_id") is None and arguments.get("character_image_artifact_id") is None):
+            try:
+                fixed = arguments.get("source_artifact_id")
+                if arguments.get("references"):
+                    raise ValueError("invalid_reference")
+                native = await asyncio.to_thread(_processing_source, arguments.get("project_id"), fixed)
+                reply = await super().call_tool(name, dict(arguments, source_artifact_id=native), context)
+                data = reply.structured_content or {}
+                if reply.is_error or data.get("source_artifact_id") != native:
+                    raise ValueError("processing_unavailable")
+                fields = ("status", "gpu_verified", "source_media", "resolved_output", "delivery_output",
+                          "postprocess", "prompt", "profile", "grid_mode", "seed")
+                return _result(dict({k: data[k] for k in fields if k in data}, source_artifact_id=fixed))
+            except (ValueError, KeyError, RuntimeError, OSError, httpx.HTTPError, ArtifactError):
+                reply = _result({"error": {"code": "processing_unavailable"}})
+                reply.is_error = True
+                return reply
+        from . import reference_inputs
         from .frame_inputs import TOOLS, bind_pair, frame_pair, h3_start
         if name in {"video.status", "video.list", "video.cancel"}:
             reply = await super().call_tool(name, arguments, context)
@@ -142,7 +165,20 @@ class VideoServer(MCPServer):
             reply.is_error = True
             return reply
         if not frames:
-            return await super().call_tool(name, arguments, context)
+            if not reference_inputs.applies(executor, arguments):
+                return await super().call_tool(name, arguments, context)
+            try:
+                bound, expected = await asyncio.to_thread(reference_inputs.bind, executor, authorize, arguments)
+                reply = await super().call_tool(name, bound, context)
+                if reply.is_error:
+                    raise ValueError("reference_unavailable")
+                return _result(reference_inputs.project_reply(reply.structured_content or {}, expected,
+                                                              name == "video.preflight"))
+            except (ValueError, KeyError, PermissionError, ArtifactError, httpx.HTTPError, OSError) as exc:
+                public = {"invalid_reference", "reference_mapping_mismatch"}
+                reply = _result({"error": {"code": str(exc) if str(exc) in public else "reference_unavailable"}})
+                reply.is_error = True
+                return reply
         reply = await super().call_tool(name, bound, context)
         payload = reply.structured_content or {}
         if reply.is_error:
@@ -1074,16 +1110,23 @@ def video_tela_render(project_id: str, arguments: dict, idempotency_key: str,
     return _result(result)
 
 
+def _processing_source(project, fixed):
+    from .tela_inputs import resolve
+    actor = authorize(executor.client, require_project_id(project))
+    native = resolve(executor.artifacts, actor, project, {"source": fixed})["source"]
+    if authorize(executor.client, project) != actor:
+        raise PermissionError("project access denied")
+    return native
+
+
 def _operator_alias(alias: str, service: str, project_id: str, idempotency_key: str | None, arguments: dict) -> dict | None:
     """Forward a migrated tool to its operator app when that operator is configured."""
     owner = operator_forward.OPERATOR_FOR_SERVICE.get(service)
     if not owner or not operator_forward.operator_url(owner):
         return None
     if alias in _PROCESSING and str(arguments.get("source_artifact_id", "")).startswith("vfa1_"):
-        from .tela_inputs import resolve
-        actor = authorize(executor.client, require_project_id(project_id))
         fixed = arguments["source_artifact_id"]
-        native = resolve(executor.artifacts, actor, project_id, {"source": fixed})["source"]
+        native = _processing_source(project_id, fixed)
         arguments = dict(arguments, source_artifact_id=native, fixed_source_id=fixed)
     return operator_forward.forward(alias, arguments, project_id=project_id, idempotency_key=idempotency_key)
 

@@ -137,6 +137,91 @@ class ImageImportTest(unittest.TestCase):
         self.assertEqual(bind()["artifact"], first["artifact"])
         self.assertEqual(self.calls.count("content"), 1)
 
+    def test_h3_reference_receipt_must_match_bound_role_tag_and_identity(self):
+        from app.reference_inputs import project_reply
+        public = dict(artifact_id="vfa1_" + REF["version_id"], purpose="voice", role="audios", tag="<Audio 2>")
+        expected = [("art_local", public)]
+        row = dict(public, artifact_id="art_local")
+        for key, value in (("artifact_id", "art_other"), ("purpose", "music"),
+                           ("role", "video_soundtrack"), ("tag", "<Audio 1>")):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "reference_mapping_mismatch"):
+                project_reply(dict(reference_mapping=[{**row, key: value}]), expected, False)
+        with self.assertRaisesRegex(ValueError, "reference_mapping_mismatch"):
+            project_reply({}, expected, True)
+        payload = dict(reference_mapping=[dict(row, path="private")], input_digest="private")
+        self.assertEqual(project_reply(payload, expected, False), dict(reference_mapping=[public]))
+
+    def test_h3_mixed_fixed_references(self):
+        import asyncio
+        import subprocess
+        video, sound = self.root / "test.mp4", self.root / "test.wav"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=blue:s=320x240:r=24",
+                        "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "3", "-c:v", "libx264",
+                        "-c:a", "aac", str(video), "-t", "3", "-vn", "-c:a", "pcm_s16le", str(sound)], check=True)
+        assets = {}
+        refs = {}
+        for index, (kind, mime, raw) in enumerate([("images", "image/png", self.raw),
+                                                   ("videos", "video/mp4", video.read_bytes()),
+                                                   ("audios", "audio/wav", sound.read_bytes())]):
+            version = REF["version_id"][:-1] + str(6 + index)
+            fixed = "vfa1_" + version
+            assets[fixed] = (dict(self.version, version_id=version, mime=mime, size=len(raw),
+                                  sha256=hashlib.sha256(raw).hexdigest()), raw)
+            refs[kind] = [dict(artifact_id=fixed, purpose="reference")]
+        refs["images"].append(dict(refs["images"][0], purpose="identity"))
+        reads, seen = [], []
+
+        def station(request):
+            self.assertEqual(request.headers["x-project-id"], PROJECT)
+            if request.method == "POST":
+                key = json.loads(request.content)["artifact_id"]
+                return httpx.Response(200, json=assets[key][0])
+            key = request.url.path.split("/")[-2]
+            reads.append(key)
+            return httpx.Response(200, content=assets[key][1])
+
+        def forward(alias, payload, **kwargs):
+            seen.append(payload["references"])
+            return dict(status="queued", task_id="task", private=payload)
+
+        self.station = station
+        args = dict(project_id=PROJECT, model="minimax-h3-ref2va", prompt="move", route="h3-singularity",
+                    aspect_ratio="16:9", duration_seconds=6, references=refs,
+                    mode="reference_to_video", quality_profile="du-0")
+
+        def invoke(name):
+            reply = asyncio.run(server.mcp.call_tool("video." + name, args))
+            self.assertNotIn("art_", reply.content[0].text)
+            self.assertEqual(reply.structured_content, json.loads(reply.content[0].text))
+            return reply
+
+        with (patch.object(server.operator_forward, "operator_url", return_value="https://operator.test"),
+              patch.object(server.operator_forward, "h3_preflight_admission", return_value={}),
+              patch.object(server.operator_forward, "forward", side_effect=forward)):
+            refs["audios"].append(dict(artifact_id="art_private", purpose="bad"))
+            self.assertTrue(invoke("preflight").is_error)
+            self.assertEqual(self.calls, [])
+            refs["audios"].pop()
+            reply = invoke("preflight")
+            self.assertFalse(reply.is_error, reply.structured_content)
+            mapping = reply.structured_content["reference_mapping"]
+            self.assertEqual([m["tag"] for m in mapping],
+                             ["<Picture 1>", "<Picture 2>", "<Audio 1>", "<Video 1>", "<Audio 2>"])
+            self.assertEqual(mapping[2]["artifact_id"], refs["videos"][0]["artifact_id"])
+            self.assertEqual(mapping[2]["role"], "video_soundtrack")
+            args["idempotency_key"] = "same-request"
+            for name in ("create", "generate"):
+                self.assertEqual(invoke(name).structured_content, dict(status="queued", task_id="task"))
+            self.assertEqual(seen[0], seen[1])
+            self.assertEqual(seen[0]["images"][0]["artifact_id"], seen[0]["images"][1]["artifact_id"])
+            self.assertEqual(reads, list(assets))
+            refs["audios"] = refs["videos"]
+            self.assertTrue(invoke("create").is_error)
+            refs.pop("audios")
+            self.deny = True
+            self.assertTrue(invoke("create").is_error)
+            self.assertEqual(len(seen), 2)
+
     def test_h3_fixed_start_keeps_actual_mapping(self):
         import asyncio
         first = dict(artifact_id="vfa1_" + REF["version_id"], purpose="first_frame")

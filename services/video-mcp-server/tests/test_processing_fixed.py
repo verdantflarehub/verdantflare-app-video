@@ -42,6 +42,16 @@ def test_processing_fixed(tmp_path, monkeypatch, operation, chain):
                     source=dict(kind="task_output", service_id="video", run_id=run, project_id=project))
 
     original, final = clip("blue"), clip("green")
+    if operation == "regenerate_2k":
+        from app.executor import VideoExecutor
+        from app.tasks import TaskStore
+        executor = VideoExecutor(store, TaskStore(tmp_path), None)
+        monkeypatch.setattr(server, "executor", executor)
+        for capability in ("regenerate_capability", "capability"):
+            monkeypatch.setattr(executor.delivery, capability, lambda: dict(configured=True, readiness="ready"))
+        original = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "color=blue:s=1344x768:r=24", "-frames:v", "124", "-c:v", "libx264", "-threads", "2",
+            "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"])
     src, out = version(original, uuid7()), version(final, task)
     source, fixed = ("vfa1_" + v["version_id"] for v in (src, out))
     saved = store.create_from_chunks(project_id=project, operation="videoh3." + chain[-1],
@@ -109,6 +119,16 @@ def test_processing_fixed(tmp_path, monkeypatch, operation, chain):
             invalid = call(base, **dict(args, output_format="npz"))
             assert invalid.is_error and invalid.structured_content["error"]["code"] == "unsupported_output_format"
         assert not posts and not downloads
+        if operation == "regenerate_2k":
+            args.update(prompt="blue", grid_mode="exact_2x")
+            pre = {k: v for k, v in args.items() if k != "idempotency_key"}
+            assert call("video.preflight", **dict(pre, source_artifact_id=saved.artifact_id)).is_error
+            quote = call("video.preflight", **pre)
+            assert not quote.is_error, quote.content
+            assert "art_" not in str(quote) and "input_digest" not in str(quote)
+            assert quote.structured_content["source_artifact_id"] == source
+            assert quote.structured_content["resolved_output"]["width"] == 2688
+            assert len(downloads) == 1 and not posts
         for name in (base, base + ".generate"):
             reply = call(name, **args)
             assert not reply.is_error, reply.content

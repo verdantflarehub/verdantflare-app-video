@@ -50,11 +50,14 @@ def import_moss(executor, authorize, **kwargs):
 
 
 def import_station(executor, authorize, *, project_id, image_task_id, source_content_ref,
-                   artifact_id, filename, size, sha256, purpose, idempotency_key, approved_frame=None):
+                   artifact_id, filename, size, sha256, purpose, idempotency_key, approved_frame=None,
+                   expected_kind="image"):
     ref = source_content_ref
     derive = artifact_id is not None and filename is None and size is None and sha256 is None
     mime = None if derive else FORMATS.get(Path(require_filename(filename)).suffix.lower(), "")
     moss = image_task_id is not None
+    if expected_kind not in ("image", "video", "audio") or moss and expected_kind != "image":
+        raise ValueError("invalid_image_source")
     if (require_project_id(project_id) != project_id or (derive and moss and approved_frame is None)
             or not derive and (not mime or not SHA256.fullmatch(sha256)
                                or type(size) is not int or not 0 < size <= MAX_ARTIFACT_BYTES)):
@@ -95,11 +98,11 @@ def import_station(executor, authorize, *, project_id, image_task_id, source_con
                 raise ValueError("image_source_mismatch")
             if derive:
                 mime, size, sha256 = (version.get(k) for k in ("mime", "size", "sha256"))
-                ext = next((k for k, v in FORMATS.items() if mime == v and v.startswith("image/")), None)
+                ext = next((k for k, v in FORMATS.items() if mime == v and v.startswith(expected_kind + "/")), None)
                 if (not ext or type(size) is not int or not 0 < size <= MAX_ARTIFACT_BYTES
                         or not isinstance(sha256, str) or not SHA256.fullmatch(sha256)):
                     raise ValueError("image_source_mismatch")
-                filename = "frame" + ext
+                filename = ("frame" if expected_kind == "image" else "reference") + ext
             ref = {k: version.get(k) for k in ("store_id", "artifact_id", "version_id")}
             if (not all(isinstance(v, str) and UUID7.fullmatch(v) for v in ref.values())
                     or "vfa1_" + ref["version_id"] != artifact_id):

@@ -1268,48 +1268,52 @@ class Regenerate2kChainAndTimeoutTest(unittest.TestCase):
             "delivery": done.delivery,
         }
 
-        class _FakeResp:
-            def __init__(self, payload: bytes):
-                self._buf = io.BytesIO(payload)
-                self.status = 200
-                self.headers = {
-                    "Content-Type": "video/mp4",
-                    "Content-Length": str(len(payload)),
-                }
-
-            def read(self, n: int = -1) -> bytes:
-                return self._buf.read(n)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-        class _FakeOpener:
-            def __init__(self, store: ArtifactStore):
-                self._store = store
-
-            def open(self, req: urllib.request.Request, timeout: float = 120):
-                art_id = req.full_url.split("/artifacts/", 1)[1].split("/content", 1)[0]
-                art = self._store.get(art_id, "proj_1")
-                return _FakeResp(self._store.content_path(art).read_bytes())
-
+        from app.artifact_output import uuid7
         cfg = mod.MCPConfig(url="https://studio.example.com/mcp/video", token="tok_test", state_dir=self.root)
+        project, rev = uuid7(), uuid7()
+        for old in (standalone_pub, chained_pub):
+            with self.assertRaises(mod.ClientError):
+                mod.download_mcp_result(cfg, dict(old, project_id=project), str(self.root / "old.mp4"), revision_id=rev)
+
+        # The Artifact service owns the final version and the revision-scoped read path.
+        files = {}
+        hits = {}
+
+        def register(native):
+            art = self.artifacts.get(native, "proj_1")
+            fixed = "vfa1_" + uuid7()
+            target = (f"/v2/artifacts/{fixed[5:]}/content?store_id={uuid7()}&artifact_id={uuid7()}"
+                      f"&project_id={project}&project_revision_id={rev}")
+            files[target] = self.artifacts.content_path(art).read_bytes()
+            media = dict(sha256=art.sha256, size=art.size)
+            hits[fixed] = dict(status="hit", artifact_id=fixed, mime="video/mp4", content_path=target, **media)
+            return dict(artifact_id=fixed, project_id=project, status="succeeded", media=media)
+
+        def read(config, inventory, name, args):
+            self.assertEqual(name, "artifact.read")
+            self.assertEqual(args["project_id"], project)
+            self.assertEqual(args["revision_id"], rev)
+            return hits[args["artifact_id"]]
+
+        standalone_pub = register(standalone_pub["artifact_id"])
+        final = register(done.delivery["final_artifact_id"])
+        chained_pub = dict(status="succeeded", project_id=project, delivery=dict(
+            status="succeeded", final_artifact_id=final["artifact_id"], result=final))
         with (
-            patch.object(mod, "_validate_mcp_url", side_effect=lambda u: u),
-            patch.object(mod, "_mcp_opener", return_value=_FakeOpener(self.artifacts)),
+            patch.object(mod, "check_mcp_tools", return_value={"tools": ["artifact.read"]}),
+            patch.object(mod, "_call_inventory_tool", side_effect=read),
+            patch.object(mod, "_artifact_get", side_effect=lambda cfg, target, f, n: f.write(files[target])),
             patch.object(mod, "_validate_downloaded_video", return_value=None),
         ):
             out_p2 = self.root / "downloaded_p2.mp4"
-            dl_p2 = mod.download_mcp_result(cfg, standalone_pub, str(out_p2))
+            dl_p2 = mod.download_mcp_result(cfg, standalone_pub, str(out_p2), revision_id=rev)
             self.assertTrue(dl_p2["download"]["verified"])
             self.assertEqual(dl_p2["download"]["sha256"], self.m2_sha)
             self.assertEqual(dl_p2["download"]["size"], len(self.m2_bytes))
             self.assertEqual(out_p2.read_bytes(), self.m2_bytes)
 
             out_chain = self.root / "downloaded_chain.mp4"
-            dl_chain = mod.download_mcp_result(cfg, chained_pub, str(out_chain))
+            dl_chain = mod.download_mcp_result(cfg, chained_pub, str(out_chain), revision_id=rev)
             self.assertTrue(dl_chain["download"]["verified"])
             self.assertEqual(dl_chain["download"]["sha256"], self.m3_sha)
             self.assertEqual(dl_chain["download"]["size"], len(self.m3_bytes))
