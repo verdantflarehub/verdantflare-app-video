@@ -953,6 +953,32 @@ func (s *Server) validateInputs(ctx context.Context, p principal, source, toolNa
 	if err != nil {
 		return ToolSpec{}, "", nil, "", http.StatusBadRequest, errors.New("INVALID_ARGUMENT: " + err.Error())
 	}
+	if tool.Name == "h3charswap.swap" {
+		if raw, present := args["fixed_swap_inputs"]; present {
+			values, ok := raw.(map[string]any)
+			if !ok || len(values) != 2 || source != "mcp" || params["seed_mode"] != "fixed" ||
+				params["lora_strength"].(float64) < 0.5 || params["lora_strength"].(float64) > 1.2 {
+				return ToolSpec{}, "", nil, "", 400, errors.New("INVALID_ARGUMENT: invalid swap bindings")
+			}
+			if s.ProjectACL == nil || s.VerifyTelaCache == nil {
+				return ToolSpec{}, "", nil, "", 503, errors.New("PROJECT_UNAVAILABLE")
+			}
+			hashes := map[string]any{}
+			for field, kind := range map[string]string{"source_artifact_id": "tela-video", "character_image_artifact_id": "image"} {
+				id, _ := values[field].(string)
+				if !fixedMedia.MatchString(id) {
+					return ToolSpec{}, "", nil, "", 400, errors.New("INVALID_ARGUMENT: missing swap version")
+				}
+				digest, err := s.VerifyTelaCache(projectID, params[field].(string), kind)
+				if err != nil {
+					return ToolSpec{}, "", nil, "", 400, errors.New("INVALID_ARGUMENT: invalid swap input")
+				}
+				hashes[field] = digest
+			}
+			params["station_inputs"] = true
+			params["input_sha256"] = hashes
+		}
+	}
 	if motionFixed {
 		values, ok := args["fixed_motion_inputs"].(map[string]any)
 		valid := ok && source == "mcp"
@@ -1103,9 +1129,13 @@ func (s *Server) submitLocal(ctx context.Context, source string, p principal, to
 	}
 	_, normalized := params["postprocess"].(map[string]any)
 	archive := tool.Name == "videoh3.generate" && normalized
-	if tool.Name == "h3motion.transfer" && params["station_inputs"] == true {
+	if (tool.Name == "h3motion.transfer" || tool.Name == "h3charswap.swap") && params["station_inputs"] == true {
+		binding := "fixed_motion_inputs"
+		if tool.Name == "h3charswap.swap" {
+			binding = "fixed_swap_inputs"
+		}
 		fixedInputs = map[string]string{}
-		for field, value := range args["fixed_motion_inputs"].(map[string]any) {
+		for field, value := range args[binding].(map[string]any) {
 			fixedInputs[field] = value.(string)
 		}
 		archive = true

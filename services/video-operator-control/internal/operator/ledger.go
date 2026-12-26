@@ -113,7 +113,8 @@ func (t Task) ProcessesVideo() bool {
 
 // MatchesSubmission keeps retries bound to the recipe selected on first submission.
 func (cur Task) MatchesSubmission(t Task) bool {
-	if (cur.ProcessesVideo() || t.ProcessesVideo() || cur.Tool == "h3motion.transfer" || t.Tool == "h3motion.transfer" ||
+	if (cur.ProcessesVideo() || t.ProcessesVideo() || cur.Tool == "h3charswap.swap" || t.Tool == "h3charswap.swap" ||
+		cur.Tool == "h3motion.transfer" || t.Tool == "h3motion.transfer" ||
 		cur.Tool == "videolipsync.sync" || t.Tool == "videolipsync.sync") && (len(cur.FixedInputs) > 0 || len(t.FixedInputs) > 0) &&
 		(cur.UserID != t.UserID || !maps.Equal(cur.FixedInputs, t.FixedInputs)) {
 		return false
@@ -261,6 +262,9 @@ func (l *Ledger) PendingLipSyncArchives(ctx context.Context) ([]Task, error) {
 }
 func (l *Ledger) PendingMotionArchives(ctx context.Context) ([]Task, error) {
 	return l.pendingArchives(ctx, "video-minimax-h3-motion-transfer")
+}
+func (l *Ledger) PendingSwapArchives(ctx context.Context) ([]Task, error) {
+	return l.pendingArchives(ctx, "video-minimax-h3-character-swap")
 }
 func (l *Ledger) pendingArchives(ctx context.Context, app string) ([]Task, error) {
 	l.mu.Lock()

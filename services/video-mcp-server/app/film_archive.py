@@ -84,13 +84,15 @@ def _verified_file(store, project, aid, expected, operation):
 
 
 def archive(store, actor, job, result, *, tela=False, jimeng=False, stage="generation"):
-    if stage not in {"generation", "regenerate_2k", "postprocess_rife", "depth", "lipsync", "motion_transfer", "comparison"}:
+    if stage not in {"generation", "regenerate_2k", "postprocess_rife", "depth", "lipsync", "motion_transfer", "comparison", "character_swap", "swap_preview"}:
         raise ValueError("invalid_archive_stage")
     operation = "tela.output" if tela else ("video.result" if jimeng else "videoh3." + stage)
     if stage == "lipsync":
         operation = "videolipsync.lipsync"
     if stage in ("motion_transfer", "comparison"):
         operation = "h3motion.output" if stage == "motion_transfer" else "h3motion.comparison"
+    if stage in ("character_swap", "swap_preview"):
+        operation = "h3charswap.output" if stage == "character_swap" else "h3charswap.comparison"
     # Keep the existing single-shot tables. vec- and video_task_ keys are disjoint.
     table = "tela_originals" if tela else "h3_originals"
     job = dict(job)  # Automatic collection passes a sqlite3.Row.
@@ -104,7 +106,7 @@ def archive(store, actor, job, result, *, tela=False, jimeng=False, stage="gener
     if len(set(declared)) > 1:
         raise ValueError("film_media_mismatch")
     expected = declared[0] if declared else None
-    key = actor["organization_id"], project, task + ("#comparison" if stage == "comparison" else "")
+    key = actor["organization_id"], project, task + ("#comparison" if stage in ("comparison", "swap_preview") else "")
     local = None
     with closing(sqlite3.connect(store.root / ".film-receipts.db", timeout=10)) as db:
         db.row_factory = sqlite3.Row
@@ -139,7 +141,7 @@ def archive(store, actor, job, result, *, tela=False, jimeng=False, stage="gener
         return _verified_file(store, project, aid, row["sha256"], operation)[1]
 
     with _client() as client:
-        upload_row = dict(row, task=task, output_id="1") if stage == "comparison" else row
+        upload_row = dict(row, task=task, output_id="1") if stage in ("comparison", "swap_preview") else row
         ref = upload(client, actor, upload_row, verified_path)
     if not tela:
         save_h3_receipt(store, row, ref)
@@ -201,15 +203,18 @@ def _h3_result(executor, task, restricted, expected, pending):
     stage = state.get("archive_stage")
     if state.get("postprocessed") and not stage:
         raise ValueError("film_result_mismatch")
-    if stage == "motion_transfer":
+    if stage in ("motion_transfer", "character_swap"):
         if pending is not None and pending.get("comparison_sha256") != state["comparison_media"]["sha256"]:
             raise ValueError("comparison_mismatch")
         main = _shot_result(executor, task, record, restricted, stage=stage)
         preview = record.model_copy(update=dict(artifact_id=state["comparison_id"], media=state["comparison_media"],
             provider_state=dict(state, fixed_media_id=state["comparison_fixed"])))
-        comp = _shot_result(executor, task, preview, restricted, stage="comparison")
+        comp = _shot_result(executor, task, preview, restricted,
+                            stage="swap_preview" if stage == "character_swap" else "comparison")
         if main["artifact_id"] == comp["artifact_id"]:
             raise ValueError("comparison_mismatch")
+        if stage == "character_swap":
+            return dict(main, preview_artifact_id=comp["artifact_id"], preview_media=comp["media"])
         return dict(main, comparison_artifact_id=comp["artifact_id"], comparison_media=comp["media"])
     return _shot_result(executor, task, record, restricted, stage=stage or "generation")
 
@@ -271,7 +276,7 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="gen
             or not SHA256.fullmatch(digest)):
         raise ValueError("result_not_ready")
     store = executor.artifacts
-    key = actor["organization_id"], project, task + ("#comparison" if stage == "comparison" else "")
+    key = actor["organization_id"], project, task + ("#comparison" if stage in ("comparison", "swap_preview") else "")
     state = record.provider_state or {}
     if "motion_inputs" in state:
         from .motion_fixed import bind

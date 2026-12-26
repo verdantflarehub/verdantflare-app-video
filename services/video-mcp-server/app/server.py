@@ -102,6 +102,45 @@ class VideoServer(MCPServer):
             raise ValueError("processing_unavailable")
         return _result(_task_summary(reply.structured_content or {}))
 
+    async def _fixed_operator(self, name, base, arguments, context):
+        import sqlite3
+        import subprocess
+        from . import lipsync_fixed
+        from .film_archive import h3_result
+
+        invoke, pattern, preview, error = {
+            "video.motion_transfer": (motion_fixed.invoke, motion_fixed.ID, "comparison", "motion_unavailable"),
+            "video.character_swap": (motion_fixed.invoke_swap, motion_fixed.SWAP_ID, "preview", "swap_unavailable"),
+            "video.lipsync": (lipsync_fixed.invoke, h3_history.LIP_ID, None, "lipsync_unavailable"),
+        }[base]
+        try:
+            if not isinstance(arguments, dict):
+                raise ValueError("invalid_request")
+            preflight = name == "video.preflight"
+            if preflight or name == base or (base != "video.motion_transfer" and name == base + ".generate"):
+                data = await asyncio.to_thread(invoke, executor, authorize, _active_ratings(), arguments, preflight)
+                return _result(data if preflight else _task_summary(data))
+            task = arguments.get("video_task_id")
+            if set(arguments) != {"video_task_id"} or not isinstance(task, str) or not pattern.fullmatch(task):
+                raise ValueError("invalid_task")
+            if (preview and name == base + ".preview") or (base != "video.motion_transfer" and name == base + ".result"):
+                data = await asyncio.to_thread(h3_result, executor, task, _is_task_nsfw, expected=base.split(".")[1])
+                if name.endswith(".preview"):
+                    key = preview + "_artifact_id"
+                    return _result({"task_id": task, "project_id": data["project_id"], "status": "succeeded",
+                                    key: data[key], "media": data[preview + "_media"]})
+                return _result(data)
+            if base != "video.motion_transfer" and name == base + ".status":
+                result = await super().call_tool(name, arguments, context)
+                if not result.is_error:
+                    return _result(_task_summary(result.structured_content or {}))
+            raise ValueError("invalid_request")
+        except (ValueError, KeyError, RuntimeError, OSError, httpx.HTTPError, ArtifactError,
+                sqlite3.Error, subprocess.SubprocessError):
+            reply = _result({"error": {"code": error}})
+            reply.is_error = True
+            return reply
+
     async def call_tool(self, name, arguments, context=None):
         if isinstance(arguments, dict):
             if name == "video.result" and set(arguments) - {"video_task_id", "task_id", "execution_proof_only"}:
@@ -124,59 +163,18 @@ class VideoServer(MCPServer):
                 reply = _result({"error": {"code": code}})
                 reply.is_error = True
                 return reply
-        if base == "video.motion_transfer" or (name == "video.preflight" and isinstance(arguments, dict)
-                and "motion_transfer" in (arguments.get("route"), arguments.get("mode"), arguments.get("operation"))):
-            from .film_archive import h3_result
-            import sqlite3
-            import subprocess
-            try:
-                if not isinstance(arguments, dict):
-                    raise ValueError("invalid_motion")
-                if name in ("video.preflight", "video.motion_transfer"):
-                    data = await asyncio.to_thread(motion_fixed.invoke, executor, authorize, _active_ratings(),
-                                                   arguments, name == "video.preflight")
-                    return _result(data if name == "video.preflight" else _task_summary(data))
-                task = arguments.get("video_task_id")
-                if (name != "video.motion_transfer.preview" or set(arguments) != {"video_task_id"}
-                        or not isinstance(task, str) or not motion_fixed.ID.fullmatch(task)):
-                    raise ValueError("invalid_task")
-                data = await asyncio.to_thread(h3_result, executor, task, _is_task_nsfw, expected="motion_transfer")
-                return _result(dict(task_id=task, project_id=data["project_id"], status="succeeded",
-                                    comparison_artifact_id=data["comparison_artifact_id"],
-                                    media=data["comparison_media"]))
-            except (ValueError, KeyError, RuntimeError, OSError, httpx.HTTPError, ArtifactError,
-                    sqlite3.Error, subprocess.SubprocessError):
-                reply = _result({"error": {"code": "motion_unavailable"}})
-                reply.is_error = True
-                return reply
-        if base == "video.lipsync" or (name == "video.preflight" and isinstance(arguments, dict) and (
-                "lipsync" in (arguments.get("route"), arguments.get("mode"), arguments.get("operation"))
-                or arguments.get("model") == "latentsync-1.6" or arguments.get("audio_artifact_id") is not None)):
-            from . import lipsync_fixed
-            from .film_archive import h3_result
-            try:
-                if not isinstance(arguments, dict):
-                    raise ValueError("invalid_lipsync")
-                if name in ("video.preflight", "video.lipsync", "video.lipsync.generate"):
-                    data = await asyncio.to_thread(lipsync_fixed.invoke, executor, authorize, _active_ratings(),
-                                                   arguments, name == "video.preflight")
-                    return _result(data if name == "video.preflight" else _task_summary(data))
-                task = arguments.get("video_task_id")
-                if (set(arguments) != {"video_task_id"} or not isinstance(task, str)
-                        or not h3_history.LIP_ID.fullmatch(task)):
-                    raise ValueError("invalid_task")
-                if name == "video.lipsync.result":
-                    return _result(await asyncio.to_thread(h3_result, executor, task, _is_task_nsfw,
-                                                           expected="lipsync"))
-                if name == "video.lipsync.status":
-                    result = await super().call_tool(name, arguments, context)
-                    if not result.is_error:
-                        return _result(_task_summary(result.structured_content or {}))
-                raise ValueError("lipsync_unavailable")
-            except (ValueError, KeyError, RuntimeError, OSError, httpx.HTTPError, ArtifactError):
-                reply = _result({"error": {"code": "lipsync_unavailable"}})
-                reply.is_error = True
-                return reply
+        selected = base
+        if name == "video.preflight" and isinstance(arguments, dict):
+            selectors = tuple(arguments.get(k) for k in ("route", "mode", "operation"))
+            if "motion_transfer" in selectors:
+                selected = "video.motion_transfer"
+            elif "character_swap" in selectors or arguments.get("character_image_artifact_id") is not None:
+                selected = "video.character_swap"
+            elif ("lipsync" in selectors or arguments.get("model") == "latentsync-1.6"
+                  or arguments.get("audio_artifact_id") is not None):
+                selected = "video.lipsync"
+        if selected in ("video.motion_transfer", "video.character_swap", "video.lipsync"):
+            return await self._fixed_operator(name, selected, arguments, context)
         if (name == "video.preflight" and isinstance(arguments, dict)
                 and (arguments.get("source_artifact_id") is not None or arguments.get("route") == "regenerate_2k")
                 and not any(arguments.get(k) in ("motion_transfer", "character_swap", "lipsync")
@@ -1899,7 +1897,7 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
     if execution_proof_only:
         if operator_forward.operator_for_task(tid):
             raise ValueError("unsupported_result_mode")
-    elif h3_history._ID.fullmatch(tid) or h3_history.LIP_ID.fullmatch(tid) or motion_fixed.ID.fullmatch(tid):
+    elif any(p.fullmatch(tid) for p in (h3_history._ID, h3_history.LIP_ID, motion_fixed.ID, motion_fixed.SWAP_ID)):
         import sqlite3
         import subprocess
         from .film_archive import h3_result
@@ -2326,9 +2324,10 @@ async def internal_h3_archive(request: Request):
 
     routes = {"/internal/h3/archive": ("VIDEO_H3_ARCHIVE_TOKEN", h3_history._ID),
               "/internal/lipsync/archive": ("VIDEO_LIPSYNC_ARCHIVE_TOKEN", h3_history.LIP_ID),
+              "/internal/charswap/archive": ("VIDEO_CHARSWAP_ARCHIVE_TOKEN", motion_fixed.SWAP_ID),
               "/internal/motion/archive": ("VIDEO_MOTION_ARCHIVE_TOKEN", motion_fixed.ID)}
     env, pattern = routes[request.url.path]
-    motion = pattern is motion_fixed.ID
+    paired = pattern in (motion_fixed.ID, motion_fixed.SWAP_ID)
     token = os.getenv(env, "")
     others = {os.getenv(key, "") for key, _ in routes.values() if key != env}
     auth = request.headers.getlist("authorization")
@@ -2351,19 +2350,20 @@ async def internal_h3_archive(request: Request):
     try:
         args = json.loads(data)
         fields = {"task_id", "project_id", "sha256"}
-        if motion:
+        if paired:
             fields.add("comparison_sha256")
         if (not isinstance(args, dict) or set(args) != fields
                 or not all(isinstance(v, str) and v for v in args.values())
                 or not pattern.fullmatch(args["task_id"]) or not SHA256.fullmatch(args["sha256"])
-                or motion and not SHA256.fullmatch(args["comparison_sha256"])):
+                or paired and not SHA256.fullmatch(args["comparison_sha256"])):
             raise ValueError("invalid_request")
         result = await asyncio.to_thread(h3_result, executor, args["task_id"], _is_task_nsfw, pending=args)
         receipt = dict(task_id=result["task_id"], project_id=result["project_id"],
                        artifact_id=result["artifact_id"], sha256=result["media"]["sha256"])
-        if motion:
-            receipt.update(comparison_artifact_id=result["comparison_artifact_id"],
-                           comparison_sha256=result["comparison_media"]["sha256"])
+        if paired:
+            role = "preview" if pattern is motion_fixed.SWAP_ID else "comparison"
+            receipt.update(comparison_artifact_id=result[role + "_artifact_id"],
+                           comparison_sha256=result[role + "_media"]["sha256"])
         return JSONResponse(receipt, headers={"Cache-Control": "no-store"})
     except (ValueError, KeyError, OSError, RuntimeError, httpx.HTTPError, sqlite3.Error, subprocess.SubprocessError):
         return JSONResponse({"code": "ARCHIVE_UNAVAILABLE"}, status_code=409)
@@ -2374,7 +2374,7 @@ async def internal_h3_archive(request: Request):
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         raw_path = request.url.path
-        if raw_path in ("/internal/h3/archive", "/internal/lipsync/archive", "/internal/motion/archive") and request.method == "POST":
+        if raw_path in ("/internal/h3/archive", "/internal/lipsync/archive", "/internal/motion/archive", "/internal/charswap/archive") and request.method == "POST":
             return await internal_h3_archive(request)
         norm_path = raw_path[len("/video"):] if raw_path.startswith("/video/") else raw_path
         if (norm_path == "/health" or raw_path.startswith("/runtime-artifacts/") or

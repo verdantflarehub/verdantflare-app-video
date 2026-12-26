@@ -701,6 +701,11 @@ func (r *Runner) runStages(ctx context.Context, taskID string, stages []Stage) e
 					}
 				}
 			}
+			if w.Endpoint == "character-swap" && res.Output != nil {
+				for _, key := range []string{"output_sha256", "output_size", "comparison_artifact_id", "comparison_sha256", "comparison_size", "input_sha256"} {
+					t.StageOutputs[key] = res.Output[key]
+				}
+			}
 			if w.Endpoint == "lipsync" && res.Output != nil {
 				t.StageOutputs["lipsync_input_sha256"] = res.Output["input_video_sha256"]
 				t.StageOutputs["lipsync_audio_sha256"] = res.Output["input_audio_sha256"]

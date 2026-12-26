@@ -75,10 +75,11 @@ def _project(t, org, user, project, task_id, *, links=None, processing=False):
     if not isinstance(t, dict) or t.get("organizationId") != org:
         return None
     tid, pid = t.get("taskId"), t.get("projectId")
-    if processing and motion_fixed.ID.fullmatch(task_id):
+    swap = bool(processing and motion_fixed.SWAP_ID.fullmatch(task_id))
+    if swap or processing and motion_fixed.ID.fullmatch(task_id):
         if tid != task_id or not isinstance(pid, str) or not pid or (project and project != pid):
             return None
-        return motion_fixed.project_record(t, user)
+        return motion_fixed.project_record(t, user, swap=swap)
     lip = bool(processing and LIP_ID.fullmatch(task_id))
     if not isinstance(tid, str) or not (LIP_ID if lip else _ID).fullmatch(tid) or (task_id and tid != task_id):
         return None
@@ -159,8 +160,10 @@ def records(project: str = "", *, task_id: str = "", read_client=None, output_id
     user, org = caller.get("user_id"), caller.get("organization_id")
     lip = processing and LIP_ID.fullmatch(task_id)
     motion = processing and motion_fixed.ID.fullmatch(task_id)
-    url = op.operator_url(op.MOTION_TRANSFER if motion else op.LIPSYNC if lip else op.ENGINE_CLUSTER)
-    if not url or not user or not org or (task_id and not motion and not lip and not _ID.fullmatch(task_id)):
+    swap = processing and motion_fixed.SWAP_ID.fullmatch(task_id)
+    owner = op.CHARSWAP if swap else op.MOTION_TRANSFER if motion else op.LIPSYNC if lip else op.ENGINE_CLUSTER
+    url = op.operator_url(owner)
+    if not url or not user or not org or (task_id and not swap and not motion and not lip and not _ID.fullmatch(task_id)):
         return []
     parts = urlsplit(url)
     path = parts.path.rstrip("/").removesuffix("/mcp") + "/api/v1/tasks"
@@ -205,7 +208,7 @@ def records(project: str = "", *, task_id: str = "", read_client=None, output_id
 
 
 def get(store, task_id, *, read_client=None, processing=False):
-    if not task_id.startswith("vec-") and not (processing and (LIP_ID.fullmatch(task_id) or motion_fixed.ID.fullmatch(task_id))):
+    if not task_id.startswith("vec-") and not (processing and any(pattern.fullmatch(task_id) for pattern in (LIP_ID, motion_fixed.ID, motion_fixed.SWAP_ID))):
         return store.get(task_id)
     rows = records(task_id=task_id, read_client=read_client, processing=processing)
     if not rows:

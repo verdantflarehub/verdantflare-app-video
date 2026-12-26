@@ -22,6 +22,10 @@ func (t Task) pendingH3() bool {
 		comparison, _ := t.StageOutputs["comparison_sha256"].(string)
 		eligible = t.Tool == "h3motion.transfer" && t.FixedComparisonID == "" && len(t.FixedInputs) >= 2 && outputDigest.MatchString(comparison)
 	}
+	if t.AppID == "video-minimax-h3-character-swap" {
+		preview, _ := t.StageOutputs["comparison_sha256"].(string)
+		eligible = t.Tool == "h3charswap.swap" && t.FixedComparisonID == "" && len(t.FixedInputs) == 2 && outputDigest.MatchString(preview)
+	}
 	return eligible &&
 		t.Source == "mcp" && t.ArchiveOnResult && t.ArchivePending && t.FixedMediaID == "" &&
 		!t.Hidden && t.Status == "succeeded" && t.Stage == "completed" && t.OutputArtifact != "" &&
@@ -57,6 +61,16 @@ func (s *Server) RunH3Archive(ctx context.Context) {
 		}
 		query = motion.PendingMotionArchives
 		token = os.Getenv("VIDEO_MOTION_ARCHIVE_TOKEN")
+	}
+	if s.Profile.AppID == "video-minimax-h3-character-swap" {
+		swap, supported := s.Ledger.(interface {
+			PendingSwapArchives(context.Context) ([]Task, error)
+		})
+		if !supported {
+			return
+		}
+		query = swap.PendingSwapArchives
+		token = os.Getenv("VIDEO_CHARSWAP_ARCHIVE_TOKEN")
 	}
 	if len(token) < 32 || strings.ContainsAny(token, " \t\n\r") {
 		log.Print("Video automatic archive not configured")
@@ -97,9 +111,12 @@ func (s *Server) archiveH3(ctx context.Context, t Task, token string) bool {
 		path = "/internal/lipsync/archive"
 	}
 	fields := 4
-	motion := t.Tool == "h3motion.transfer"
-	if motion {
+	paired := t.Tool == "h3motion.transfer" || t.Tool == "h3charswap.swap"
+	if paired {
 		path = "/internal/motion/archive"
+		if t.Tool == "h3charswap.swap" {
+			path = "/internal/charswap/archive"
+		}
 		fields = 6
 		payload["comparison_sha256"], _ = t.StageOutputs["comparison_sha256"].(string)
 	}
@@ -121,7 +138,7 @@ func (s *Server) archiveH3(ctx context.Context, t Task, token string) bool {
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
 	var rec map[string]string
 	if err != nil || resp.StatusCode != 200 || len(raw) > 4096 || json.Unmarshal(raw, &rec) != nil || len(rec) != fields ||
-		motion && (rec["comparison_sha256"] != payload["comparison_sha256"] || !fixedMedia.MatchString(rec["comparison_artifact_id"]) || rec["comparison_artifact_id"] == rec["artifact_id"]) ||
+		paired && (rec["comparison_sha256"] != payload["comparison_sha256"] || !fixedMedia.MatchString(rec["comparison_artifact_id"]) || rec["comparison_artifact_id"] == rec["artifact_id"]) ||
 		rec["task_id"] != t.TaskID || rec["project_id"] != t.ProjectID || rec["sha256"] != digest || !fixedMedia.MatchString(rec["artifact_id"]) {
 		return false
 	}
@@ -129,7 +146,7 @@ func (s *Server) archiveH3(ctx context.Context, t Task, token string) bool {
 		if cur.pendingH3() && cur.OrganizationID == t.OrganizationID && cur.UserID == t.UserID &&
 			cur.ProjectID == t.ProjectID && cur.ParamsDigest == t.ParamsDigest && cur.Tool == t.Tool &&
 			cur.OutputArtifact == t.OutputArtifact && cur.StageOutputs["output_sha256"] == digest {
-			if motion {
+			if paired {
 				if cur.StageOutputs["comparison_sha256"] != payload["comparison_sha256"] || cur.StageOutputs["comparison_artifact_id"] != t.StageOutputs["comparison_artifact_id"] {
 					return
 				}
@@ -139,5 +156,5 @@ func (s *Server) archiveH3(ctx context.Context, t Task, token string) bool {
 			cur.ArchivePending = false
 		}
 	})
-	return err == nil && !saved.Hidden && saved.FixedMediaID == rec["artifact_id"] && (!motion || saved.FixedComparisonID == rec["comparison_artifact_id"])
+	return err == nil && !saved.Hidden && saved.FixedMediaID == rec["artifact_id"] && (!paired || saved.FixedComparisonID == rec["comparison_artifact_id"])
 }

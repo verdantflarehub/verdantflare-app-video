@@ -93,6 +93,7 @@ type Client interface {
 }
 
 type trackedStage struct {
+	swapRequest              [32]byte
 	sourceSHA                string
 	lipVideoSHA, lipAudioSHA string
 	remoteID                 string
@@ -584,6 +585,33 @@ func (c *HTTPClient) buildEnginePayload(w Workload, engineKey string, payload ma
 			"output_format":      "mp4",
 		}, proj, nil
 
+	case "character-swap":
+		if proj == "" {
+			return nil, "", errors.New("project ID required for character swap")
+		}
+		body := map[string]any{"project_id": proj, "idempotency_key": engineKey}
+		for _, field := range []string{"prompt", "seed", "seed_mode", "character_lora_version", "lora_strength", "turbo_variant", "resolution_preset"} {
+			if value, ok := payload[field]; ok {
+				body[field] = value
+			}
+		}
+		hashes, _ := payload["input_sha256"].(map[string]any)
+		verify := c.VerifyInputDigest
+		fixed := payload["station_inputs"] == true
+		if fixed {
+			verify = c.VerifyTelaCache
+		}
+		for role, kind := range map[string]string{"source": "video", "character_image": "image"} {
+			field := role + "_artifact_id"
+			id := asStr(payload[field])
+			digest, err := verify(proj, id, kind)
+			if err != nil || fixed && hashes[field] != digest {
+				return nil, "", errors.New("invalid character swap input")
+			}
+			body[field] = id
+			body[role+"_sha256"] = digest
+		}
+		return body, proj, nil
 	case "lipsync":
 		if proj == "" {
 			return nil, "", errors.New("project ID required for lipsync")
@@ -672,6 +700,10 @@ func (c *HTTPClient) Submit(ctx context.Context, w Workload, taskID string, payl
 		c.tracked = map[string]*trackedStage{}
 	}
 	c.tracked[taskID] = &trackedStage{remoteID: remoteID, projectID: proj, endpoint: w.Endpoint, sourceSHA: asStr(body["source_sha256"]), lipVideoSHA: asStr(body["source_video_sha256"]), lipAudioSHA: asStr(body["audio_sha256"])}
+	if w.Endpoint == "character-swap" {
+		canonical, _ := json.Marshal(body)
+		c.tracked[taskID].swapRequest = sha256.Sum256(canonical)
+	}
 	c.mu.Unlock()
 	return nil
 }
@@ -795,7 +827,7 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 		}
 		return res, nil
 	}
-	if w.StageID == "motion_transfer" {
+	if w.StageID == "motion_transfer" || w.Endpoint == "character-swap" {
 		res.WorkerSettled = settled
 		if st == "succeeded" {
 			if !settled {
@@ -805,6 +837,20 @@ func (c *HTTPClient) Poll(ctx context.Context, w Workload, taskID, projectID str
 				if id := asStr(raw[key]); id != "" && id != remoteID {
 					return StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "ARTIFACT_IDENTITY_MISMATCH"}, nil
 				}
+			}
+			if w.Endpoint == "character-swap" {
+				result, _ := raw["result"].(map[string]any)
+				params, _ := result["parameters"].(map[string]any)
+				canonical, _ := json.Marshal(params)
+				video, image := asStr(params["source_sha256"]), asStr(params["character_image_sha256"])
+				if asStr(raw["video_task_id"]) != remoteID || params["project_id"] != proj ||
+					params["idempotency_key"] != deterministicVideoTaskKey(taskID) || len(video) != 64 || len(image) != 64 ||
+					result["input_sha256"] != video || tr != nil && (tr.endpoint != w.Endpoint || tr.swapRequest != sha256.Sum256(canonical)) {
+					return StageResult{Status: "failed", WorkerSettled: true, ErrorCode: "ARTIFACT_IDENTITY_MISMATCH"}, nil
+				}
+				raw["output_sha256"] = result["output_sha256"]
+				raw["comparison_sha256"] = result["preview_sha256"]
+				res.Output = map[string]any{"input_sha256": map[string]any{"source_artifact_id": video, "character_image_artifact_id": image}}
 			}
 			for _, file := range []struct{ role, endpoint string }{{"output", "content"}, {"comparison", "preview"}} {
 				saved, err := c.collectMotionFile(ctx, w, proj, taskID, remoteID, file.role, file.endpoint, asStr(raw[file.role+"_sha256"]))

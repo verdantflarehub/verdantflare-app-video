@@ -85,12 +85,31 @@ def test_motion_roles_and_admission(monkeypatch, tmp_path):
     assert len(reads) == 4
 
 
-def test_motion_two_receipts_recover_without_reupload(tmp_path, monkeypatch):
+    # The swap adapter accepts exactly two roles and enforces the runtime options.
+    monkeypatch.setenv("H3_CHARSWAP_OPERATOR_MCP_URL", "https://swap.invalid/mcp")
+    pair = {k: fixed[k] for k in ("source_artifact_id", "character_image_artifact_id")}
+    swap = dict(pair, project_id=project, prompt="replace the actor")
+    quote = call("preflight", dict(swap, route="character_swap")).structured_content
+    assert quote["readiness"] == "operator_managed" and not quote["gpu_verified"]
+    assert quote["character_image_artifact_id"] == pair["character_image_artifact_id"]
+    for invalid in (dict(seed_mode="random"), dict(lora_strength=1.5), dict(prompt="<Picture 2>"),
+                    dict(source_artifact_id="art_local"), dict(audio_artifact_id="art_local")):
+        assert call("preflight", dict(swap, route="character_swap", **invalid)).is_error
+    assert len(calls) == 3
+    for name in ("character_swap", "character_swap.generate"):
+        assert call(name, dict(swap, idempotency_key="swap")).structured_content["status"] == "queued"
+    assert calls[3] == calls[4] and calls[3]["fixed_swap_inputs"] == pair
+    assert len(reads) == 4
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_two_receipts_recover_without_reupload(tmp_path, monkeypatch, swap):
     import subprocess
     from app import film_archive, h3_history, delivery
     store = ArtifactStore(tmp_path)
     user, org, project = uuid7(), uuid7(), uuid7()
-    task = "hmt-20261226000000-0001"
+    task = ("hcs" if swap else "hmt") + "-20261226000000-0001"
+    role_key = "preview_artifact_id" if swap else "comparison_artifact_id"
     executor = SimpleNamespace(client=None, artifacts=store, tasks=None)
     actor = dict(user_id=user, organization_id=org)
     monkeypatch.setattr(delivery, "authorize", lambda *a, **kw: actor)
@@ -106,7 +125,7 @@ def test_motion_two_receipts_recover_without_reupload(tmp_path, monkeypatch):
         raw = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
             f"color={color}:s=128x72:d=1:r=24", "-c:v", "libx264", "-threads", "1",
             "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"])
-        asset = store.create_from_chunks(project_id=project, operation="h3motion." + role, filename=role+".mp4",
+        asset = store.create_from_chunks(project_id=project, operation=("h3charswap." if swap else "h3motion.") + role, filename=role+".mp4",
                                          media_type="video/mp4", chunks=[raw])
         outputs[role] = asset
         stages[role+"_sha256"] = asset.sha256
@@ -117,10 +136,17 @@ def test_motion_two_receipts_recover_without_reupload(tmp_path, monkeypatch):
                archivePending=True, archiveOnResult=True, stage="completed", status="succeeded", createdAt="now",
                updatedAt="now", stageOutputs=stages, inputArtifactId=params["source_artifact_id"],
                outputArtifactId=stages["motion_transfer"])
-    assert motion_fixed.project_record(dict(row, fixedComparisonId="partial"), user) is None
-    assert motion_fixed.project_record(row, "other") is None
-    assert motion_fixed.project_record(dict(row, archiveOnResult=False), user) is None
-    monkeypatch.setattr(h3_history, "get", lambda *a, **kw: motion_fixed.project_record(row, user))
+    if swap:
+        row.update(appId=operator_forward.CHARSWAP, tool="h3charswap.swap")
+        stages["character_swap"] = stages.pop("motion_transfer")
+        params.pop("resolved_recipe")
+        params["input_sha256"] = {k: "a"*64 for k in fixed}
+        assert motion_fixed.project_record(row, user, swap=True) is None
+        stages["input_sha256"] = dict(params["input_sha256"])
+    assert motion_fixed.project_record(dict(row, fixedComparisonId="partial"), user, swap=swap) is None
+    assert motion_fixed.project_record(row, "other", swap=swap) is None
+    assert motion_fixed.project_record(dict(row, archiveOnResult=False), user, swap=swap) is None
+    monkeypatch.setattr(h3_history, "get", lambda *a, **kw: motion_fixed.project_record(row, user, swap=swap))
     versions, writes, puts = {}, [], []
 
     def upload(client, owner, job, path):
@@ -149,9 +175,9 @@ def test_motion_two_receipts_recover_without_reupload(tmp_path, monkeypatch):
         store.content_path(asset).rename(tmp_path / (role+".mp4"))
     result = film_archive.h3_result(executor, task, lambda _: False)
     assert result["artifact_id"] == "vfa1_"+versions["0"]["version_id"]
-    assert result["comparison_artifact_id"] == "vfa1_"+versions["1"]["version_id"]
+    assert result[role_key] == "vfa1_"+versions["1"]["version_id"]
     assert len(writes) == 3 and writes[1] == writes[2] and puts == ["0", "1"]
-    row.update(archivePending=False, fixedMediaId=result["artifact_id"], fixedComparisonId=result["comparison_artifact_id"])
+    row.update(archivePending=False, fixedMediaId=result["artifact_id"], fixedComparisonId=result[role_key])
     executor.artifacts = ArtifactStore(tmp_path / "cold")
     assert film_archive.h3_result(executor, task, lambda _: False) == result
     assert len(writes) == 3

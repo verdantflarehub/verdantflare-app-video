@@ -27,6 +27,10 @@ func (c *HTTPClient) collectMotionFile(ctx context.Context, w Workload, project,
 	}
 	operation := "h3motion." + role
 	identity := role
+	if w.Endpoint == "character-swap" {
+		operation = "h3charswap." + role
+		identity = operation
+	}
 	if w.Endpoint == "tela" {
 		operation = "tela." + role
 		identity = operation
