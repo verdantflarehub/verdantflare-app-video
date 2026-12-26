@@ -52,7 +52,7 @@ class MemberDashboardTest(unittest.TestCase):
             self.assertEqual(self.http.get(url+'/receipt').status_code, 409)
             verify.assert_not_called()
             media = dict(size=7, sha256='a'*64)
-            record = self.executor.tasks.update(record, status='succeeded', media=media,
+            record = self.executor.tasks.update(record, status='succeeded', media=media, artifact_id='art_' + 'b'*32,
                 provider_state={'content_ref': {'version_id': fixed[5:]}})
             response = self.http.get(url+'/receipt')
             self.assertEqual(response.json(), dict(task_id=task, project_id=fixture.PROJECT,
@@ -63,7 +63,12 @@ class MemberDashboardTest(unittest.TestCase):
                 for prefix in ('/api/tasks/', '/video/api/tasks/'):
                     self.assertEqual(admin.get(prefix+task+'/receipt').json(), response.json())
                     self.assertEqual(admin.get(prefix+task+'/content').status_code, 410)
-            self.assertEqual(verify.call_count, 3)
+                    self.assertEqual(admin.get(prefix+task+'/video-chunk/0').status_code, 410)
+                    detail = admin.get(prefix+task)
+                    self.assertEqual(detail.json()["artifact_id"], fixed)
+                    for field in ("download_path", "content_ref", "version_id"):
+                        self.assertNotIn(field, detail.text)
+            self.assertEqual(verify.call_count, 5)
             verify.reset_mock()
             self.deny_project = True
             self.assertEqual(self.http.get(url+'/receipt').status_code, 403)

@@ -299,3 +299,33 @@ export async function fetchChunkedMediaBlob(
   if (!response.ok) throw new Error(`HTTP ${response.status}`)
   return await response.blob()
 }
+
+// A completed order is never a private Video artifact or a chunk stream.
+export async function readOrderFilm(task: {
+  video_task_id: string; project_id: string; artifact_id?: string | null
+  media?: {sha256?: string; size?: number} | null
+}): Promise<Blob> {
+  const { appSDK, isWujie } = getWujieHost()
+  const { video_task_id, project_id, artifact_id } = task
+  const { sha256, size } = task.media ?? {}
+  if (!isWujie || !appSDK?.capabilities?.call || !/^video_task_[a-f0-9]{32}$/.test(video_task_id)
+      || !artifact_id || !/^vfa1_[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(artifact_id)
+      || !project_id || !sha256 || !/^[a-f0-9]{64}$/.test(sha256)
+      || !size || !Number.isSafeInteger(size) || size < 1 || size > 1 << 30) throw Error('成片读取权限或版本信息不完整')
+  const receipt = await appSDK.capabilities.call<Record<string, unknown>>('artifact.read', {
+    mode: 'download', video_task_id, project_id, artifact_id,
+  })
+  const handle = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
+  const path = receipt?.content_path
+  if (receipt?.status !== 'hit' || receipt.artifact_id !== artifact_id || receipt.size !== size ||
+      receipt.sha256 !== sha256 || receipt.mime !== 'video/mp4' || typeof path !== 'string' ||
+      !new RegExp('^/studio/dashboards/' + handle + '/content/' + handle + '$').test(path)) throw Error('成片回执不一致')
+  const response = await fetch(path, {credentials:'same-origin', mode:'same-origin', redirect:'error', cache:'no-store'})
+  if (response.status !== 200 || response.headers.get('content-type')?.split(';')[0] !== 'video/mp4'
+      || Number(response.headers.get('content-length')) !== size) throw Error('成片不可用')
+  const file = await response.blob()
+  if (file.size !== size) throw Error('成片长度不符')
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()))
+  if (Array.from(hash, x => x.toString(16).padStart(2, '0')).join('') !== sha256) throw Error('成片校验失败')
+  return file
+}

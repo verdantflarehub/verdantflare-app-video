@@ -108,6 +108,7 @@ def build_wujie_dashboard_bundle(
             "optionalCapabilities": [
                 "navigation.openApp",
                 "video.creation",
+                "artifact.read",
             ],
             "appApiPolicyRef": "video-mcp-dashboard-v1",
             "keepAlive": True,
@@ -447,6 +448,16 @@ def _shared_result(record: TaskRecord | None) -> bool:
         return True
     return bool(record and record.video_task_id.startswith("vec-") and record.authority
                 and record.authority.get("user_id") != (CALLER.get() or {}).get("user_id"))
+
+
+def dashboard_order(payload):
+    # Keep internal storage references and version IDs in the order journal.
+    if not isinstance(payload, dict):
+        return payload
+    return {k: dashboard_order(v) if isinstance(v, dict) else
+            [dashboard_order(item) for item in v] if isinstance(v, list) else v
+            for k, v in payload.items() if k not in {
+                "content_ref", "store_id", "version_id", "download_path", "artifact_upload_id"}}
 
 
 def public_task(record, store=None, ratings_store=None, catalog=None, *, naming=None, ui_fields=None):
@@ -1090,7 +1101,7 @@ class Dashboard:
             if record.order_id in order_rows:
                 order = order_rows[record.order_id]
                 item["order_summary"] = {k: order[k] for k in ("readable_count", "output_count", "mismatch_count", "recovery_count")}
-                item["order"] = next(o for o in order["outputs"] if o["task_id"] == record.video_task_id)
+                item["order"] = dashboard_order(next(o for o in order["outputs"] if o["task_id"] == record.video_task_id))
             else:
                 order_payload = self._order_payload(record)
                 if order_payload is not None:
@@ -1201,7 +1212,7 @@ class Dashboard:
         if not (record.order_id or record.service == "higgsfield"):
             return None
         from .generation_orders import snapshot as order_snapshot
-        payload = order_snapshot(record)
+        payload = dashboard_order(order_snapshot(record))
         payload["can_recover"] = bool(
             record.runtime_task_id and record.status == "failed"
             and payload["collection"] not in {"stored", "expired"}
@@ -1262,11 +1273,14 @@ class Dashboard:
                     value["references"].append({"kind": kind, "purpose": purpose, **artifact.model_dump()})
                 except (ArtifactError, ValueError):
                     value["references"].append({"kind": kind, "purpose": purpose, "unavailable": True})
-        artifact_id = (record.delivery or {}).get("final_artifact_id") or record.artifact_id
-        if artifact_id:
-            value["artifact"] = artifacts_store.get(artifact_id, record.project_id).model_dump()
         if record.service in {"higgsfield", "google-flow"} and record.status == "succeeded":
-            value.update(self.member_adapter(record).public_result(record))
+            from .native_orders import film_receipt
+            film = film_receipt(self.executor, record)
+            value.update(artifact_id=film["artifact_id"], runtime_route=record.service,
+                         quoted_credits=(record.provider_state or {}).get("quoted_credits"))
+        artifact_id = (record.delivery or {}).get("final_artifact_id") or record.artifact_id
+        if artifact_id and record.service not in {"higgsfield", "google-flow"}:
+            value["artifact"] = artifacts_store.get(artifact_id, record.project_id).model_dump()
         return value
 
     def member_adapter(self, record):
@@ -1428,16 +1442,15 @@ class Dashboard:
             return _error_response(
                 request, "media_unavailable", 404, code="MEDIA_UNAVAILABLE", always_include_code=True
             )
+        if record.service in {"higgsfield", "google-flow"}:
+            return JSONResponse({"error": "artifact_id_required"}, status_code=410,
+                                headers={"Cache-Control": "no-store"})
         artifact_id = (record.delivery or {}).get("final_artifact_id") or record.artifact_id
         if artifact_id:
             artifact = artifacts_store.get(artifact_id, record.project_id)
             source_path = Path(artifacts_store.content_path(artifact))
             media_type = artifact.media_type or "video/mp4"
             digest = artifact.sha256
-        elif record.service in {"higgsfield", "google-flow"}:
-            source_path = Path(self.member_adapter(record).content_path(record))
-            media_type = "video/mp4"
-            digest = str((record.media or {}).get("sha256") or "")
         else:
             return _error_response(
                 request, "media_unavailable", 404, code="MEDIA_UNAVAILABLE", always_include_code=True
@@ -1829,6 +1842,7 @@ class Dashboard:
                     raise ValueError("invalid_order_action")
                 value = await run_in_threadpool(order_action, adapter, record.video_task_id,
                                                 action.rsplit("/", 1)[1], body["operation_id"])
+                value = dashboard_order(value)
             elif action.endswith(("/content", "/receipt")):
                 from .native_orders import film_receipt
                 tasks_store, _, ratings_store = self._stores(request)

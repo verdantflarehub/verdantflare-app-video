@@ -102,7 +102,7 @@ class TestVideoWujieDashboard(unittest.TestCase):
             self.assertEqual(decl["dashboard"]["entryRef"], "dashboard/index.html")
             self.assertEqual(decl["dashboard"]["appApiPolicyRef"], "video-mcp-dashboard-v1")
             self.assertEqual(decl["dashboard"]["requiredCapabilities"], ["app.request", "navigation.request"])
-            self.assertEqual(decl["dashboard"]["optionalCapabilities"], ["navigation.openApp", "video.creation"])
+            self.assertEqual(decl["dashboard"]["optionalCapabilities"], ["navigation.openApp", "video.creation", "artifact.read"])
 
             computed_artifact_digest = "sha256:" + hashlib.sha256(r_idx.content).hexdigest()
             self.assertEqual(decl["dashboard"]["artifactDigest"], computed_artifact_digest)

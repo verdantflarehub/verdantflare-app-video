@@ -9,6 +9,7 @@ import {
   extractSubPath,
   extractThemeMode,
   fetchChunkedMediaBlob,
+  readOrderFilm,
   fetchDashboardData,
   fetchTaskThumbnailBlob,
   getWujieHost,
@@ -69,7 +70,7 @@ type Task = {
   aspect_ratio?: string | null
   title_revision?: number
   content_rating?: string
-  media?: { width?: number; height?: number; frame_rate?: number | string; frames?: number; duration_seconds?: number; sha256?: string }
+  media?: { size?: number; width?: number; height?: number; frame_rate?: number | string; frames?: number; duration_seconds?: number; sha256?: string }
   timing?: { total_seconds?: number | null }
   delivery?: { final_artifact_id?: string | null; timing?: { chain_active_seconds?: number | null } } | null
 }
@@ -582,7 +583,8 @@ async function loadTaskDetailMedia(task: Task, rev: number) {
   if (task.status === 'succeeded' && (finalArtId || isNativeVideo)) {
     detailVideoLoading.value = true
     try {
-      const blob = finalArtId && task.service !== 'tela'
+      const blob = ['higgsfield', 'google-flow'].includes(task.service) ? await readOrderFilm(task)
+        : finalArtId && task.service !== 'tela'
         ? await fetchChunkedMediaBlob('artifact', finalArtId, token.value, base, task.artifact?.media_type || 'video/mp4')
         : await fetchChunkedMediaBlob('task', task.video_task_id, token.value, base, 'video/mp4')
       if (operatorTask(task.video_task_id)) {
@@ -1015,6 +1017,7 @@ onMounted(() => {
           prompt: task.prompt,
           cover: () => fetchTaskThumbnailBlob(id, token.value, base),
           media: async () => {
+            if (['higgsfield', 'google-flow'].includes(task.service)) return readOrderFilm(task)
             const file = await fetchChunkedMediaBlob(art ? 'artifact' : 'task',art || id,token.value,base,'video/mp4')
             if (id.startsWith('vec-') || task.artifact?.sha256)
               await verifySource(file, task.artifact?.sha256, task.artifact?.size ?? task.artifact?.size_bytes)

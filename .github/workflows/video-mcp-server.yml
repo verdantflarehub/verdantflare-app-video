@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 env:
   SERVICE: video-mcp-server
-  VERSION: 0.18.17
+  VERSION: 0.18.18
 jobs:
   build:
     if: github.ref == 'refs/heads/release' || (github.ref == 'refs/heads/dev' && contains(github.event.head_commit.message, '[dev:creation]'))
@@ -116,7 +116,7 @@ jobs:
                   "sdkMajor": 1,
                   "minimumSdkVersion": "1.1.0",
                   "requiredCapabilities": ["app.request", "navigation.request"],
-                  "optionalCapabilities": ["navigation.openApp", "video.creation"],
+                  "optionalCapabilities": ["navigation.openApp", "video.creation", "artifact.read"],
                   "appApiPolicyRef": "video-mcp-dashboard-v1",
                   "keepAlive": True,
               },
