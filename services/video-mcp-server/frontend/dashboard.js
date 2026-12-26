@@ -104,7 +104,14 @@ const serviceDisplayNames = {
   interpolate: "Frame Interpolation", regenerate_2k: "H3 Regenerate 2K", character_swap: "H3-Character-Swap", lipsync: "LatentSync 1.6", depth: "Depth Anything", world_reconstruct: "WorldMirror 2.0",
 };
 const taskModel = (task) => generationServices.has(task.service) ? task.presentation?.model_label || "未记录模型" : "";
+const taskBrand = task => {
+  const p = task.presentation;
+  const brand = globalThis.videoChannelBrand;
+  return brand?.(p?.channel_id) || brand?.(p?.channel_label) || brand?.(task.route)
+    || brand?.(task.service) || brand?.(p?.channel_icon) || (localProcessingServices.has(task.service) && brand?.('local'));
+};
 const taskRoute = (task) =>
+  taskBrand(task)?.name ||
   task.presentation?.channel_label ||
   (localProcessingServices.has(task.service)
     ? "本地"
@@ -116,7 +123,7 @@ const localChannelLogo = '<svg class="channel-logo" width="14" height="14" viewB
 const falChannelLogo = '<svg class="channel-logo" width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false"><rect width="24" height="24" rx="6" fill="#6C3AED"/><path d="M8.5 7H15.5M8.5 12H13.5M8.5 7V17" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="15.5" cy="15.5" r="1.8" fill="#4CE39A"/></svg>';
 const channelLogo = (task) => {
   const icon = task.presentation?.channel_icon;
-  if (icon === "google-flow" || task.service === "google-flow") return '<svg class="channel-logo" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect width="24" height="24" rx="6" fill="#1a73e8"/><path d="M5 15c3-7 5-7 7 0s4 6 7-1" stroke="white" stroke-width="2" stroke-linecap="round"/></svg>';
+  if (globalThis.videoChannelBrand) return taskBrand(task)?.icon || '';
   if (icon === "higgsfield") return higgsfieldLogo;
   if (icon === "local" || localProcessingServices.has(task.service)) return localChannelLogo;
   if (icon === "fal" || task.presentation?.channel_label === "fal.ai" || task.route === "fal" || task.service === "fal") return falChannelLogo;

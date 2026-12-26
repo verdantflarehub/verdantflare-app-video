@@ -75,7 +75,7 @@ test('fal H3 modes share one card without borrowing quotas or claiming a task-si
   assert.match(html, /1 个端点已接入执行适配 · 2 个仅目录收录/);
   assert.doesNotMatch(html, /端点 ID|<code>minimax\/h3/);
   assert.doesNotMatch(html, /≤ 50MB|24FPS/);
-  assert.match(nodes['[data-catalog-count]'].textContent, /1 个模型卡片 · 3 条目录能力/);
+  assert.match(nodes['[data-catalog-count]'].textContent, /1 张模型卡 \/ 3 条能力/);
   view.filters.query = '图生视频';
   view.renderResults();
   assert.equal((nodes['[data-catalog-results]'].innerHTML.match(/data-catalog-card/g) || []).length,1);
@@ -429,10 +429,40 @@ test('empty channels are hidden from results, dropdown, and channel count', () =
   assert.match(html, /<h2>即梦<\/h2>/);
   assert.doesNotMatch(html, /apimart|chatgpt|midjourney|空可用渠道|渠道目录暂不可用/);
   assert.doesNotMatch(root.innerHTML, /apimart|chatgpt|midjourney|空可用渠道/);
-  assert.match(nodes['[data-catalog-count]'].textContent, /1 个模型卡片 · 1 条目录能力 · 1 个渠道/);
+  assert.match(nodes['[data-catalog-count]'].textContent, /1 渠道 \/ 1 张模型卡 \/ 1 条能力/);
 
   // Empty search result also does not render unavailable channel banners.
   view.filters.query = 'nonexistent-model';
   view.renderResults();
   assert.doesNotMatch(nodes['[data-catalog-results]'].innerHTML, /apimart|chatgpt|midjourney|渠道目录暂不可用/);
+});
+
+test('website notice is read-only, permission sensitive and replaced by the real channel', () => {
+  const context = vm.createContext({ URL });
+  vm.runInContext(readFileSync(new URL('../frontend/model-catalog.js', import.meta.url), 'utf8'), context);
+  const nodes = {};
+  const root = { addEventListener() {}, removeEventListener() {},
+    querySelectorAll: () => [], querySelector: selector => nodes[selector] ??= {} };
+  const view = new context.VideoCatalogView(root, async () => ({}));
+  const base = {state:'ready', snapshot_id:'one', channels:[], groups:[], conflicts:[]};
+  const notice = {channel_id:'muse', media:'video', state:'website_only'};
+  const results = () => nodes['[data-catalog-results]'].innerHTML;
+  view.set({...base, catalog_notices:[notice]});
+  assert.match(results(), /Muse Video/);
+  assert.doesNotMatch(results(), /data-catalog-card|data-open-operator/);
+  assert.match(nodes['[data-catalog-count]'].textContent, /0 渠道 \/ 0 张模型卡 \/ 0 条能力/);
+  view.filters.channel = 'muse';
+  view.set(base);
+  assert.doesNotMatch(results(), /Muse Video/);
+  assert.equal(view.filters.channel, 'all');
+  view.set({...base, snapshot_id:'two', catalog_notices:[notice], channels:[{id:'muse',models:[
+    {id:'real',display_name:'Registered',business_type:'video_generation',billing_modes:[],team_profiles:[],supplier_profiles:[]}
+  ]}],groups:[{id:'real',entries:[{channel_id:'muse',entry_id:'real'}]}]});
+  assert.match(results(), /Registered/);
+  assert.doesNotMatch(results(), /只读说明/);
+  for (const id of ['google','google-flow','grok','jimeng','muse']) {
+    assert.ok(context.videoChannelBrand(id)?.icon);
+    assert.notEqual(context.videoChannelBrand(id).icon,context.videoChannelBrand('local').icon);
+  }
+  assert.equal(context.videoChannelBrand('unknown'),undefined);
 });

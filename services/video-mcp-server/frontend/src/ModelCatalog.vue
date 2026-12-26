@@ -24,4 +24,4 @@ watch(() => props.token, () => { if (!isWujie) { view?.clear(); if (props.token)
 watch(() => props.base, () => { if (!isWujie) { view?.clear(); refresh() } })
 onBeforeUnmount(() => { if (timer) clearInterval(timer); document.removeEventListener('visibilitychange', refresh); view?.destroy() })
 </script>
-<template><div ref="root" /></template>
+<template><div class="mcp-video-catalog" ref="root" /></template>

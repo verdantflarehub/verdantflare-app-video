@@ -23,6 +23,7 @@ function setup() {
     refreshBusiness() {}, clearBusiness() {}, clearTaskDetail() {}, taskDisplayName: t => t.title || t.video_task_id,
   });
   vm.runInContext(script, context);
+  vm.runInContext(readFileSync(new URL('../frontend/model-catalog.js', import.meta.url), 'utf8'), context);
   const flush = () => { while (microtasks.length) microtasks.shift()() };
   return { listeners, messages, revoked, nodes, flush, run: code => vm.runInContext(code, context) };
 }
@@ -625,7 +626,8 @@ test('Google Flow keeps its membership name, icon and generated video preview', 
     presentation:{is_generation:true,channel_id:'google-flow',channel_label:'Google Flow',channel_icon:'google-flow',model_label:'Veo Lite'},
     prompt:'scene',media:{sha256:'a'.repeat(64)}});
   assert.equal(view.run(`taskRoute(${task})`), 'Google Flow');
-  assert.match(view.run(`channelLogo(${task})`), /#1a73e8/);
+  assert.match(view.run(`channelLogo(${task})`), /#4285F4/);
+  assert.equal(view.run(`channelLogo(${task})`), view.run("channelLogo({service:'google'})"));
   assert.equal(view.run(`taskPrompt(${task})`), 'scene');
   assert.equal(view.run(`taskResolution(${task})`), '');
 });

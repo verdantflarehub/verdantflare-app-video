@@ -1,7 +1,5 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import higgsfieldLogo from '../assets/higgsfield.svg?raw'
-import jimengLogo from '../assets/jimeng.svg?raw'
 import { mountCreation } from './creation.js'
 import './creation.css'
 import WorkActions from './WorkActions.vue'
@@ -273,13 +271,19 @@ const queueReasonLabels: Record<string, string> = {
 const filtered = computed(() => tasks.value)
 const hasMore = computed(() => total.value > 0 && tasks.value.length < total.value && page.value * 24 < total.value)
 const modelName = (task: Task) => generation.has(task.service) ? (task.presentation?.model_label || '未记录模型') : (operations[task.service] || '视频处理')
-const routeName = (task: Task) => task.presentation?.channel_label || (localProcessing.has(task.service) ? '本地' : '未记录渠道')
+type ChannelBrand = {name:string; icon:string}
+const taskBrand = (task: Task) => {
+  const lookup = (globalThis as typeof globalThis & {videoChannelBrand: (key?: string) => ChannelBrand | undefined}).videoChannelBrand
+  const p = task.presentation
+  return lookup(p?.channel_id) || lookup(p?.channel_label) || lookup(task.route) || lookup(task.service)
+    || lookup(p?.channel_icon) || (localProcessing.has(task.service) ? lookup('local') : undefined)
+}
+const routeName = (task: Task) => taskBrand(task)?.name || task.presentation?.channel_label || (localProcessing.has(task.service) ? '本地' : '未记录渠道')
 function previewSource(task: Task) {
   const engine = task.service === 'h3-fasth3' ? 'FastH3' : task.service === 'h3-singularity' ? 'Singularity' : ''
   const label = task.presentation?.model_label || modelName(task)
   return [label, routeName(task), engine && !label.includes(engine) && engine].filter(Boolean).join(' · ')
 }
-const isLocalIcon = (task: Task) => task.presentation?.channel_icon === 'local' || localProcessing.has(task.service)
 const isDrainingQueue = (task: Task) => Boolean(task.status === 'queued' && task.gpu_queue && (task.gpu_queue.lease_state === 'draining' || task.gpu_queue.waiting_reason === 'draining_peer' || task.gpu_queue.blocking_reason === 'draining_evictable_peer'))
 const isOriginalOnlyOrder = (task: Task) => Boolean(task.order?.delivery === 'original_only' || task.order?.can_recover)
 const orderStage = (value: string) => ({
@@ -382,7 +386,6 @@ const taskDuration = (task: Task) => {
   if (Number.isFinite(frames) && frames > 0 && fps != null && fps > 0) return `${Math.round((frames / fps) * 10) / 10}S`
   return ''
 }
-const isFalChannel = (task: Task) => task.presentation?.channel_icon === 'fal' || task.presentation?.channel_label === 'fal.ai' || task.route === 'fal' || task.service === 'fal'
 const date = (value?: string | null) => value ? new Date(value).toLocaleString() : '—'
 const duration = (task: Task) => {
   const chain = task.delivery?.timing?.chain_active_seconds
@@ -1139,7 +1142,7 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <p class="business-muted">
-                <span>模型：{{ modelName(detailTask) }} × {{ routeName(detailTask) }}</span>
+                <span>模型：{{ modelName(detailTask) }} × <i v-if="taskBrand(detailTask)" class="channel-logo" aria-hidden="true" v-html="taskBrand(detailTask)?.icon" /> {{ routeName(detailTask) }}</span>
                 <span v-if="taskResolution(detailTask)"> · {{ taskResolution(detailTask) }}</span>
                 <span v-if="detailTask.aspect_ratio"> · {{ detailTask.aspect_ratio }}</span>
                 <span v-if="taskDuration(detailTask)"> · {{ taskDuration(detailTask) }}</span>
@@ -1257,7 +1260,7 @@ onBeforeUnmount(() => {
           <p v-if="loading" class="empty">正在读取任务…</p>
           <p v-else-if="error" class="empty">{{ error }} <span v-if="lastQueryAt">上次更新 {{ lastQueryAt }}</span> <button class="button" @click="load()">重试</button></p>
           <p v-else-if="!filtered.length" class="empty">暂无匹配记录，请清除筛选后重试。</p>
-          <div v-else-if="viewMode === 'gallery'" class="model-results grid"><article v-for="task in filtered" :key="task.video_task_id" data-testid="task-card" class="model-card" :class="{ 'menu-open': openMenuId === task.video_task_id }" role="link" tabindex="0" :aria-label="`查看 ${task.title || '视频任务'}`" @click="openTask(task)" @keydown.enter.self="openTask(task)"><div class="card-thumb-wrap"><img v-if="thumbUrls[task.video_task_id]" :src="thumbUrls[task.video_task_id]" alt="生成视频首帧" class="card-thumb-img" /><span v-else class="thumb-placeholder" :class="{ 'thumb-error': thumbErrors[task.video_task_id] }"><span>{{ thumbStatusText(task) }}</span><button v-if="thumbErrors[task.video_task_id]" type="button" class="button thumb-retry-btn" @click.stop="fetchThumbnail(task, true)">重试首帧</button></span><div class="task-identity generation-identity" :title="`${modelName(task)} × ${routeName(task)}`"><strong class="identity-model">{{ modelName(task) }}</strong><span class="identity-separator" aria-hidden="true">×</span><strong class="identity-channel"><svg v-if="task.service === 'google-flow'" class="channel-logo" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect width="24" height="24" rx="6" fill="#1a73e8"/><path d="M5 15c3-7 5-7 7 0s4 6 7-1" stroke="white" stroke-width="2" stroke-linecap="round"/></svg><i v-else-if="task.presentation?.channel_icon === 'higgsfield'" class="channel-logo" aria-hidden="true" v-html="higgsfieldLogo" /><i v-else-if="task.presentation?.channel_icon === 'jimeng' || task.service === 'jimeng' || task.route === 'jimeng'" class="channel-logo" aria-hidden="true" v-html="jimengLogo" /><svg v-else-if="isLocalIcon(task)" class="channel-logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg><svg v-else-if="isFalChannel(task)" class="channel-logo" width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#6C3AED"/><path d="M8.5 7H15.5M8.5 12H13.5M8.5 7V17" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="15.5" cy="15.5" r="1.8" fill="#4CE39A"/></svg>{{ routeName(task) }}</strong></div><span class="card-badges"><span v-if="task.content_rating === 'nsfw'" class="badge-tag badge-nsfw" data-rating="nsfw" title="受限制内容">NSFW</span><span class="badge-status" :class="[task.status, { draining: isDrainingQueue(task), 'original-only': isOriginalOnlyOrder(task) }]">{{ statusLabel(task) }}</span></span><div class="card-times"><span>{{ date(task.created_at) }}</span><span>总耗时 {{ duration(task) }}</span></div></div><div class="card-body"><div><div class="card-title-row">{{ task.title || '视频任务' }}</div><p class="card-prompt">{{ task.service === 'world_reconstruct' ? (task.prompt || operations[task.service]) : (generation.has(task.service) ? (task.prompt || '未提供提示词') : operations[task.service] || '视频处理') }}</p><p v-if="queueReasonText(task)" class="card-queue-reason" data-testid="card-queue-reason">阻塞原因：{{ queueReasonText(task) }}</p></div><div class="card-footer"><div class="model-tags"><span v-if="task.presentation?.generation_code" class="generation-type" tabindex="0" :title="task.presentation.generation_label" :data-tooltip="task.presentation.generation_label" :aria-label="`${task.presentation.generation_code} · ${task.presentation.generation_label}`">{{ task.presentation.generation_code }}</span><span v-if="generation.has(task.service) && taskResolution(task)">{{ taskResolution(task) }}</span><span v-if="generation.has(task.service) && task.aspect_ratio">{{ task.aspect_ratio }}</span><span v-if="taskDuration(task)">{{ taskDuration(task) }}</span><span v-if="generation.has(task.service)">{{ taskFps(task) }}</span></div>
+          <div v-else-if="viewMode === 'gallery'" class="model-results grid"><article v-for="task in filtered" :key="task.video_task_id" data-testid="task-card" class="model-card" :class="{ 'menu-open': openMenuId === task.video_task_id }" role="link" tabindex="0" :aria-label="`查看 ${task.title || '视频任务'}`" @click="openTask(task)" @keydown.enter.self="openTask(task)"><div class="card-thumb-wrap"><img v-if="thumbUrls[task.video_task_id]" :src="thumbUrls[task.video_task_id]" alt="生成视频首帧" class="card-thumb-img" /><span v-else class="thumb-placeholder" :class="{ 'thumb-error': thumbErrors[task.video_task_id] }"><span>{{ thumbStatusText(task) }}</span><button v-if="thumbErrors[task.video_task_id]" type="button" class="button thumb-retry-btn" @click.stop="fetchThumbnail(task, true)">重试首帧</button></span><div class="task-identity generation-identity" :title="`${modelName(task)} × ${routeName(task)}`"><strong class="identity-model">{{ modelName(task) }}</strong><span class="identity-separator" aria-hidden="true">×</span><strong class="identity-channel"><i v-if="taskBrand(task)" class="channel-logo" aria-hidden="true" v-html="taskBrand(task)?.icon" />{{ routeName(task) }}</strong></div><span class="card-badges"><span v-if="task.content_rating === 'nsfw'" class="badge-tag badge-nsfw" data-rating="nsfw" title="受限制内容">NSFW</span><span class="badge-status" :class="[task.status, { draining: isDrainingQueue(task), 'original-only': isOriginalOnlyOrder(task) }]">{{ statusLabel(task) }}</span></span><div class="card-times"><span>{{ date(task.created_at) }}</span><span>总耗时 {{ duration(task) }}</span></div></div><div class="card-body"><div><div class="card-title-row">{{ task.title || '视频任务' }}</div><p class="card-prompt">{{ task.service === 'world_reconstruct' ? (task.prompt || operations[task.service]) : (generation.has(task.service) ? (task.prompt || '未提供提示词') : operations[task.service] || '视频处理') }}</p><p v-if="queueReasonText(task)" class="card-queue-reason" data-testid="card-queue-reason">阻塞原因：{{ queueReasonText(task) }}</p></div><div class="card-footer"><div class="model-tags"><span v-if="task.presentation?.generation_code" class="generation-type" tabindex="0" :title="task.presentation.generation_label" :data-tooltip="task.presentation.generation_label" :aria-label="`${task.presentation.generation_code} · ${task.presentation.generation_label}`">{{ task.presentation.generation_code }}</span><span v-if="generation.has(task.service) && taskResolution(task)">{{ taskResolution(task) }}</span><span v-if="generation.has(task.service) && task.aspect_ratio">{{ task.aspect_ratio }}</span><span v-if="taskDuration(task)">{{ taskDuration(task) }}</span><span v-if="generation.has(task.service)">{{ taskFps(task) }}</span></div>
               <WorkActions :id="task.video_task_id" :open="openMenuId === task.video_task_id"
                 :rated="task.content_rating === 'nsfw'" :busy="actionBusy"
                 @toggle="toggleMenu(task)" @close="closeMenu" @edit="editTaskTitle(task)"
@@ -1287,7 +1290,7 @@ onBeforeUnmount(() => {
                     <div class="table-sub">{{ task.prompt || operations[task.service] || '—' }}</div>
                     <div v-if="queueReasonText(task)" class="card-queue-reason">{{ queueReasonText(task) }}</div>
                   </td>
-                  <td>{{ modelName(task) }} × {{ routeName(task) }}</td>
+                  <td>{{ modelName(task) }} × <i v-if="taskBrand(task)" class="channel-logo" aria-hidden="true" v-html="taskBrand(task)?.icon" /> {{ routeName(task) }}</td>
                   <td>{{ [taskResolution(task), task.aspect_ratio, taskDuration(task)].filter(Boolean).join(' · ') || '—' }}</td>
                   <td><span class="badge-status" :class="[task.status, { draining: isDrainingQueue(task), 'original-only': isOriginalOnlyOrder(task) }]">{{ statusLabel(task) }}</span></td>
                   <td>
@@ -1308,7 +1311,7 @@ onBeforeUnmount(() => {
           <div ref="sentinelRef" class="market-filter-row"><span v-if="loadingMore">正在加载更多任务…（已加载 {{ filtered.length }} / 共 {{ total }} 条）</span><template v-else-if="loadMoreError"><span>加载更多失败：{{ loadMoreError }}（已保留 {{ filtered.length }} / 共 {{ total }} 条）</span><button class="button" @click="loadMore">重试加载</button></template><template v-else-if="hasMore"><span>已加载 {{ filtered.length }} / 共 {{ total }} 条</span><button class="button" @click="loadMore">加载更多</button></template><span v-else-if="total > 0">已加载全部 {{ total }} 条任务</span></div>
         </section>
 
-        <section v-else-if="active === 'models'" data-testid="models-view" class="market-wrap business-section"><h1>模型服务</h1><p class="business-muted">按模型或渠道查看用途、规格与资料状态。</p><ModelCatalog :token="token" :base="base" /></section>
+        <section v-else-if="active === 'models'" data-testid="models-view" class="market-wrap business-section"><h1>模型服务</h1><ModelCatalog :token="token" :base="base" /></section>
 
         <section v-else-if="active === 'mcp'" data-testid="mcp-view" class="market-wrap business-section">
           <h1>MCP 服务</h1>

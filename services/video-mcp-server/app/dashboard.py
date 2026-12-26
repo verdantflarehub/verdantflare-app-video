@@ -1737,6 +1737,11 @@ class Dashboard:
                 _require_history_identity()
             if action == "/api/model-catalog":
                 value = self.executor.catalog_view()
+                # Dashboard-only metadata, separate from executable capabilities and routes.
+                if value.get("state") != "error":
+                    value = {**value, "catalog_notices": [
+                        {"channel_id": "muse", "media": "video", "state": "website_only"}
+                    ]}
             elif action == "/api/capabilities":
                 value = self.executor.capabilities()
             elif action == "/api/dashboard" and request.method == "GET":
