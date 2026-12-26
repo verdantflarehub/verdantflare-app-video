@@ -752,6 +752,30 @@ class ComfyUIVideoAdapter:
                 params[name] = self._resolve_media(rec.project_id, actor, params[name], prefix)
         return params
 
+    def quote(self, args):
+        request, _, entry, actor = self.normalize(
+            project_id=args["project_id"], prompt=args["prompt"], model=args.get("model"),
+            duration_seconds=args.get("duration_seconds", 5), aspect_ratio=args.get("aspect_ratio"),
+            references=args.get("references"), mode=args.get("mode"), resolution=args.get("resolution"),
+            quality_profile=args.get("quality_profile"), workflow_params=args.get("workflow_params"))
+        if actor.get("caller_verified") != "true":
+            raise PermissionError()
+        status, body = self._call_headless(
+            tool_name="comfyui.budget", actor=actor, timeout=5,
+            arguments={"tool": "api.invoke", "arguments": {
+                "project_id": request["project_id"], "endpoint_slug": entry["endpoint_slug"],
+                "version": entry["version"], "params": request["workflow_params"]}})
+        quote = body.get("structuredContent", body)
+        error = quote.get("error") if isinstance(quote, dict) else None
+        code = str(error.get("code", "")).lower() if isinstance(error, dict) else ""
+        if status in (401, 403) or code in {"unauthorized", "forbidden", "project_access_denied"}:
+            raise PermissionError()
+        if code in {"invalid_argument", "invalid_parameters"}:
+            raise ValueError()
+        if status != 200 or body.get("isError") or error:
+            return entry, None
+        return entry, quote
+
     def _call_headless(
         self,
         *,

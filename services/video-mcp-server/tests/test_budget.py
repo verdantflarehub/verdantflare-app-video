@@ -131,3 +131,34 @@ def test_jimeng_quote_never_exposes_balance_or_source_task():
         assert result["status"] == "unknown" and result["items"][0]["amount"] is None
         assert adapter.client.post.call_count == 1
         assert adapter.client.post.call_args.args[0].endswith("/v1/budget")
+
+
+def test_pinned_workflow_budget():
+    entry = dict(endpoint_slug="demo", version="1.0.0")
+    params = dict(prompt="private")
+    quote = dict(tool="api.invoke", status="unknown", points=None,
+                 items=[dict(source="comfyui", unit=None, amount=None)],
+                 basis=dict(**entry, output_modality="video", specifications=[dict(steps=12, prompt="private")]))
+    adapter = server.executor.comfyui
+    normalized = (dict(project_id="p", workflow_params=params), "", entry, dict(caller_verified="true"))
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(adapter, "normalize", return_value=normalized),
+          patch.object(adapter, "_call_headless", return_value=(200, {"structuredContent": quote})) as downstream):
+        def read():
+            return query("video.create", route="comfyui", project_id="p", prompt="private", model="comfyui:demo@1.0.0")
+
+        result = read()
+        downstream.assert_called_once()
+        assert downstream.call_args.kwargs["tool_name"] == "comfyui.budget"
+        envelope = downstream.call_args.kwargs["arguments"]
+        assert envelope == {"tool": "api.invoke", "arguments": dict(**entry, project_id="p", params=params)}
+        assert result["basis"]["workflow"]["specifications"] == [{"steps": 12}]
+        assert result["status"] == "unknown" and len(result["items"]) == 1
+        assert "private" not in json.dumps(result)
+        quote.update(status="estimated", points="1.25", items=[dict(source="comfyui", unit="credits", amount="0")])
+        result = read()
+        assert result["items"] == quote["items"] and result["points"] == "1.25"
+        quote["basis"]["version"] = "2.0.0"
+        assert read()["status"] == "unknown"
+        downstream.side_effect = PermissionError()
+        assert read()["error"]["code"] == "project_access_denied"

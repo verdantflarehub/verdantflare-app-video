@@ -87,6 +87,42 @@ def price(executor, actor, route, args, basis):
     return adapter.preflight(dict(request, prompt="budget"), channel_account_id=args.get("channel_account_id")).get("quote")
 
 
+def workflow_quote(result, workflow, quote):
+    """Accept only a single pinned invocation. Never copy raw provider metadata."""
+    basis = quote.get("basis") if isinstance(quote, dict) else None
+    if (not isinstance(basis, dict) or quote.get("tool") != "api.invoke"
+            or basis.get("output_modality") != "video"
+            or any(basis.get(k) != workflow[k] for k in ("endpoint_slug", "version"))):
+        return result
+    specs = basis.get("specifications", [])
+    if not isinstance(specs, list) or any(not isinstance(row, dict) for row in specs):
+        return result
+    keys = ("width", "height", "batch_size", "frames", "num_frames", "steps", "length")
+    details = {k: workflow[k] for k in ("endpoint_slug", "version")}
+    details["specifications"] = [{k: row[k] for k in keys if type(row.get(k)) is int and row[k] > 0}
+                                 for row in specs]
+    for key in ("node_count", "output_nodes", "media_count"):
+        if type(basis.get(key)) is int:
+            details[key] = basis[key]
+    result["basis"]["workflow"] = details
+    items, points = quote.get("items"), quote.get("points")
+    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+        return result
+    item = items[0]
+    amount, unit = item.get("amount"), item.get("unit")
+    if (item.get("source") != "comfyui" or "amount" not in item
+            or any(x is not None and (not isinstance(x, str) or not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", x))
+                   for x in (amount, points))
+            or (unit is not None and (not isinstance(unit, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,40}", unit)))
+            or (amount is not None and not unit)):
+        return result
+    status = "estimated" if amount is not None else "unknown"
+    if quote.get("status") == status:
+        result.update(status=status, items=[dict(source="comfyui", amount=amount, unit=unit)],
+                      points=points, reason=None if amount is not None else "rate_unknown")
+    return result
+
+
 def estimate(executor, authorize, tool, args, schema):
     if not schema or not tool.startswith("video.") or tool == "video.budget":
         return {"error": {"code": "tool_not_found"}}
@@ -140,6 +176,11 @@ def estimate(executor, authorize, tool, args, schema):
     item = dict(source=route, unit=UNITS.get(route), amount=None)
     result["items"] = [item]
     try:
+        if route == "comfyui":
+            if args.get("image_guides") or args.get("postprocess"):
+                return result
+            workflow, quote = executor.comfyui.quote(args)
+            return workflow_quote(result, workflow, quote)
         quote = price(executor, actor, route, args, basis)
         if route in {"google", "grok", "fal", "jimeng"}:
             if not isinstance(quote, dict) or quote.get("unit") != UNITS[route]:
