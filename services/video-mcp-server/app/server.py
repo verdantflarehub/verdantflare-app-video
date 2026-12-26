@@ -206,6 +206,11 @@ class VideoServer(MCPServer):
             return _result(_task_summary(reply.structured_content or {}))
         if name not in TOOLS or not isinstance(arguments, dict):
             return await super().call_tool(name, arguments, context)
+        model = arguments.get("model")
+        if (arguments.get("route") in (None, "local", "comfyui") and isinstance(model, str)
+                and model.strip().startswith("comfyui:")):
+            # Published workflows resolve fixed media directly against their exposed slots.
+            return await super().call_tool(name, arguments, context)
         try:
             frames = frame_pair(arguments)
             if frames:

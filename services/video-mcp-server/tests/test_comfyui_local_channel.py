@@ -1,6 +1,7 @@
 """Tests for ComfyUI published workflow dynamic projection and execution in Video MCP."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import io
@@ -103,6 +104,9 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
         self.cancel_calls: list[dict[str, object]] = []
         self.invoke_calls: list[dict[str, object]] = []
         self.upload_commits: list[str] = []
+        self.station_requests = []
+        self.versions = {}
+        self.drop_resolve = None
         self.video_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomsynthetic-comfyui-video"
         self.video_sha256 = hashlib.sha256(self.video_bytes).hexdigest()
         self.out_version = dict(store_id=INSTANCE_ID, artifact_id=STUDIO_OUT_ART,
@@ -133,6 +137,8 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
 
         def transport_handler(req: httpx.Request) -> httpx.Response:
             path = req.url.path
+            if path.startswith("/v2/artifacts/"):
+                self.station_requests.append((req.method, path))
             if path == "/internal/v1/project/open" and req.method == "POST":
                 if req.headers.get("Authorization") != "Bearer video-project-token-1234567890":
                     return httpx.Response(401, json={"error": "unauthorized"})
@@ -175,6 +181,13 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                 )
             if path == "/v2/artifacts/media/resolve":
                 self.assertEqual(req.headers["X-Project-Id"], PROJ_A)
+                fixed = json.loads(req.content)["artifact_id"]
+                if fixed in self.versions:
+                    response = httpx.Response(self.resolve_status, json=self.versions[fixed])
+                    if self.drop_resolve == fixed:
+                        self.drop_resolve = None
+                        raise httpx.ReadTimeout("resolve response lost", request=req)
+                    return response
                 if json.loads(req.content) == {"project_id": PROJ_A, "artifact_id": self.fixed_output}:
                     return httpx.Response(self.resolve_status, json=self.out_version)
                 self.assertEqual(json.loads(req.content), {"project_id": PROJ_A, "artifact_id": self.media_id})
@@ -312,6 +325,77 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                 with mock.patch.dict(self.version, {key: value}), self.assertRaises(ValueError):
                     resolve(local)
         self.assertEqual(self.upload_commits, [])
+
+    def test_mcp_fixed_workflow_retries_without_upload(self):
+        from app.artifact_output import uuid7
+        spec = _video_workflow_spec()
+        params = {}
+        for index, (name, kind, mime) in enumerate((("mask", "mask", "image/png"),
+                                                   ("clip", "video", "video/mp4"),
+                                                   ("last_frame", "image", "image/png"))):
+            spec["exposed_inputs"].append(dict(name=name, param_type="artifact_" + kind, required=False,
+                                                node_id=str(30 + index), input_key=name))
+            version = dict(self.version, version_id=uuid7(), artifact_id=uuid7(), mime=mime)
+            params[name] = "vfa1_" + version["version_id"]
+            self.versions[params[name]] = version
+        self.versions[self.media_id] = self.version
+        first = dict(artifact_id=self.media_id, purpose="first_frame")
+        last = dict(artifact_id=params.pop("last_frame"), purpose="last_frame")
+        args = dict(project_id=PROJ_A, model="comfyui:wan-i2v-local@1.0.0", route="local",
+                    prompt="lantern", references=dict(images=[first]), workflow_params=params)
+
+        def call(tool, **kw):
+            return asyncio.run(server.mcp.call_tool("video." + tool, dict(args, **kw)))
+
+        token = CALLER.set(dict(organization_id=ORG_A, user_id=USER_A))
+        self.addCleanup(CALLER.reset, token)
+        self.assertTrue(call("preflight", references=dict(images=[first, last]), workflow_params={}).is_error)
+        with mock.patch(__name__ + "._video_workflow_spec", return_value=spec):
+            for fixed in (self.media_id, *params.values()):
+                self.drop_resolve = fixed
+                self.assertTrue(call("create", idempotency_key="workflow-one").is_error)
+                self.assertIsNone(self.drop_resolve)
+                self.assertFalse(self.invoke_calls)
+            pre = call("preflight")
+            self.assertFalse(pre.is_error, pre.content)
+            self.assertEqual({r["slot"]: r["artifact_id"] for r in pre.structured_content["reference_mapping"]},
+                             dict(params, first_frame=self.media_id))
+            ids = []
+            for key in ("workflow-one", "workflow-one", "workflow-two"):
+                result = call("create", idempotency_key=key)
+                self.assertFalse(result.is_error, result.content)
+                ids.append(result.structured_content["video_task_id"])
+            self.assertEqual(ids[0], ids[1])
+            self.assertNotEqual(ids[1], ids[2])
+            self.assertEqual(len(self.invoke_calls), 2)
+            for invocation in self.invoke_calls:
+                for slot, fixed in dict(params, first_frame=self.media_id).items():
+                    self.assertEqual(invocation["params"][slot], fixed)
+                self.assertNotIn("last_frame", invocation["params"])
+            self.assertTrue(call("preflight", references=dict(images=[last])).is_error)
+            self.assertTrue(call("preflight", references=dict(images=[first, first])).is_error)
+            for pair in ([last, first], [first, last]):
+                result = call("create", references=dict(images=pair), idempotency_key="workflow-pair")
+                self.assertFalse(result.is_error, result.content)
+            self.assertEqual(len(self.invoke_calls), 3)
+            self.assertEqual(self.invoke_calls[-1]["params"]["first_frame"], self.media_id)
+            self.assertEqual(self.invoke_calls[-1]["params"]["last_frame"], last["artifact_id"])
+            self.resolve_status = 403
+            self.assertTrue(call("create", idempotency_key="workflow-one").is_error)
+            self.assertEqual(len(self.invoke_calls), 3)
+        self.assertEqual(set(self.station_requests), {("POST", "/v2/artifacts/media/resolve")})
+
+    def test_single_frame_can_use_one_unambiguous_image_slot(self):
+        actor = dict(organization_id=ORG_A, user_id=USER_A, caller_verified="true")
+        spec = dict(exposed_inputs=[dict(name="input", param_type="artifact_image", required=True)])
+        args = dict(project_id=PROJ_A, actor=actor, prompt="test", duration_seconds=5, aspect_ratio=None,
+                    references=dict(images=[dict(artifact_id=self.media_id, purpose="first_frame")]),
+                    workflow_params={}, spec=spec)
+        bind = self.executor.comfyui._validate_and_map_inputs
+        self.assertEqual(bind(**args)[0], {"input": self.media_id})
+        spec["exposed_inputs"].append(dict(name="other", param_type="artifact_image", required=False))
+        with self.assertRaises(ValueError):
+            bind(**args)
 
     def test_fixed_mask_video_and_revocation(self):
         provider = self.executor.comfyui

@@ -432,6 +432,8 @@ class ComfyUIVideoAdapter:
         normalized_refs: dict[str, list[dict[str, str]]] = {}
         local_by_kind: dict[str, list[str]] = {"images": [], "videos": [], "audios": []}
         reference_mapping: list[dict[str, str]] = []
+        frame_roles = ("first_frame", "last_frame")
+        named_frames = {}
         for kind, limit in limits.items():
             raw_list = refs.get(kind, [])
             if not isinstance(raw_list, list) or len(raw_list) > limit:
@@ -443,11 +445,31 @@ class ComfyUIVideoAdapter:
                     raise ValueError("invalid_reference")
                 art_id = entry.get("artifact_id")
                 purpose = str(entry.get("purpose") or "").strip()
-                if not art_id or not purpose:
+                if not isinstance(art_id, str) or not art_id.startswith("vfa1_") or not purpose:
                     raise ValueError("invalid_reference")
                 fixed = self._resolve_media(project_id, actor, art_id, expected_prefix)
-                local_by_kind[kind].append(fixed)
+                if purpose in frame_roles:
+                    slot_name = purpose
+                    if purpose == "first_frame" and purpose not in exposed_by_name and len(raw_list) == 1:
+                        candidates = [n for n, spec_slot in exposed_by_name.items()
+                                      if (spec_slot.get("param_type") or spec_slot.get("type")) == "artifact_image"
+                                      and n != "last_frame" and n not in supplied]
+                        if len(candidates) == 1:
+                            slot_name = candidates[0]
+                    slot = exposed_by_name.get(slot_name, {})
+                    if (kind != "images" or slot_name in supplied or slot_name in named_frames
+                            or (slot.get("param_type") or slot.get("type")) != "artifact_image"):
+                        raise ValueError("invalid_reference")
+                    named_frames[slot_name] = fixed
+                else:
+                    local_by_kind[kind].append(fixed)
                 normalized_refs[kind].append({"artifact_id": fixed, "purpose": purpose})
+
+        if named_frames:
+            supplied.update(named_frames)
+            normalized_refs["images"].sort(key=lambda ref: {"first_frame": 0, "last_frame": 1}.get(ref["purpose"], 2))
+        if "last_frame" in supplied and "first_frame" not in supplied:
+            raise ValueError("invalid_reference")
 
         # Auto-bind standard MCP parameters into exposed workflow slots when not explicitly supplied.
         if "prompt" in exposed_by_name and "prompt" not in supplied and isinstance(prompt, str) and prompt.strip():
@@ -526,11 +548,11 @@ class ComfyUIVideoAdapter:
                     raise ValueError(f"workflow_param_length:{name}")
                 resolved_params[name] = val
             elif ptype in {"artifact_image", "artifact_mask", "artifact_video"}:
-                if not isinstance(val, str) or not val.strip():
+                if not isinstance(val, str) or not val.startswith("vfa1_"):
                     raise ValueError(f"invalid_workflow_artifact:{name}")
                 prefix = "video/" if ptype == "artifact_video" else "image/"
                 kind = "videos" if prefix == "video/" else "images"
-                resolved_params[name] = (val if val in local_by_kind[kind]
+                resolved_params[name] = (val if name in named_frames or val in local_by_kind[kind]
                                          else self._resolve_media(project_id, actor, val, prefix))
                 reference_mapping.append({"slot": name, "artifact_id": resolved_params[name], "kind": ptype})
             else:
