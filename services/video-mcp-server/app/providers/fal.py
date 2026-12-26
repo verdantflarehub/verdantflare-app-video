@@ -548,7 +548,8 @@ class FalAdapter:
             raise ChannelError('provider_protocol_error', source='fal', accepted=False) from None
         result = {key: value[key] for key in ('schema_version', 'channel_id', 'can_submit', 'blocked_reason',
                   'pricing', 'observed_at', 'account_id', 'admission_scope') if key in value}
-        result.update(status='validated', model=request['model'], route='fal', input_digest=digest)
+        result.update(status='validated', model=request['model'], route='fal', input_digest=digest,
+                      reference_mapping=request['references'])
         if not value['can_submit']:
             result['error'] = channel_error({'reason_code': value.get('blocked_reason')}, source='fal', accepted=False).public()
             result['blocked_reason'] = result['error']['code']

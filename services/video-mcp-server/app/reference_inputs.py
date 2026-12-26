@@ -1,4 +1,4 @@
-"""Bind H3 references to private cache entries and verify the actual tag order."""
+"""Bind video references to private cache entries and verify the actual tag order."""
 import hashlib
 import json
 
@@ -19,12 +19,14 @@ def applies(executor, args):
                                      and all(k in KINDS and v == [] for k, v in refs.items()))
 
 
-def validate(refs):
+def validate(refs, limits=None):
     if not isinstance(refs, dict) or set(refs) - KINDS.keys():
         raise ValueError("invalid_reference")
+    if limits is None:
+        limits = {**{k: v[1] for k, v in KINDS.items()}, "total": 12}
     total = 0
     for kind, items in refs.items():
-        if not isinstance(items, list) or len(items) > KINDS[kind][1]:
+        if not isinstance(items, list) or len(items) > limits[kind]:
             raise ValueError("invalid_reference")
         total += len(items)
         for item in items:
@@ -33,16 +35,20 @@ def validate(refs):
             fixed, purpose = item["artifact_id"], item["purpose"]
             if (not isinstance(fixed, str) or not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:])
                     or not isinstance(purpose, str) or not 1 <= len(purpose.strip()) <= 1000
-                    or kind != "images" and purpose.strip() in ("first_frame", "last_frame")
+                    or purpose.strip() == "first_frame" and (kind != "images" or purpose != "first_frame")
                     or purpose.strip() == "last_frame"):
                 raise ValueError("invalid_reference")
-    if total > 12:
+    if total > limits.get("total", sum(limits.values())):
         raise ValueError("invalid_reference")
 
 
-def bind(executor, authorize, args):
+def bind(executor, authorize, args, *, cloud=False):
     refs, project = args["references"], args.get("project_id")
-    validate(refs)
+    if cloud:
+        from .cloud_inputs import limits
+        validate(refs, limits(executor, args))
+    else:
+        validate(refs)
     if any(value is not None and key.endswith("_artifact_id") for key, value in args.items()):
         raise ValueError("invalid_reference")
     local, expected = {}, []
@@ -62,6 +68,10 @@ def bind(executor, authorize, args):
                 raise ValueError("reference_unavailable")
             asset = receipt["artifact"]["artifact_id"]
             local[kind].append(dict(artifact_id=asset, purpose=purpose))
+            if cloud:
+                expected.append((asset, dict(artifact_id=fixed, purpose=purpose, role=kind,
+                                             sha256=receipt["sha256"], size=receipt["size"])))
+                continue
             if kind == "videos" and receipt["media"]["has_audio"]:
                 audio += 1
                 expected.append((asset, dict(artifact_id=fixed, tag=f"<Audio {audio}>", role="video_soundtrack")))

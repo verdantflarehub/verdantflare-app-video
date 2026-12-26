@@ -197,7 +197,7 @@ class VideoServer(MCPServer):
                 reply = _result({"error": {"code": "processing_unavailable"}})
                 reply.is_error = True
                 return reply
-        from . import reference_inputs
+        from . import cloud_inputs, reference_inputs
         from .frame_inputs import TOOLS, bind_pair, frame_pair, h3_start
         if name in {"video.status", "video.list", "video.cancel"}:
             reply = await super().call_tool(name, arguments, context)
@@ -216,13 +216,18 @@ class VideoServer(MCPServer):
             reply.is_error = True
             return reply
         if not frames:
-            if not reference_inputs.applies(executor, arguments):
+            cloud = cloud_inputs.select(executor, arguments)
+            if cloud is None and not reference_inputs.applies(executor, arguments):
                 return await super().call_tool(name, arguments, context)
             try:
-                bound, expected = await asyncio.to_thread(reference_inputs.bind, executor, authorize, arguments)
+                bound, expected = await asyncio.to_thread(reference_inputs.bind, executor, authorize,
+                                                          cloud or arguments, cloud=cloud is not None)
                 reply = await super().call_tool(name, bound, context)
                 if reply.is_error:
                     raise ValueError("reference_unavailable")
+                if cloud is not None:
+                    return _result(cloud_inputs.project_reply(reply.structured_content or {}, expected,
+                                                              cloud["route"], name == "video.preflight"))
                 return _result(reference_inputs.project_reply(reply.structured_content or {}, expected,
                                                               name == "video.preflight"))
             except (ValueError, KeyError, PermissionError, ArtifactError, httpx.HTTPError, OSError) as exc:
@@ -1351,7 +1356,7 @@ def video_preflight(project_id: str, prompt: str = "",
                     outfit_image_artifact_id: str | None = None) -> types.CallToolResult:
     """Validate exact media and parameters and read the selected channel's real pricing and admission.
 
-    Paired frames require two fixed vfa1_ IDs in references.images with first_frame and last_frame purposes.
+    Use fixed vfa1_ IDs in references.images. A first_frame can stand alone. Add last_frame only for an end frame.
     """
     if "motion_transfer" in (operation, route, mode):
         authorize(executor.client, project_id)
@@ -1701,7 +1706,7 @@ def video_create(prompt: str,
                   upscale: str | None = None) -> types.CallToolResult:
     """Create an asynchronous video generation task.
 
-    Paired frames require two fixed vfa1_ IDs in references.images with first_frame and last_frame purposes.
+    Use fixed vfa1_ IDs in references.images. A first_frame can stand alone. Add last_frame only for an end frame.
     """
     forwarded = _forward_h3_generation("video.create", model=model, route=route, project_id=project_id, idempotency_key=idempotency_key,
                                        prompt=prompt, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
@@ -1740,7 +1745,7 @@ def video_generate(project_id: str, idempotency_key: str, model: str, prompt: st
                   upscale: str | None = None) -> types.CallToolResult:
     """Generate with a business model and an explicitly selected runtime route.
 
-    Paired frames require two fixed vfa1_ IDs in references.images with first_frame and last_frame purposes.
+    Use fixed vfa1_ IDs in references.images. A first_frame can stand alone. Add last_frame only for an end frame.
 
 
     `route` selects a configured channel such as h3-sol, h3-vdn, or fal.

@@ -151,8 +151,7 @@ class ImageImportTest(unittest.TestCase):
         payload = dict(reference_mapping=[dict(row, path="private")], input_digest="private")
         self.assertEqual(project_reply(payload, expected, False), dict(reference_mapping=[public]))
 
-    def test_h3_mixed_fixed_references(self):
-        import asyncio
+    def mixed_sources(self):
         import subprocess
         video, sound = self.root / "test.mp4", self.root / "test.wav"
         subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=blue:s=320x240:r=24",
@@ -169,7 +168,7 @@ class ImageImportTest(unittest.TestCase):
                                   sha256=hashlib.sha256(raw).hexdigest()), raw)
             refs[kind] = [dict(artifact_id=fixed, purpose="reference")]
         refs["images"].append(dict(refs["images"][0], purpose="identity"))
-        reads, seen = [], []
+        reads = []
 
         def station(request):
             self.assertEqual(request.headers["x-project-id"], PROJECT)
@@ -180,11 +179,147 @@ class ImageImportTest(unittest.TestCase):
             reads.append(key)
             return httpx.Response(200, content=assets[key][1])
 
+        self.station = station
+        return assets, refs, reads
+
+    def test_jimeng_mixed_fixed_references(self):
+        import asyncio
+        assets, refs, reads = self.mixed_sources()
+        adapter = self.executor.jimeng
+        submitted = []
+
+        def gateway(request):
+            if request.url.path == "/health":
+                return httpx.Response(200, json={"status": "ok", "authorized": True})
+            self.assertEqual(request.url.path, "/v1/calls")
+            submitted.append(json.loads(request.content))
+            return httpx.Response(200, json=dict(call_id="jm_0123456789abcdef", state="accepted", accepted=1))
+
+        args = dict(project_id=PROJECT, prompt="move", route="jimeng", model="seedance_2_6",
+                    duration_seconds=6, aspect_ratio="16:9", references=refs)
+
+        def call(tool, **kw):
+            result = asyncio.run(server.mcp.call_tool("video." + tool, dict(args, **kw)))
+            self.assertNotIn("art_", result.content[0].text)
+            self.assertNotIn("base64", result.content[0].text)
+            self.assertEqual(json.loads(result.content[0].text), result.structured_content)
+            return result
+
+        with (httpx.Client(transport=httpx.MockTransport(gateway)) as client,
+              patch.object(adapter, "client", client),
+              patch.object(adapter, "_resolve_endpoint", return_value=("https://jimeng.test", "test")),
+              patch.object(self.executor, "require_channel")):
+            self.assertTrue(call("preflight", references=dict(images=refs["images"]*16)).is_error)
+            self.assertTrue(call("preflight", references=dict(images=refs["images"], audios=[
+                dict(artifact_id="art_local", purpose="voice")])).is_error)
+            self.assertEqual(reads, [])
+            pair = call("preflight", references=dict(images=refs["images"]))
+            self.assertFalse(pair.is_error, pair.content)
+            self.assertEqual(pair.structured_content["resolved_output"]["mode"], "reference_to_video")
+            many = call("preflight", references=dict(images=refs["images"]*5))
+            self.assertFalse(many.is_error, many.content)
+            quote = call("preflight")
+            self.assertFalse(quote.is_error, quote.content)
+            self.assertEqual(quote.structured_content["reference_mapping"], refs)
+            first = call("create", idempotency_key="jimeng-mixed")
+            self.assertFalse(first.is_error, first.content)
+            self.assertEqual(first.structured_content["reference_mapping"], refs)
+            again = call("generate", idempotency_key="jimeng-mixed")
+            self.assertEqual(first.structured_content["task_id"], again.structured_content["task_id"])
+            self.assertEqual(len(submitted), 1)
+            for kind, items in refs.items():
+                sent = submitted[0]["references"][kind]
+                self.assertEqual([x["purpose"] for x in sent], [x["purpose"] for x in items])
+                for row, item in zip(sent, items):
+                    self.assertEqual(base64.b64decode(row["data_base64"]), assets[item["artifact_id"]][1])
+            self.assertEqual(reads, list(assets))
+            self.deny = True
+            self.assertTrue(call("create", idempotency_key="jimeng-mixed").is_error)
+            self.assertEqual(len(submitted), 1)
+
+    def test_jimeng_rechecks_cached_bytes_before_submit(self):
+        first = dict(artifact_id="vfa1_" + REF["version_id"], purpose="reference")
+        args = dict(project_id=PROJECT, route="jimeng", references=dict(images=[first]))
+        from app.reference_inputs import bind
+        bound, _ = bind(self.executor, server.authorize, args, cloud=True)
+        refs = bound["references"]
+        record = self.asset_store.get(refs["images"][0]["artifact_id"], PROJECT)
+        path = self.asset_store.content_path(record)
+        path.write_bytes(bytes(record.size))
+        with self.assertRaisesRegex(ValueError, "source_integrity_failed"):
+            self.executor.jimeng._resolve_reference_artifacts(PROJECT, refs, include_bytes=True)
+
+    def test_cloud_adapter_preflights(self):
+        import asyncio
+        _, refs, reads = self.mixed_sources()
+        executor = self.executor
+
+        post = executor.client.post
+
+        def gateway(url, *, json, **kwargs):
+            if not str(url).startswith("https://fal.test/"):
+                return post(url, json=json, **kwargs)
+            import json as codec
+            model = json["model_id"]
+            digest = hashlib.sha256(codec.dumps([model, json["payload"]], sort_keys=True,
+                separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+            return httpx.Response(200, json=dict(schema_version=1, channel_id="fal", can_submit=True,
+                model_id=model, pricing=dict(model_id=model, input_digest=digest, amount=2)))
+
+        with (patch.object(executor, "require_channel"),
+              patch.object(executor.higgsfield, "authorize"),
+              patch.object(executor.higgsfield, "quote", return_value=dict(credits=2)),
+              patch.object(executor.google_flow, "authorize"),
+              patch.object(executor.google_flow, "check", return_value=2),
+              patch.object(executor.google, "preflight", return_value=dict(quoted_credits=2)),
+              patch.object(executor.fal, "gateway_url", "https://fal.test"),
+              patch.object(executor.fal, "gateway_token", "test"),
+              patch.object(executor.client, "post", side_effect=gateway)):
+            for route, model in (("higgsfield", "happy_wan"), ("google-flow", "veo-fast"),
+                                 ("google", None), ("fal", "minimax-h3-ref2va")):
+                with self.subTest(route=route):
+                    images = refs["images"][:1]
+                    args = dict(project_id=PROJECT, route=route, prompt="move", model=model,
+                                duration_seconds=8, aspect_ratio="16:9", references=dict(images=images))
+                    result = asyncio.run(server.mcp.call_tool("video.preflight", args))
+                    self.assertFalse(result.is_error, result.content)
+                    data = result.structured_content
+                    self.assertRegex(data["input_digest"], "^sha256:[a-f0-9]{64}$")
+                    self.assertEqual(data["reference_mapping"]["images"], images)
+                    self.assertEqual(data["pricing"]["amount"] if route == "fal" else data["quoted_credits"], 2)
+                    self.assertNotIn("art_", result.content[0].text)
+        self.assertEqual(len(reads), 1)
+
+    def test_cloud_reference_projection(self):
+        from app.cloud_inputs import project_reply
+        item = dict(artifact_id="vfa1_" + REF["version_id"], purpose="subject", role="images",
+                    sha256="a"*64, size=99)
+        expected = [("art_private", item)]
+        row = dict(item, artifact_id="art_private")
+        for key in ("artifact_id", "role", "purpose", "sha256", "size"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "reference_mapping_mismatch"):
+                project_reply(dict(reference_mapping=[{**row, key: "wrong"}]), expected, "jimeng", True)
+        for route in ("higgsfield", "google", "google-flow", "fal"):
+            data = dict(reference_mapping=dict(images=[dict(artifact_id="art_private", purpose="subject")]),
+                        resolved_output=dict(mode="reference_to_video", path="private"),
+                        can_submit=False, blocked_reason="not_ready", download_url="private",
+                        input_digest="art_private", pricing=dict(input_digest="private"))
+            public = project_reply(data, expected, route, True)
+            self.assertFalse(public["can_submit"])
+            self.assertNotIn("private", str(public))
+            data["reference_mapping"]["images"][0]["purpose"] = "wrong"
+            with self.assertRaisesRegex(ValueError, "reference_mapping_mismatch"):
+                project_reply(data, expected, route, True)
+
+    def test_h3_mixed_fixed_references(self):
+        import asyncio
+        assets, refs, reads = self.mixed_sources()
+        seen = []
+
         def forward(alias, payload, **kwargs):
             seen.append(payload["references"])
             return dict(status="queued", task_id="task", private=payload)
 
-        self.station = station
         args = dict(project_id=PROJECT, model="minimax-h3-ref2va", prompt="move", route="h3-singularity",
                     aspect_ratio="16:9", duration_seconds=6, references=refs,
                     mode="reference_to_video", quality_profile="du-0")

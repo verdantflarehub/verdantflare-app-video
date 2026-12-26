@@ -26,9 +26,7 @@ def frame_pair(args):
                   (args.get("mode") in (None, "image_to_video") or h3_start(args)) and
                   str(frames[0].get("artifact_id", "")).startswith("vfa1_") and
                   not refs.get("videos") and not refs.get("audios"))))
-    implicit_pair = args.get("route") == "jimeng" and not args.get("mode") and len(frames) == 2 and not (
-        refs.get("videos") or refs.get("audios"))
-    if (not single and not implicit_pair and args.get("mode") != MODE and "last_frame" not in purposes
+    if (not single and args.get("mode") != MODE and "last_frame" not in purposes
             and not (len(frames) > 1 and "first_frame" in purposes)):
         return None
     if (len(frames) != (1 if single else 2) or set(refs) - {"images", "videos", "audios"}

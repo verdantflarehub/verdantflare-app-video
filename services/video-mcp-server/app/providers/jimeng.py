@@ -254,6 +254,8 @@ class JimengAdapter:
                 entry: dict[str, Any] = {"artifact_id": record.artifact_id, "purpose": purpose}
                 if include_bytes:
                     raw = self.executor.artifacts.content_path(record).read_bytes()
+                    if len(raw) != record.size or hashlib.sha256(raw).hexdigest() != record.sha256:
+                        raise ValueError("source_integrity_failed")
                     entry["data_base64"] = base64.b64encode(raw).decode("ascii")
                 payload_refs[kind].append(entry)
         return mapping, payload_refs
