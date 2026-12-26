@@ -45,8 +45,54 @@ def metadata(path, kind):
     return info
 
 
-def resolve_input(store, project, kind, asset):
-    record = store.get(asset, project)
+def bind_inputs(executor, authorize, request):
+    from ..image_source import import_station
+    from ..imports import UUID7
+    from .apimart import MODELS, PIX, limits
+
+    model, project, refs = request["model"], request["project_id"], request["references"]
+    if model not in MODELS or not isinstance(refs, dict):
+        raise ValueError("invalid_references")
+    cap = limits(model)
+    total = 0
+    for kind, items in refs.items():
+        if (kind not in ("images", "videos", "audios", "documents")
+                or not isinstance(items, list) or len(items) > cap[kind]):
+            raise ValueError("invalid_references")
+        total += len(items)
+        if kind == "documents" and items:
+            raise ValueError("document_resolution_unavailable")
+        for item in items:
+            if not isinstance(item, dict) or set(item) - {"artifact_id", "ref_name"}:
+                raise ValueError("invalid_reference")
+            asset = item.get("artifact_id")
+            if not isinstance(asset, str) or not asset.startswith("vfa1_") or not UUID7.fullmatch(asset[5:]):
+                raise ValueError("invalid_reference")
+            if "ref_name" in item and (model != PIX or request.get("mode") != "reference"
+                                       or not isinstance(item["ref_name"], str) or not item["ref_name"].strip()):
+                raise ValueError("invalid_reference")
+    if total > cap["total"]:
+        raise ValueError("invalid_references")
+
+    bound = {}
+    for kind, items in refs.items():
+        for item in items:
+            asset = item["artifact_id"]
+            key = (project, kind, asset)
+            if key in bound:
+                continue
+            receipt = import_station(executor, authorize, project_id=project, artifact_id=asset,
+                image_task_id=None, source_content_ref=None, filename=None, size=None, sha256=None,
+                expected_kind=kind[:-1], purpose="reference",
+                idempotency_key="apimart-" + hashlib.sha256(json.dumps(key).encode()).hexdigest())
+            if receipt.get("status") != "committed" or receipt.get("artifact_id") != asset:
+                raise ValueError("reference_unavailable")
+            bound[key] = receipt["artifact"]["artifact_id"]
+    return bound
+
+
+def resolve_input(store, project, kind, asset, *, local_id=None):
+    record = store.get(local_id or asset, project)
     path = store.content_path(record)
     if path.is_symlink() or not 0 < record.size <= 100 * 1024**2 or record.size != path.stat().st_size:
         raise ValueError("invalid_reference_size")

@@ -14,6 +14,7 @@ from ..generation_orders import event, failed, matches_native
 from ..native_orders import finish_download, has_download, staged_path, transfer
 from ..tasks import TaskConflict
 from .apimart import identifier, MUSE, MODELS
+from .apimart_inputs import bind_inputs, resolve_input
 
 
 def probe(path):
@@ -42,15 +43,29 @@ class APIMartOrders:
         self.executor = executor
         self.tasks = executor.tasks
 
+    def _inputs(self, request):
+        bound = bind_inputs(self.executor, authorize, request)
+        fixed = {}
+
+        def resolve(*key):
+            if key not in fixed:
+                fixed[key] = resolve_input(self.executor.artifacts, *key, local_id=bound[key])
+            return fixed[key]
+
+        return fixed, resolve
+
     def preflight(self, **request):
         project = request["project_id"]
         actor = authorize(self.executor.client, project)
         self.executor.require_channel("apimart", request["model"])
-        from .apimart_inputs import resolve_input
+        _, resolve = self._inputs(request)
         adapter = self.executor.apimart
-        params = adapter.prepare(request, lambda *args: resolve_input(self.executor.artifacts, *args))
-        return adapter.exchange(actor["organization_id"], project, "/preflight", {
+        params = adapter.prepare(request, resolve)
+        result = adapter.exchange(actor["organization_id"], project, "/preflight", {
             "model": request["model"], "parameters": params, "account_id": identifier(request["channel_account_id"])})
+
+        return {key: result[key] for key in ("model", "reserved", "estimate_usd", "rate_version",
+                "can_submit", "blocked_reason", "currency") if isinstance(result.get(key), (str, int, float, bool))}
 
     def create(self, adapter, *, project_id, idempotency_key, **request):
         actor = authorize(self.executor.client, project_id)
@@ -64,6 +79,7 @@ class APIMartOrders:
         if request["model"] == MUSE and request["mode"] == "text_to_video" and request["aspect_ratio"] == "auto":
             request["aspect_ratio"] = "16:9"
         digest = hashlib.sha256(json.dumps(request, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        fixed, resolve = self._inputs(request)
         with self.tasks.exclusive():
             old = self.tasks.find_idempotency(project_id, idempotency_key)
             if old:
@@ -75,15 +91,6 @@ class APIMartOrders:
                     raise TaskConflict("idempotency_conflict")
                 return old
             self.executor.require_channel("apimart", request["model"])
-            from .apimart_inputs import resolve_input
-            fixed = {}
-
-            def resolve(project, kind, asset):
-                key = (project, kind, asset)
-                if key not in fixed:
-                    fixed[key] = resolve_input(self.executor.artifacts, project, kind, asset)
-                return fixed[key]
-
             params = adapter.prepare(request, resolve)
             source = params.get("source_video_task_id")
             if source:

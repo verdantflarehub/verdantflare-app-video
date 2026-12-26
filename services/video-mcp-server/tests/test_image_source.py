@@ -249,6 +249,81 @@ class ImageImportTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "source_integrity_failed"):
             self.executor.jimeng._resolve_reference_artifacts(PROJECT, refs, include_bytes=True)
 
+    def test_apimart_named_fixed_references(self):
+        import asyncio
+        import uuid
+        from app.providers import apimart_inputs
+        from app.providers.apimart import PIX, MUSE
+
+        adapter = self.executor.apimart
+        fixed = "vfa1_" + REF["version_id"]
+        images = [dict(artifact_id=fixed, ref_name=name) for name in ("boat", "ship")]
+        args = dict(project_id=PROJECT, route="apimart", model=PIX, mode="reference", prompt="move",
+                    references=dict(images=images), duration_seconds=5, aspect_ratio="16:9",
+                    channel_account_id="account")
+        sent = []
+
+        def gateway(request):
+            data = json.loads(request.content)
+            refs = data["parameters"]["references"]["images"]
+            if data["model"] == MUSE:
+                self.assertEqual(len(refs), 1)
+                self.assertEqual(refs[0]["artifact_id"], fixed)
+                self.assertNotIn("ref_name", refs[0])
+                return httpx.Response(200, json=dict(model=MUSE, reserved=False, estimate_usd="1"))
+            self.assertEqual([r["ref_name"] for r in refs], ["boat", "ship"])
+            self.assertTrue(all(r["artifact_id"] == fixed and r["version"] == "verified" for r in refs))
+            if request.url.path.endswith("/preflight"):
+                return httpx.Response(200, json=dict(model=PIX, reserved=False, estimate_usd="1", private=refs))
+            sent.append(data)
+            return httpx.Response(200, json=dict(model=PIX, call_id=str(uuid.uuid4()), task_id=data["task_id"],
+                accepted=1, status="queued", collection="pending", estimate_usd="1", rate_version="test",
+                settlement_usd=None))
+
+        def call(name, **kw):
+            result = asyncio.run(server.mcp.call_tool("video." + name, dict(args, **kw)))
+            self.assertNotIn("https://", result.content[0].text)
+            self.assertNotIn("art_private", result.content[0].text)
+            return result
+
+        with (patch.object(self.executor, "require_channel"),
+              patch.dict(os.environ, APIMART_VIDEO_REFERENCE_EXPORT="versioned-s3"),
+              patch.object(apimart_inputs.S3Archive, "from_environment") as factory,
+              httpx.Client(transport=httpx.MockTransport(gateway)) as client,
+              patch.object(adapter, "client", client), patch.object(adapter, "token", "a"*32),
+              patch.object(adapter, "url", "https://apimart.test")):
+            s3 = factory.return_value.client
+            s3.head_object.return_value = dict(VersionId="verified", ContentLength=len(self.raw),
+                ChecksumSHA256=base64.b64encode(hashlib.sha256(self.raw).digest()).decode())
+            s3.generate_presigned_url.return_value = "https://media.test/temporary"
+            self.assertTrue(call("preflight", references=dict(images=images + [dict(artifact_id="art_private")])).is_error)
+            pdf = call("preflight", model=MUSE, references=dict(documents=[dict(artifact_id=fixed)]))
+            self.assertTrue(pdf.is_error)
+            self.assertEqual(pdf.structured_content["error"]["code"], "document_resolution_unavailable")
+            self.assertNotIn("resolve", self.calls)
+            quote = call("preflight")
+            self.assertFalse(quote.is_error, quote.content)
+            self.assertEqual(quote.structured_content["estimate_usd"], "1")
+            task = call("create", idempotency_key="named")
+            self.assertFalse(task.is_error, task.content)
+            retry = call("generate", idempotency_key="named")
+            self.assertFalse(retry.is_error, retry.content)
+            self.assertEqual(task.structured_content["task_id"], retry.structured_content["task_id"])
+            self.assertEqual(s3.head_object.call_count, 2)
+            self.assertIn("/" + fixed + "/", s3.head_object.call_args.kwargs["Key"])
+            single = call("preflight", model=MUSE, mode="image_to_video",
+                          references=dict(images=[dict(artifact_id=fixed)]))
+            self.assertFalse(single.is_error, single.content)
+            s3.head_object.return_value["VersionId"] = "null"
+            refused = call("preflight")
+            self.assertTrue(refused.is_error)
+            self.assertEqual(refused.structured_content["error"]["code"], "reference_version_unavailable")
+            s3.put_object.assert_not_called()
+            self.assertEqual(self.calls.count("content"), 1)
+            self.deny = True
+            self.assertTrue(call("create", idempotency_key="named").is_error)
+            self.assertEqual(len(sent), 1)
+
     def test_cloud_adapter_preflights(self):
         import asyncio
         _, refs, reads = self.mixed_sources()
