@@ -1,9 +1,10 @@
 """Higgsfield member pages: project-authorized operations, no management proxy."""
+import io
 import json
-import os
 import threading
 
 import httpx
+from PIL import Image, ImageOps
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse, JSONResponse, Response
@@ -12,7 +13,9 @@ from starlette.routing import Route
 from . import titles
 from .artifacts import ArtifactError, ArtifactNotFound
 from .content_rating import include_nsfw_from_headers
-from .dashboard import Submission
+from .dashboard import Submission, bind_dashboard_references
+from .image_source import import_station
+from .imports import UUID7
 from .channel_errors import ChannelError
 from .tasks import TaskConflict, TaskNotFound
 
@@ -41,6 +44,20 @@ class MemberDashboard:
         self.adapter.authorize_record(record)
         return record
 
+    def bind_asset(self, project, fixed, kind):
+        if (not isinstance(project, str) or not UUID7.fullmatch(project)
+                or not isinstance(fixed, str) or not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:])
+                or kind not in ("image", "video")):
+            raise ValueError("invalid_reference")
+        receipt = import_station(self.executor, lambda _, pid: self.adapter.authorize(pid),
+            project_id=project, image_task_id=None, source_content_ref=None, artifact_id=fixed,
+            filename=None, size=None, sha256=None, purpose="member_reference",
+            idempotency_key="member/" + fixed, expected_kind=kind,
+            max_bytes=(10 if kind == "image" else 128) << 20)
+        if receipt.get("status") != "committed" or receipt.get("artifact_id") != fixed:
+            raise ValueError("invalid_reference")
+        return receipt
+
     def normalize(self, body):
         inputs = Submission.model_validate(body)
         if inputs.route != 'higgsfield' or not inputs.model:
@@ -50,6 +67,7 @@ class MemberDashboard:
         # This rejected supplier combination remains unavailable in the webpage.
         if inputs.model == 'grok_video_v15_lite' and inputs.references.images:
             raise MemberError('image_to_video_not_verified')
+        inputs = Submission.model_validate(bind_dashboard_references(self.executor, inputs.model_dump()))
         values = inputs.model_dump(exclude={'title', 'idempotency_key', 'route', 'quality_profile', 'postprocess', 'channel_account_id', 'workflow_params'})
         request, digest = self.adapter.normalize(**values)
         return inputs, request, digest
@@ -57,8 +75,8 @@ class MemberDashboard:
     def preflight(self, body):
         # Authorize before resolving any referenced content.
         self.identity(body.get('project_id'), body.get('idempotency_key'))
+        self.executor.require_channel('higgsfield', Submission.model_validate(body).model)
         inputs, request, digest = self.normalize(body)
-        self.executor.require_channel('higgsfield', inputs.model)
         if not self.adapter.enabled or not self.adapter.configured():
             raise MemberError('higgsfield_not_configured')
         quote = self.adapter.quote(request)
@@ -70,6 +88,8 @@ class MemberDashboard:
 
     def create(self, body):
         self.identity(body.get('project_id'), body.get('idempotency_key'))
+        if not self.executor.tasks.find_idempotency(body['project_id'], body['idempotency_key']):
+            self.executor.require_channel('higgsfield', Submission.model_validate(body).model)
         inputs, request, digest = self.normalize(body)
         with self.lock, self.executor.tasks.exclusive():
             old = self.executor.tasks.find_idempotency(inputs.project_id, inputs.idempotency_key)
@@ -110,42 +130,46 @@ class MemberDashboard:
                     'next_cursor':value.get('next_cursor','')}
         tasks_store, artifacts_store, ratings_store = self.dashboard._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers)
-        if action == 'assets':
+        if action == 'assets/bind':
+            if set(body) != {'project_id', 'artifact_id', 'kind'}:
+                raise ValueError('invalid_reference')
+            receipt = self.bind_asset(body['project_id'], body['artifact_id'], body['kind'])
+            return {'artifact_id': receipt['artifact_id'], 'sha256': receipt['sha256']}
+        if action == 'assets' or action.startswith('assets/') and action.endswith('/thumbnail'):
             project = query.get('project_id')
             self.adapter.authorize(project)
+            selected = None if action == 'assets' else action.split('/')[1]
             items = []
-            for path in artifacts_store.artifacts_root.glob('art_*/metadata.json'):
+            for fixed, native, meta in self.executor.imports.member_assets(project, selected):
+                if not include_nsfw and (ratings_store.is_nsfw(native) or ratings_store.is_nsfw(fixed)):
+                    continue
                 try:
-                    item = artifacts_store.get(path.parent.name, project)
-                    if not include_nsfw and ratings_store.is_nsfw(item.artifact_id):
-                        continue
-                    if item.media_type.startswith(('image/', 'video/')):
-                        items.append(item.model_dump())
+                    item = artifacts_store.get(native, project)
                 except (ArtifactError, ValueError):
                     continue
+                if (item.media_type not in ('image/png','image/jpeg','image/webp','video/mp4')
+                        or item.sha256 != meta['sha256'] or item.size != meta['size'] or item.media_type != meta['media_type']):
+                    continue
+                if selected:
+                    if not item.media_type.startswith('image/'):
+                        raise MemberError('not_found', 404)
+                    verified = self.bind_asset(project, fixed, 'image')
+                    if verified['artifact']['artifact_id'] != native:
+                        raise MemberError('not_found', 404)
+                    buf = io.BytesIO()
+                    with Image.open(artifacts_store.content_path(item)) as image:
+                        if image.width * image.height > 50_000_000:
+                            raise ValueError('unsupported_image_size')
+                        image.thumbnail((320, 320))
+                        ImageOps.exif_transpose(image).convert('RGB').save(buf, 'JPEG', quality=82)
+                    self.adapter.authorize(project)
+                    return Response(buf.getvalue(), media_type='image/jpeg',
+                                    headers={'Cache-Control':'private, no-store'})
+                items.append(dict(artifact_id=fixed, filename=item.filename, media_type=item.media_type,
+                                  size=item.size, sha256=item.sha256, created_at=item.model_dump()['created_at']))
+            if selected:
+                raise MemberError('not_found', 404)
             return {'items': sorted(items, key=lambda a:a['created_at'], reverse=True)}
-        if action.startswith('assets/') and action.endswith('/content'):
-            project = query.get('project_id')
-            self.adapter.authorize(project)
-            asset_id = action.split('/')[1]
-            if not include_nsfw and ratings_store.is_nsfw(asset_id):
-                raise MemberError('not_found', 404)
-            item = artifacts_store.get(asset_id, project)
-            if not item.media_type.startswith(('image/', 'video/')):
-                raise MemberError('not_found', 404)
-            return FileResponse(artifacts_store.content_path(item), media_type=item.media_type,
-                                headers={'Cache-Control':'private, no-store'})
-        if action.startswith('imports/'):
-            self.adapter.authorize(body.get('project_id'))
-            method = action.split('/')[1]
-            allowed = {'prepare','chunk','status','commit'}
-            if method not in allowed:
-                raise ValueError('invalid_import_operation')
-            if method == 'prepare' and os.path.splitext(body.get('filename',''))[1].lower() not in {'.jpg','.jpeg','.png','.webp','.mp4'}:
-                raise ValueError('unsupported_reference_media')
-            if method == 'prepare' and (type(body.get('size')) is not int or not 0 < body['size'] <= 128*1024*1024):
-                raise ValueError('unsupported_reference_size')
-            return getattr(self.executor.imports, method)(**body)
         if action == 'preflight':
             return self.preflight(body)
         if action == 'attempt':
@@ -199,6 +223,8 @@ class MemberDashboard:
 
     async def endpoint(self, request):
         try:
+            if request.url.path.startswith('/api/higgsfield/imports/'):
+                return JSONResponse({'error':'artifact_id_required'}, status_code=410, headers={'Cache-Control':'no-store'})
             raw = bytearray()
             if request.method == 'POST':
                 async for chunk in request.stream():
@@ -237,9 +263,9 @@ class MemberDashboard:
         return JSONResponse({'error':code}, status_code=status, headers={'Cache-Control':'no-store'})
 
     def routes(self):
-        get = ('projects','capabilities','assets','assets/{asset_id:str}/content','tasks','tasks/{task_id:str}',
+        get = ('projects','capabilities','assets','assets/{asset_id:str}/thumbnail','tasks','tasks/{task_id:str}',
                'tasks/{task_id:str}/content','tasks/{task_id:str}/thumbnail')
-        post = ('preflight','tasks','attempt','imports/prepare','imports/chunk','imports/status','imports/commit',
+        post = ('preflight','tasks','attempt','assets/bind','imports/prepare','imports/chunk','imports/status','imports/commit',
                 'tasks/{task_id:str}/result')
         return [Route('/api/higgsfield/'+path, self.endpoint, methods=[method])
                 for method, paths in [('GET',get),('POST',post)] for path in paths]

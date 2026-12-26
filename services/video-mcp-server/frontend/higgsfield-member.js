@@ -81,7 +81,7 @@
       const asset = assets.find(a => a.artifact_id === id);
       if (asset?.media_type.startsWith('image/')) {
         const img = document.createElement('img'); img.alt = asset.filename; card.prepend(img);
-        const path = 'assets/' + id + '/content?project_id=' + encodeURIComponent($('project').value);
+        const path = 'assets/' + id + '/thumbnail?project_id=' + encodeURIComponent($('project').value);
         if (urls.has(path)) img.src = urls.get(path); else media(path, img, epoch);
       }
     }
@@ -93,7 +93,8 @@
         if (el.checked) {
           const cap = capabilities.find(c => c.model === $('model').value), kind = a.media_type.startsWith('image/')?'images':'videos';
           const count = [...selected.values()].filter(a => a.kind === kind).length;
-          const limit = $('mode').value === 'image_to_video' ? (kind==='images'?1:0) : cap.reference_limits?.[kind] || 0;
+          const limit = $('mode').value === 'image_to_video' ? (kind==='images'?1:0) :
+            $('mode').value === 'first_last_frame_to_video' ? (kind==='images'?2:0) : cap.reference_limits?.[kind] || 0;
           if (count >= limit) { message('已达到当前模式的参考素材数量上限。', true); el.checked = false; return; }
           selected.set(a.artifact_id, { artifact_id:a.artifact_id, kind, purpose:kind==='images'?'identity':'motion' });
         } else selected.delete(a.artifact_id);
@@ -114,12 +115,19 @@
   }
   function body() {
     capture(); const references = {images:[],videos:[],audios:[]};
-    for (const a of selected.values()) references[a.kind].push({artifact_id:a.artifact_id,purpose:draft.mode==='image_to_video'?'first_frame':a.purpose});
+    for (const a of selected.values()) {
+      let purpose=a.purpose;
+      if(draft.mode==='image_to_video') purpose='first_frame';
+      if(draft.mode==='first_last_frame_to_video') purpose=references.images.length?'last_frame':'first_frame';
+      references[a.kind].push({artifact_id:a.artifact_id,purpose});
+    }
     if (!draft.project || !draft.model || !draft.prompt.trim()) throw Error('请选择项目、模型并填写提示词。');
     const capability = capabilities.find(c=>c.model===draft.model);
     if (capability?.can_submit !== true) throw Error(availability(capability) + '，请选择其他可用模型。');
     if (draft.mode !== 'text_to_video' && !selected.size) throw Error('请至少选择一项参考素材。');
-    return {project_id:draft.project,idempotency_key:attempt,title:draft.title||null,route:'higgsfield',model:draft.model,mode:draft.mode,prompt:draft.prompt,duration_seconds:Number(draft.duration),aspect_ratio:draft.ratio,resolution:draft.resolution,references};
+    const mode=draft.mode==='first_last_frame_to_video' && references.images.length===1 && !references.videos.length
+      && capability.modes.includes('image_to_video') ? 'image_to_video' : draft.mode;
+    return {project_id:draft.project,idempotency_key:attempt,title:draft.title||null,route:'higgsfield',model:draft.model,mode,prompt:draft.prompt,duration_seconds:Number(draft.duration),aspect_ratio:draft.ratio,resolution:draft.resolution,references};
   }
   function lockInputs(locked) { root.querySelectorAll('#hf-inputs input, #hf-inputs select, #hf-inputs textarea, #hf-upload').forEach(el => el.disabled = locked); }
   function updateQuoteButton() {
@@ -179,21 +187,19 @@
       else message('尚未查到持久化任务。保留本次提交，请稍后继续查询或联系维护人员；不会自动重发。');
     }catch(e){message(e.message,true);}finally{busy=false;}
   }
-  async function sha(bytes) { return [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))].map(b=>b.toString(16).padStart(2,'0')).join(''); }
   async function upload(files,generation) {
     const project=$('project').value;if(!project){message('请先选择项目。',true);return;} if(busy||pending)return;
     busy=true;lockInputs(true);invalidate();$('quote').disabled=true;
     try{for(const file of files){
       if(file.size> (file.type.startsWith('image/')?10:128)*1024*1024)throw Error('素材超过大小限制。');
-      const bytes=await file.arrayBuffer(),digest=await sha(bytes);
-      let state=await request('imports/prepare',{project_id:project,idempotency_key:'web/'+digest,filename:file.name,size:file.size,sha256:digest,purpose:'video_reference'});
-      state=await request('imports/status',{project_id:project,import_id:state.import_id});
-      while(state.offset<file.size){if(epoch!==generation) return;
-        const part=bytes.slice(state.offset,state.offset+state.chunk_max_bytes);let binary='';for(const byte of new Uint8Array(part))binary+=String.fromCharCode(byte);
-        $('upload-state').textContent=`${file.name} · ${Math.floor(state.offset/file.size*100)}%`;
-        state=await request('imports/chunk',{project_id:project,import_id:state.import_id,offset:state.offset,content_base64:btoa(binary),sha256:await sha(part)});
-      }
-      await request('imports/commit',{project_id:project,import_id:state.import_id});
+      $('upload-state').textContent=file.name+' · 正在核验素材…';
+      const response=await window.studioRequest('/artifacts/video-reference',{method:'POST',body:{project,file}});
+      if(!response.ok)throw Error('素材登记失败。');
+      const {artifactID,sha256}=await response.json();
+      if(epoch!==generation||$('project').value!==project)return;
+      const kind=file.type==='video/mp4'?'video':'image';
+      const bound=await request('assets/bind',{project_id:project,artifact_id:artifactID,kind});
+      if(bound.artifact_id!==artifactID||bound.sha256!==sha256)throw Error('素材核验失败。');
       if(epoch!==generation)return;$('upload-state').textContent=file.name+' · 已导入，请在素材列表中选择';
     }await loadAssets(generation);
     }catch(e){if(epoch===generation)message(e.message+' 上传中断时重新选择原文件可续传。',true);}

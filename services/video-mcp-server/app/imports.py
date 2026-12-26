@@ -60,6 +60,21 @@ class ImportStore:
         finally:
             db.close()
 
+    def member_assets(self, project_id, fixed=None):
+        # Only list fixed versions explicitly attached through the member page.
+        with self._transaction(write=False) as db:
+            rows = db.execute("""
+                SELECT u.station_id, i.artifact_id, i.metadata FROM station_uses u
+                JOIN imports i ON i.project=u.project AND i.id=u.import_id
+                WHERE u.project=? AND u.purpose='member_reference' AND u.idem='member/' || u.station_id
+                AND i.status='committed'
+                AND (? IS NULL OR u.station_id=?)""", (project_id, fixed, fixed)).fetchall()
+        for row in rows:
+            meta = json.loads(row["metadata"])
+            version = meta.get("source_content_ref", {}).get("version_id", "")
+            if (UUID7.fullmatch(version) and row["station_id"] == "vfa1_" + version == meta.get("station_id")):
+                yield row["station_id"], row["artifact_id"], meta
+
     def managed_binding(self, project_id, artifact_id):
         """Only committed server-verified imports can substitute for a fixed ID."""
         with self._transaction(write=False) as db:

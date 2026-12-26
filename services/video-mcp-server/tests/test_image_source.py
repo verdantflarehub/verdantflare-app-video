@@ -518,6 +518,66 @@ class ImageImportTest(unittest.TestCase):
             self.assertTrue(asyncio.run(server.mcp.call_tool("video.create", args)).is_error)
             self.assertEqual(len(seen), 2)
 
+    def test_member_fixed_upload_preview_and_start_reuse_one_read(self):
+        from app.dashboard import Dashboard
+        from app.member_dashboard import MemberDashboard
+        from starlette.applications import Starlette
+        from starlette.testclient import TestClient
+        buffer = io.BytesIO()
+        Image.new("RGB", (1280, 720)).save(buffer,"PNG")
+        self.raw = buffer.getvalue()
+        self.version.update(size=len(self.raw),sha256=hashlib.sha256(self.raw).hexdigest())
+        member = MemberDashboard(Dashboard(self.executor))
+        member.adapter.organization = ACTOR["organization_id"]
+        member.adapter.members = frozenset()
+        member.adapter.client.close()
+        member.adapter.client = self.client
+        fixed = "vfa1_" + REF["version_id"]
+        asset = dict(project_id=PROJECT, artifact_id=fixed, kind="image")
+        self.changes["source"] = dict(kind="user_import", project_id=PROJECT)
+        with TestClient(Starlette(routes=member.routes())) as client:
+            path = "/api/higgsfield/assets"
+            self.changes["size"] = (10 << 20) + 1
+            self.assertEqual(client.post(path+"/bind", json=asset).status_code,400)
+            self.assertNotIn("content",self.calls)
+            del self.changes["size"]
+            # A normal task may pick the same purpose string. It must not publish a member asset.
+            image_source.import_station(self.executor, server.authorize, project_id=PROJECT, artifact_id=fixed,
+                image_task_id=None, source_content_ref=None, filename=None, size=None, sha256=None,
+                purpose="member_reference", idempotency_key="video-reference-test")
+            self.assertEqual(client.get(path,params={"project_id":PROJECT}).json()["items"],[])
+            for _ in range(2):
+                bound = client.post(path+"/bind",json=asset)
+                self.assertEqual(bound.json(),dict(artifact_id=fixed,sha256=self.version["sha256"]))
+            listed = client.get(path,params={"project_id":PROJECT}).json()["items"]
+            self.assertEqual([a["artifact_id"] for a in listed],[fixed])
+            self.assertNotIn("content_ref",json.dumps(listed))
+            preview = path+"/"+fixed+"/thumbnail"
+            self.assertEqual(client.get(path+"/"+fixed+"/content",params={"project_id":PROJECT}).status_code,404)
+            thumb = client.get(preview,params={"project_id":PROJECT})
+            self.assertEqual(thumb.headers["content-type"], "image/jpeg")
+            self.assertEqual(Image.open(io.BytesIO(thumb.content)).size, (320, 180))
+            body = dict(project_id=PROJECT, route="higgsfield", model="minimax_h3", mode="image_to_video",
+                        duration_seconds=5, prompt="move", idempotency_key="member-ref",
+                        references={"images":[dict(artifact_id=fixed,purpose="first_frame")]})
+            with (patch.object(member.adapter,"enabled",True),patch.object(member.adapter,"configured",return_value=True),
+                  patch.object(self.executor,"require_channel"),
+                  patch.object(member.adapter,"quote",return_value=dict(credits=1,can_submit=True,blocked_reason=None,observed_at="now",expires_at="later")) as quote):
+                result = client.post("/api/higgsfield/preflight",json=body)
+                self.assertEqual(result.status_code,200,result.text)
+                self.assertEqual(quote.call_args.args[0]["mode"],"image_to_video")
+                self.assertNotIn("end_source",quote.call_args.args[0])
+                tasks = "/api/higgsfield/tasks"
+                created = client.post(tasks,json=body)
+                self.assertEqual(created.status_code,200,created.text)
+                task = created.json()["video_task_id"]
+                self.assertEqual(client.post(tasks,json=body).json()["video_task_id"],task)
+                self.assertEqual(len(member.dashboard.records()),1)
+                self.deny=True
+                self.assertEqual(client.get(preview,params={"project_id":PROJECT}).status_code,403)
+                self.assertEqual(client.post("/api/higgsfield/tasks",json=body).status_code,403)
+            self.assertEqual(self.calls.count("content"),1)
+
     def test_dashboard_binds_fixed_start_without_inventing_an_end(self):
         from app.dashboard import bind_dashboard_references, Submission
         from app.frame_inputs import MODE

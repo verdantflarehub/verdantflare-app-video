@@ -39,6 +39,19 @@ class MemberDashboardTest(unittest.TestCase):
     def post(self, path, body=None):
         return self.http.post('/api/higgsfield/'+path, json=self.body if body is None else body)
 
+    def test_retired_uploads_and_private_ids_do_not_create_tasks(self):
+        for op in ("prepare","chunk","status","commit"):
+            response = self.http.post("/api/higgsfield/imports/"+op, content=b"x"*(1024*1024+1))
+            self.assertEqual(response.status_code,410)
+        invalid = {"project_id":fixture.PROJECT,"kind":"image","artifact_id":"art_private"}
+        self.assertEqual(self.post("assets/bind",invalid).status_code,400)
+        self.assertEqual(self.post("assets/bind",dict(invalid,content_base64="bad")).status_code,400)
+        self.body.update(model="minimax_h3", mode="image_to_video", duration_seconds=5,
+                         references={"images":[{"artifact_id":"art_private","purpose":"first_frame"}]})
+        for op in ("preflight","tasks"):
+            self.assertEqual(self.post(op).status_code,400)
+        self.assertEqual(self.member.dashboard.records(),[])
+
     def test_quote_creates_no_task_and_does_not_lock_later_input(self):
         self.assertEqual(self.post('preflight').status_code,200)
         self.assertEqual(self.member.dashboard.records(),[])

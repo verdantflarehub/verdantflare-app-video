@@ -51,7 +51,7 @@ def import_moss(executor, authorize, **kwargs):
 
 def import_station(executor, authorize, *, project_id, image_task_id, source_content_ref,
                    artifact_id, filename, size, sha256, purpose, idempotency_key, approved_frame=None,
-                   expected_kind="image"):
+                   expected_kind="image", max_bytes=MAX_ARTIFACT_BYTES):
     ref = source_content_ref
     derive = artifact_id is not None and filename is None and size is None and sha256 is None
     mime = None if derive else FORMATS.get(Path(require_filename(filename)).suffix.lower(), "")
@@ -99,7 +99,7 @@ def import_station(executor, authorize, *, project_id, image_task_id, source_con
             if derive:
                 mime, size, sha256 = (version.get(k) for k in ("mime", "size", "sha256"))
                 ext = next((k for k, v in FORMATS.items() if mime == v and v.startswith(expected_kind + "/")), None)
-                if (not ext or type(size) is not int or not 0 < size <= MAX_ARTIFACT_BYTES
+                if (not ext or type(size) is not int or not 0 < size <= min(max_bytes, MAX_ARTIFACT_BYTES)
                         or not isinstance(sha256, str) or not SHA256.fullmatch(sha256)):
                     raise ValueError("image_source_mismatch")
                 filename = ("frame" if expected_kind == "image" else "reference") + ext
