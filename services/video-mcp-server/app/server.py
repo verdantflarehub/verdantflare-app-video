@@ -44,9 +44,37 @@ executor = VideoExecutor(artifacts, tasks)
 dashboard = Dashboard(executor)
 
 
+def _task_summary(data):
+    """Task polling is not a second result or file transfer endpoint."""
+    fields = ("task_id", "video_task_id", "project_id", "order_id", "status", "service", "route",
+              "runtime_route", "stage", "created_at", "updated_at", "needs_attention", "progress",
+              "request_id", "idempotency_key", "title", "operator_app_id", "canonical_tool",
+              "image_guidance", "input_digest", "cancellation", "acceptance", "generation", "collection",
+              "validation", "integrity", "output_id", "output_count", "stored_count", "readable_count",
+              "validated_count", "recovery_count", "mismatch_count", "total", "offset", "limit")
+    out = {k: data[k] for k in fields if isinstance(data.get(k), (str, int, float, bool))}
+    for key in ("order", "delivery", "collection"):
+        value = data.get(key)
+        if isinstance(value, dict):
+            out[key] = _task_summary(value)
+        elif key == "delivery" and isinstance(value, str):
+            out[key] = value
+    for key in ("tasks", "orders", "outputs"):
+        if isinstance(data.get(key), list):
+            out[key] = [_task_summary(item) for item in data[key] if isinstance(item, dict)]
+    error = data.get("error")
+    if isinstance(error, dict) and isinstance(error.get("code"), str):
+        out["error"] = {"code": error["code"], "retryable": error.get("retryable") is True}
+    return out
+
+
 class VideoServer(MCPServer):
     async def call_tool(self, name, arguments, context=None):
         if isinstance(arguments, dict):
+            if name == "video.result" and set(arguments) - {"video_task_id", "task_id", "execution_proof_only"}:
+                reply = _result({"error": {"code": "unsupported_parameter"}})
+                reply.is_error = True
+                return reply
             for key in budget.LIMITS:
                 if key in arguments:
                     reply = _result({"error": {"code": "unsupported_parameter", "field": key,
@@ -54,6 +82,11 @@ class VideoServer(MCPServer):
                     reply.is_error = True
                     return reply
         from .frame_inputs import TOOLS, bind_pair, frame_pair, h3_start
+        if name in {"video.status", "video.list", "video.cancel"}:
+            reply = await super().call_tool(name, arguments, context)
+            if reply.is_error:
+                return reply
+            return _result(_task_summary(reply.structured_content or {}))
         if name not in TOOLS or not isinstance(arguments, dict):
             return await super().call_tool(name, arguments, context)
         try:
@@ -209,13 +242,11 @@ VIDEO_TOOLS_SCHEMA = [
     },
     {
         "name": "video.result",
-        "description": "Retrieve final media artifacts and download URLs for a completed video task.",
+        "description": "Read the fixed final video receipt or request execution proof without collecting media.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "execution_proof_only": {"type": "boolean", "default": False},
-                "original": {"type": "boolean", "default": False,
-                             "description": "Explicitly request a verified original, including a specification mismatch."},
                 "task_id": {"type": "string", "description": "Video task ID"},
                 "video_task_id": {"type": "string", "description": "Alias for task_id"},
             },
@@ -331,14 +362,6 @@ VIDEO_TOOLS_SCHEMA = [
 VIDEO_TOOLS_SCHEMA.extend([
     {"name": "video.capabilities", "description": "Read host defaults, adapter limits and live Singularity readiness; readiness does not prove GPU generation acceptance.",
      "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "video.import", "description": "Import an allowed HTTPS asset or up to 3 MiB of PNG/JPEG/WebP bytes into Video; does not resolve central ContentRefs.",
-     "inputSchema": {"type": "object", "properties": {
-         "project_id": {"type": "string"}, "filename": {"type": "string"},
-         "expected_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
-         "source_url": {"type": "string"}, "content_base64": {"type": "string", "maxLength": 4194304},
-     }, "required": ["project_id", "filename", "expected_sha256"],
-     "oneOf": [{"required": ["source_url"], "not": {"required": ["content_base64"]}},
-               {"required": ["content_base64"], "not": {"required": ["source_url"]}}]}},
 ])
 registry = EtcdRegistry(domain="video", tools=VIDEO_TOOLS_SCHEMA, version=__version__)
 
@@ -1082,7 +1105,6 @@ def video_capabilities() -> types.CallToolResult:
     return _result({**caps, "operator_apps": operator_forward.capabilities()})
 
 
-@mcp.tool(name="video.import")
 @tool_errors
 def video_import(project_id: str, filename: str, expected_sha256: str,
                  source_url: str | None = None, content_base64: str | None = None) -> types.CallToolResult:
@@ -1096,7 +1118,6 @@ def video_import(project_id: str, filename: str, expected_sha256: str,
                     "download_path": artifacts.download_path(record.artifact_id)})
 
 
-@mcp.tool(name="video.import_prepare")
 @tool_errors
 def video_import_prepare(project_id: str, idempotency_key: str, filename: str, size: int,
                          sha256: str, purpose: str, source_content_ref: dict[str, str] | None = None,
@@ -1119,7 +1140,6 @@ def video_import_prepare(project_id: str, idempotency_key: str, filename: str, s
         filename=filename, size=size, sha256=sha256, purpose=purpose, source_content_ref=source_content_ref))
 
 
-@mcp.tool(name="video.import_chunk")
 @tool_errors
 def video_import_chunk(project_id: str, import_id: str, offset: int, content_base64: str, sha256: str) -> types.CallToolResult:
     """Append up to 512 KiB at the confirmed offset; identical repeated bytes are safe."""
@@ -1127,7 +1147,6 @@ def video_import_chunk(project_id: str, import_id: str, offset: int, content_bas
         content_base64=content_base64, sha256=sha256))
 
 
-@mcp.tool(name="video.import_status")
 @tool_errors
 def video_import_status(project_id: str, import_id: str) -> types.CallToolResult:
     """Read the durable offset and final immutable identity after an interrupted upload."""
@@ -1135,7 +1154,6 @@ def video_import_status(project_id: str, import_id: str) -> types.CallToolResult
         authorize_image=lambda: authorize(executor.client, project_id, require_write=False)))
 
 
-@mcp.tool(name="video.import_commit")
 def video_import_commit(project_id: str, import_id: str) -> types.CallToolResult:
     """Verify all bytes and decode media before publishing a native Video artifact."""
     try:
@@ -1427,14 +1445,12 @@ def video_preflight(project_id: str, prompt: str = "",
 # Publish the registered parameter schemas instead of maintaining a second
 # copy for Studio discovery. MCP is pinned; parity is checked in local tests.
 for _name in (
-    "video.import_prepare", "video.import_chunk", "video.import_status", "video.import_commit",
     "video.preflight", "video.motion_transfer", "video.motion_transfer.preview",
 ):
     _tool = mcp._tool_manager.get_tool(_name)
     VIDEO_TOOLS_SCHEMA.append({"name": _name, "description": _tool.description, "inputSchema": _tool.parameters})
 
 
-@mcp.tool(name="artifact.import")
 def artifact_import(project_id: str, source_url: str, filename: str, expected_sha256: str) -> types.CallToolResult:
     record = executor.import_asset(project_id=project_id, source_url=source_url, filename=filename, expected_sha256=expected_sha256)
     return _result({"status": "completed", "project_id": project_id, "artifact": record.model_dump(),
@@ -1727,18 +1743,29 @@ def video_status(video_task_id: str = "", task_id: str = "", project_id: str | N
 
 @mcp.tool(name="video.result")
 @tool_errors
-def video_result(video_task_id: str = "", task_id: str = "", execution_proof_only: bool = False,
-                 original: bool = False) -> types.CallToolResult:
+def video_result(video_task_id: str = "", task_id: str = "", execution_proof_only: bool = False) -> types.CallToolResult:
+    """Read the verified final version of one task. Files are collected through Artifact."""
+    if video_task_id and task_id and video_task_id != task_id:
+        raise ValueError("invalid_request")
     tid = video_task_id or task_id
     if not tid:
         return _result({"error": "task_id is required"})
-    if original and execution_proof_only:
-        raise ValueError("conflicting_result_mode")
-    if original or execution_proof_only:
+    if execution_proof_only:
         if operator_forward.operator_for_task(tid):
             raise ValueError("unsupported_result_mode")
+    elif h3_history._ID.fullmatch(tid):
+        import sqlite3
+        import subprocess
+        from .film_archive import h3_result
+        try:
+            return _result(h3_result(executor, tid, _is_task_nsfw))
+        except (sqlite3.Error, OSError, subprocess.SubprocessError, KeyError) as exc:
+            raise ValueError("result_not_ready") from exc
     elif (forwarded := _operator_task(tid, "result")) is not None:
-        return forwarded
+        data = forwarded.structured_content or {}
+        if data.get("task_id") != tid or data.get("status") in ("completed", "succeeded"):
+            raise ValueError("result_not_ready")
+        return _result(dict(task_id=tid, video_task_id=tid, status=data.get("status")))
     t_store = _active_tasks()
     a_store = _active_artifacts()
     existing = t_store.get(tid)
@@ -1748,14 +1775,6 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
     if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal", "apimart"}:
         from .native_orders import check_actor
         check_actor(executor, existing, write=False)
-    if original:
-        if t_store is not executor.tasks:
-            raise ValueError("original_not_available")
-        from .native_orders import order_adapter
-        adapter = order_adapter(executor, existing)
-        adapter.content_path(existing, original=True)
-        from .generation_orders import receipt
-        return _result({**adapter.public_result(existing), **receipt(existing), "result_kind": "original"})
     if execution_proof_only:
         from .execution_proof import proof
         actor = authorize(executor.client, existing.project_id, require_write=False)
@@ -1770,6 +1789,9 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
                     "input_digest": existing.input_digest, "status": existing.status,
                     "sha256": (existing.media or {}).get("sha256")}})
         return _result({'execution_proof': proof(existing, a_store)})
+    if getattr(existing, "order_id", None) and (existing.provider_state or {}).get("content_ref"):
+        from .native_orders import fixed_result
+        return _result(fixed_result(executor, existing))
     if existing.service == 'comfyui':
         executor.comfyui.authorize_record(existing, require_write=False)
     if existing.service == 'google-flow':
@@ -1791,34 +1813,11 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
     if _is_task_nsfw(record):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
     if record.service == 'comfyui':
-        return _result({**executor.comfyui.public_result(record), **titles.project(t_store, record)})
-    if record.service == 'google-flow':
-        return _result({**executor.google_flow.public_result(record), **titles.project(t_store, record)})
-    if record.service == 'higgsfield':
-        return _result({**executor.higgsfield.public_result(record), **titles.project(t_store, record)})
-    if record.service in executor.processing:
-        res = executor.processing[record.service].public_result(record)
-        res["task_id"] = record.video_task_id
-        return _result({**res, **titles.project(t_store, record)})
-    if record.service == "depth":
-        res = executor.depth.public_result(record)
-        res["task_id"] = record.video_task_id
-        return _result({**res, **titles.project(t_store, record)})
+        return _result(executor.comfyui.public_result(record))
     if getattr(record, "order_id", None) and (record.provider_state or {}).get("content_ref"):
-        from .native_orders import order_adapter
-        adapter = order_adapter(executor, record)
-        adapter.content_path(record)
-        from .generation_orders import receipt
-        return _result({**adapter.public_result(record), **receipt(record), **titles.project(t_store, record)})
-    artifact = a_store.get(record.artifact_id, record.project_id)
-    value = {"task_id": record.video_task_id, "video_task_id": record.video_task_id, "artifact_id": artifact.artifact_id,
-             "status": "succeeded", "project_id": record.project_id,
-             "model": record.request.get("model", "minimax-h3-ref2va"), "runtime_version": record.runtime_version or executor.runtime_version,
-             "runtime_route": record.runtime_route, "service": record.service,
-             "input_digest": record.input_digest,
-             "media": {**(record.media or {}), "sha256": artifact.sha256, "size": artifact.size}, "delivery": record.delivery,
-             "download_path": a_store.download_path(artifact.artifact_id)}
-    return _result({**value, **titles.project(t_store, record)})
+        from .native_orders import fixed_result
+        return _result(fixed_result(executor, record))
+    raise ValueError("result_not_ready")
 
 
 @mcp.tool(name="video.list")

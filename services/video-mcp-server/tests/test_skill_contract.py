@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from jsonschema import validate
+from mcp.server.mcpserver.exceptions import ToolError
 
 from app import server
 from app.artifacts import ArtifactError, ArtifactStore
@@ -25,12 +26,21 @@ class SkillContractTest(unittest.TestCase):
             self.assertTrue(tool["description"])
             self.assertEqual(tool["inputSchema"]["type"], "object")
 
-    def test_chunk_tools_have_the_same_schema_in_studio_and_native_mcp(self):
+    def test_retired_transfers_absent_from_both_catalogs_and_dispatch(self):
         native = {tool.name: tool.input_schema for tool in asyncio.run(server.mcp.list_tools())}
         advertised = {tool["name"]: tool["inputSchema"] for tool in server.registry.tools}
-        for name in ("video.import_prepare", "video.import_chunk", "video.import_status", "video.import_commit", "video.preflight"):
+        self.assertEqual(native["video.preflight"], advertised["video.preflight"])
+        for schema in (native, advertised):
+            self.assertNotIn("original", schema["video.result"]["properties"])
+        for name in ("video.import", "artifact.import", "video.import_prepare", "video.import_chunk",
+                     "video.import_status", "video.import_commit"):
             with self.subTest(name=name):
-                self.assertEqual(native[name], advertised[name])
+                self.assertNotIn(name, native)
+                self.assertNotIn(name, advertised)
+                self.assertIsNone(server.mcp._tool_manager.get_tool(name))
+                with mock.patch.object(self.executor, "import_image", side_effect=AssertionError):
+                    with self.assertRaisesRegex(ToolError, "Unknown tool"):
+                        asyncio.run(server.mcp.call_tool(name, self.args))
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -50,10 +60,10 @@ class SkillContractTest(unittest.TestCase):
                          expected_sha256=hashlib.sha256(self.payload).hexdigest(),
                          content_base64=base64.b64encode(self.payload).decode())
 
-    def test_import_is_registered_in_video_domain_and_returns_project_reference(self):
+    def test_internal_import_retains_project_isolation(self):
         tools = {tool.name for tool in asyncio.run(server.mcp.list_tools())}
         advertised = {tool["name"] for tool in server.registry.tools}
-        self.assertTrue({"video.import", "video.capabilities", "video.create"} <= tools & advertised)
+        self.assertTrue({"video.capabilities", "video.create"} <= tools & advertised)
         result = server.video_import(**self.args).structured_content
         record = self.executor.artifacts.get(result["artifact"]["artifact_id"], "demo")
         self.assertEqual(self.executor.artifacts.content_path(record).read_bytes(), self.payload)

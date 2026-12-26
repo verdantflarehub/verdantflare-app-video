@@ -63,8 +63,8 @@ class MembershipAccess:
         return path, {"project_id": project_id, "sha256": asset.sha256, "size": asset.size,
                       "kind": kind, "format": allowed[asset.media_type]}
 
-    def content_path(self, record, *, original=False):
-        """Authorize the fixed central version before serving its verified cache."""
+    def verified_version(self, record, *, original=False):
+        """Verify the Station receipt as the current caller, independent of any local copy."""
         from ..artifact_output import source, uuid7
         actor = self.authorize_record(record)
         if original:
@@ -75,8 +75,8 @@ class MembershipAccess:
         elif record.status != "succeeded":
             raise ValueError(f"{self.route}_result_not_ready")
         ref = (record.provider_state or {}).get("content_ref", {})
-        if set(ref) != {"store_id", "artifact_id", "version_id"} or any(
-                str(uuid.UUID(v)) != v or uuid.UUID(v).version != 7 for v in ref.values()):
+        if not isinstance(ref, dict) or set(ref) != {"store_id", "artifact_id", "version_id"} or any(
+                not isinstance(v, str) or str(uuid.UUID(v)) != v or uuid.UUID(v).version != 7 for v in ref.values()):
             raise ValueError("invalid_content_ref")
         endpoint = os.getenv("VIDEO_ARTIFACT_SERVICE_URL", "").rstrip("/")
         token = os.getenv("VIDEO_ARTIFACT_SERVICE_TOKEN", "")
@@ -95,10 +95,15 @@ class MembershipAccess:
             check_response(response, self.route)
             version = response.json()
         media = record.media or {}
-        if (any(version.get(k) != v for k, v in ref.items()) or version.get("source") != source(record) or
+        if (not isinstance(version, dict) or any(version.get(k) != v for k, v in ref.items()) or version.get("source") != source(record) or
                 version.get("sha256") != media.get("sha256") or version.get("size") != media.get("size") or
                 version.get("organization_id") != actor["organization_id"] or version.get("mime") != "video/mp4"):
             raise ValueError("artifact_receipt_mismatch")
+        return "vfa1_" + ref["version_id"]
+
+    def content_path(self, record, *, original=False):
+        self.verified_version(record, original=original)
+        media = record.media or {}
         path = self.executor.tasks.root / f"{record.video_task_id}.{self.route}.mp4"
         if path.is_symlink() or not path.is_file() or path.stat().st_size != media["size"]:
             raise ValueError("media_integrity_failed")

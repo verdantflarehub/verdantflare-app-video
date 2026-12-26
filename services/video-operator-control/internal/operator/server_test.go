@@ -346,6 +346,9 @@ func TestAppProjectVerifierSendsAllFourRequiredHeaders(t *testing.T) {
 	if wOK.Code != http.StatusOK || !strings.Contains(wOK.Body.String(), `"status":"succeeded"`) {
 		t.Fatalf("expected 200 succeeded, got %d %s", wOK.Code, wOK.Body.String())
 	}
+	if rows := srv.Ledger.List("org-1", "prj-ok"); len(rows) != 1 || !rows[0].ArchiveOnResult {
+		t.Fatal("new H3 MCP task missing result archive eligibility")
+	}
 	if len(seenReqIDs) != 2 || seenReqIDs[0] == seenReqIDs[1] {
 		t.Fatalf("expected 2 distinct non-empty UUIDv7 X-Request-Id values, got %v", seenReqIDs)
 	}

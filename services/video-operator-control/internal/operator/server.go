@@ -1082,9 +1082,11 @@ func (s *Server) submitLocal(ctx context.Context, source string, p principal, to
 	if tool.Name == "tela.render" && !validTelaBindings(source, params, fixedInputs) {
 		return Task{}, false, 400, errors.New("INVALID_ARGUMENT: missing or invalid fixed inputs")
 	}
+	post, normalized := params["postprocess"].(map[string]any)
 	task, replayed, err := s.Ledger.CreateOrReplay(Task{
-		FixedInputs:    fixedInputs,
-		ArchivePending: tool.Name == "tela.render", ParentTaskID: parentID, Relation: relation,
+		FixedInputs:     fixedInputs,
+		ArchiveOnResult: source == "mcp" && tool.Name == "videoh3.generate" && normalized && len(post) == 0,
+		ArchivePending:  tool.Name == "tela.render", ParentTaskID: parentID, Relation: relation,
 		AppID: s.Profile.AppID, Tool: tool.Name, Source: source, UserID: p.UserID, OrganizationID: p.OrgID,
 		ProjectID: projectID, IdempotencyKey: idemKey, ParamsDigest: Digest(tool.Name, params), Params: params,
 		InputArtifact: input, Route: route,

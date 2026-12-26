@@ -147,3 +147,21 @@ def order_adapter(executor, record):
     if record.service == "higgsfield":
         return executor.higgsfield
     raise ValueError("unsupported_channel")
+
+
+def fixed_result(executor, record):
+    """Return only an authorized, validated final order slot. Never read the local MP4."""
+    from .imports import SHA256
+    media = record.media or {}
+    if (record.status != "succeeded" or record.delivery or record.request.get("postprocess")
+            or media.get("validation", "passed") != "passed" or media.get("integrity", "passed") != "passed"
+            or not isinstance(media.get("sha256"), str) or not SHA256.fullmatch(media["sha256"])
+            or type(media.get("size")) is not int or media["size"] <= 0):
+        raise ValueError("result_not_ready")
+    fixed = order_adapter(executor, record).verified_version(record)
+    public = dict(sha256=media["sha256"], size=media["size"], mime="video/mp4")
+    for key in ("width", "height", "duration_ms", "frames"):
+        if type(media.get(key)) is int and media[key] > 0:
+            public[key] = media[key]
+    return dict(project_id=record.project_id, task_id=record.video_task_id, video_task_id=record.video_task_id,
+                status="succeeded", order_id=record.order_id, service=record.service, artifact_id=fixed, media=public)

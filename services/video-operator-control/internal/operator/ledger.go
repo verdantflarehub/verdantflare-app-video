@@ -15,7 +15,8 @@ import (
 
 // Task is one card in the unified ledger shared by UI trial runs and MCP calls.
 type Task struct {
-	FixedInputs map[string]string `json:"fixedInputs,omitempty"`
+	ArchiveOnResult bool              `json:"archiveOnResult,omitempty"`
+	FixedInputs     map[string]string `json:"fixedInputs,omitempty"`
 
 	ArchivePending  bool           `json:"archivePending,omitempty"`
 	FixedMediaID    string         `json:"fixedMediaId,omitempty"`

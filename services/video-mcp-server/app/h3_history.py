@@ -53,6 +53,8 @@ def _project(t, org, user, project, task_id, *, links=None):
                  if k in {"width", "height", "duration_seconds", "frames", "fps", "sha256", "size"}}
     return TaskRecord(
         video_task_id=tid, runtime_task_id=tid, project_id=pid, service=route, runtime_route=route,
+        provider_state={"archive_on_result": t.get("archiveOnResult") is True and t.get("source") == "mcp"
+                        and params.get("postprocess") in (None, {})},
         request=request, authority={"organization_id": org, "user_id": owner},
         idempotency_key="", input_digest="" if shared else t.get("paramsDigest", ""), status=t["status"],
         runtime_stage=t.get("stage"), created_at=t["createdAt"], updated_at=t["updatedAt"],

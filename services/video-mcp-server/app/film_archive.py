@@ -131,4 +131,91 @@ def archive(store, actor, job, result, *, tela=False):
 
     with _client() as client:
         ref = upload(client, actor, row, verified_path)
+    if not tela:
+        save_h3_receipt(store, row, ref)
     return {"media": ref, "sha256": row["sha256"]}
+
+
+def save_h3_receipt(store, row, ref):
+    """Publish only after Station commit and a full verified readback."""
+    values = tuple(row[k] for k in ("org", "project", "task", "owner", "native", "sha256", "size")) + (
+        ref["store_id"], ref["artifact_id"], ref["version_id"])
+    with closing(sqlite3.connect(store.root / ".film-receipts.db", timeout=10)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS h3_fixed (
+            org TEXT NOT NULL, project TEXT NOT NULL, task TEXT NOT NULL, owner TEXT NOT NULL,
+            native TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
+            store_id TEXT NOT NULL, artifact_id TEXT NOT NULL, version_id TEXT NOT NULL,
+            PRIMARY KEY(org, project, task))""")
+        db.execute("INSERT INTO h3_fixed VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING", values)
+        prior = db.execute("SELECT * FROM h3_fixed WHERE org=? AND project=? AND task=?", values[:3]).fetchone()
+        if prior != values:
+            raise ValueError("film_result_mismatch")
+
+
+def h3_receipt(store, org, project, task):
+    path = store.root / ".film-receipts.db"
+    if not path.exists():
+        return None
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+        db.row_factory = sqlite3.Row
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='h3_fixed'").fetchone():
+            return None
+        return db.execute("SELECT * FROM h3_fixed WHERE org=? AND project=? AND task=?",
+                          (org, project, task)).fetchone()
+
+
+def h3_result(executor, task, restricted):
+    """Read previously verified results or collect only eligible new, owned single shots."""
+    from . import h3_history
+    from .delivery import authorize
+    from .imports import SHA256
+
+    record = h3_history.get(executor.tasks, task, read_client=executor.client)
+    project = record.project_id
+    actor = authorize(executor.client, project, require_write=False)
+    owner = record.authority or {}
+    if (actor["organization_id"] != owner.get("organization_id") or record.video_task_id != task
+            or restricted(record)):
+        raise PermissionError("project_access_denied")
+    media = record.media or {}
+    digest = media.get("sha256")
+    if (record.status != "succeeded" or not record.artifact_id or not isinstance(digest, str)
+            or not SHA256.fullmatch(digest)):
+        raise ValueError("result_not_ready")
+    store = executor.artifacts
+    key = actor["organization_id"], project, task
+    row = h3_receipt(store, *key)
+    if row is None:
+        if (not (record.provider_state or {}).get("archive_on_result")
+                or owner.get("user_id") != actor["user_id"]):
+            raise ValueError("result_not_ready")
+        if authorize(executor.client, project, require_write=True) != actor:
+            raise PermissionError("project_access_denied")
+        result = dict(task_id=task, project_id=project, output_sha256=digest, media=media,
+                      artifact_id=record.artifact_id, output_artifact_id=record.artifact_id)
+        archive(store, actor, dict(project=project, task=task, write_id=uuid7()), result)
+        row = h3_receipt(store, *key)
+    if (not row or row["owner"] != owner.get("user_id") or row["native"] != record.artifact_id
+            or row["sha256"] != digest or media.get("size", row["size"]) != row["size"]):
+        raise ValueError("film_result_mismatch")
+    ref = {k: row[k] for k in ("store_id", "artifact_id", "version_id")}
+    if not all(UUID7.fullmatch(v) for v in ref.values()):
+        raise ValueError("film_result_mismatch")
+    fixed = "vfa1_" + ref["version_id"]
+    headers = {"Authorization": "Bearer " + os.environ["VIDEO_ARTIFACT_SERVICE_TOKEN"],
+               "X-User-Id": actor["user_id"], "X-Organization-Id": key[0],
+               "X-Project-Id": project, "X-Request-Id": uuid7()}
+    with _client() as client:
+        response = client.post(os.environ["VIDEO_ARTIFACT_SERVICE_URL"].rstrip("/") + "/v2/artifacts/media/resolve",
+                               headers=headers, json=dict(project_id=project, artifact_id=fixed))
+        if response.status_code in (401, 403, 404):
+            raise PermissionError("artifact_access_denied")
+        response.raise_for_status()
+        version = response.json()
+    source = dict(kind="task_output", service_id="video", project_id=project, run_id=task)
+    expected = dict(ref, source=source, organization_id=key[0], sha256=digest, size=row["size"], mime="video/mp4")
+    if not isinstance(version, dict) or any(version.get(k) != v for k, v in expected.items()):
+        raise ValueError("film_result_mismatch")
+    return dict(project_id=project, task_id=task, video_task_id=task, route=record.runtime_route,
+                status="succeeded", artifact_id=fixed, output_artifact_id=fixed,
+                media=dict(sha256=digest, size=row["size"], mime="video/mp4"))

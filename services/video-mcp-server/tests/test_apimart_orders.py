@@ -1,4 +1,5 @@
 """Exercise both MCP entry points, native original handoff, and user recovery."""
+import asyncio
 import hashlib
 import json
 import shutil
@@ -7,6 +8,7 @@ import uuid
 
 import httpx
 import pytest
+from starlette.datastructures import State
 
 from app import server
 from app.artifacts import ArtifactStore
@@ -79,8 +81,8 @@ def test_video_order(tmp_path, monkeypatch, model, fail_first):
     client = httpx.Client
     executor = VideoExecutor(ArtifactStore(tmp_path), TaskStore(tmp_path))
     monkeypatch.setattr(server, "executor", executor)
-    monkeypatch.setattr(server.app.state, "tasks", executor.tasks, raising=False)
-    monkeypatch.setattr(server.app.state, "artifacts", executor.artifacts, raising=False)
+    monkeypatch.setattr(server.app, "state", State(dict(tasks=executor.tasks, artifacts=executor.artifacts,
+                                                       ratings=server.app.state.ratings)))
     monkeypatch.setattr(server, "_is_task_nsfw", lambda _: False)
     monkeypatch.setattr(executor, "require_channel", lambda route, model: None)
     monkeypatch.setattr(httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(artifact)))
@@ -124,8 +126,31 @@ def test_video_order(tmp_path, monkeypatch, model, fail_first):
         assert status["order"]["delivery"] == "validated", status
         result = server.video_result(tid)
         assert not result.is_error, result.content
-        assert result.structured_content["content_ref"]["version_id"] == version["version_id"]
-        assert server.video_result(tid, original=True).structured_content["result_kind"] == "original"
+        fixed = "vfa1_" + version["version_id"]
+        assert result.structured_content["artifact_id"] == fixed
+        assert result.structured_content["media"]["sha256"] == digest
+        assert result.structured_content["media"]["size"] == len(raw)
+        assert result.structured_content["project_id"] == "project"
+        assert "content_ref" not in result.structured_content and "download_path" not in result.structured_content
+        # Losing the staging cache after archival must not cause a channel retry.
+        cache = executor.tasks.root / f"{tid}.apimart.mp4"
+        cache.rename(cache.with_suffix(".offline"))
+        before = list(seen)
+        def get(**extra):
+            return asyncio.run(server.mcp.call_tool("video.result", dict(video_task_id=tid, **extra)))
+        assert get().structured_content == result.structured_content
+        poll = asyncio.run(server.mcp.call_tool("video.status", dict(task_id=tid)))
+        assert poll.structured_content["order"]["delivery"] == "validated"
+        assert json.loads(poll.content[0].text) == poll.structured_content
+        assert "content_ref" not in poll.content[0].text and version["version_id"] not in poll.content[0].text
+        assert get(original=True).is_error and get(original=False).is_error
+        assert get(task_id="wrong").is_error
+        for field, invalid in (("sha256", "b"*64), ("size", 1), ("organization_id", "other"),
+                               ("source", {}), ("mime", "image/png"), ("version_id", uuid7())):
+            old, version[field] = version[field], invalid
+            assert get().is_error
+            version[field] = old
+        assert seen == before
         proof = server.video_result(tid, execution_proof_only=True)
         assert proof.structured_content["execution_proof"]["order_id"] == created["order_id"]
         assert uploaded == [digest] and seen.count(("POST", "/v1/calls")) == 1

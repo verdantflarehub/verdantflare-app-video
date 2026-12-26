@@ -27,3 +27,18 @@ func TestH3ImageReceiptReflectsAcceptedOrder(t *testing.T) {
 		t.Fatal("must not guess embedded audio mapping")
 	}
 }
+
+func TestH3ReplayDoesNotClaimHistoricalOutput(t *testing.T) {
+	ledger := NewLedger("vec")
+	historical := Task{Tool: "videoh3.generate", AppID: "video-engine-cluster", OrganizationID: "org",
+		ProjectID: "project", IdempotencyKey: "original", ParamsDigest: "same"}
+	first, _, err := ledger.CreateOrReplay(historical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	historical.ArchiveOnResult = true
+	replay, reused, err := ledger.CreateOrReplay(historical)
+	if err != nil || !reused || replay.TaskID != first.TaskID || replay.ArchiveOnResult {
+		t.Fatal("replay changed historical eligibility")
+	}
+}

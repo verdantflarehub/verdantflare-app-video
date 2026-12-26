@@ -506,9 +506,9 @@ class HiggsfieldTest(unittest.TestCase):
 
     def test_mcp_mismatch_list_result_cancel_and_proof(self):
         from app import server
-        self.enterContext(patch.object(server.app.state, "tasks", self.executor.tasks, create=True))
+        self.enterContext(patch.object(server.app.state, "tasks", self.executor.tasks))
         self.enterContext(patch.object(server.app.state, "ratings",
-                                       server.ContentRatingStore(self.executor.tasks.db_path, domain="video"), create=True))
+                                       server.ContentRatingStore(self.executor.tasks.db_path, domain="video")))
         from app.generation_orders import list_orders
         record, media, observed, upload = self.artifact_case()
         media.update(integrity="passed", validation="mismatch", width=1916, height=1080,
@@ -535,10 +535,11 @@ class HiggsfieldTest(unittest.TestCase):
             self.assertTrue(result().is_error)
             with patch.object(self.executor, "result", side_effect=AssertionError):
                 self.assertIn("execution_proof", result(execution_proof_only=True).structured_content)
-            self.assertTrue(result(original=True, execution_proof_only=True).is_error)
-            original = result(original=True).structured_content
-            self.assertEqual(original["media"]["sha256"], media["sha256"])
-            self.assertEqual(original["result_kind"], "original")
+            import asyncio
+            def request_original():
+                return asyncio.run(server.mcp.call_tool("video.result", dict(task_id=tid, original=True)))
+            self.assertTrue(request_original().is_error)
+            self.assertEqual(self.executor.higgsfield.content_path(saved, original=True).stat().st_size, media["size"])
             cancelled = server.video_cancel(task_id=tid).structured_content
             self.assertEqual(cancelled["cancellation"], "unsupported")
             self.assertIsNone(cancelled["order"]["refunded_credits"])
@@ -553,17 +554,19 @@ class HiggsfieldTest(unittest.TestCase):
             self.assertEqual((partial[0]["output_count"], partial[0]["recovery_count"]), (2, 1))
             self.deny_project = True
             self.assertEqual(server.video_list(view="orders").structured_content["total"], 0)
-            self.assertTrue(result(original=True).is_error)
+            with self.assertRaises((PermissionError, ValueError)):
+                self.executor.higgsfield.content_path(saved, original=True)
             self.deny_project = False
             (self.executor.tasks.root / (tid + ".higgsfield.mp4")).write_bytes(b"bad")
-            self.assertTrue(result(original=True).is_error)
+            with self.assertRaises((PermissionError, ValueError)):
+                self.executor.higgsfield.content_path(saved, original=True)
         self.assertEqual(observed["downloads"], 1)
 
     def test_cancel_unsupported_keeps_inflight_job_then_finish_wins(self):
         from app import server
-        self.enterContext(patch.object(server.app.state, "tasks", self.executor.tasks, create=True))
+        self.enterContext(patch.object(server.app.state, "tasks", self.executor.tasks))
         self.enterContext(patch.object(server.app.state, "ratings",
-                                       server.ContentRatingStore(self.executor.tasks.db_path, domain="video"), create=True))
+                                       server.ContentRatingStore(self.executor.tasks.db_path, domain="video")))
         record = self.poll(self.create())
         with patch.object(server, "executor", self.executor):
             for _ in range(2):

@@ -310,8 +310,7 @@ class ImageImportTest(unittest.TestCase):
         self.assertEqual(self.calls.count("content"), 1)
 
     def test_schema_and_original_provenance_only_path(self):
-        schema = next(x for x in server.VIDEO_TOOLS_SCHEMA if x["name"] == "video.import_prepare")
-        self.assertIn("image_task_id", schema["inputSchema"]["properties"])
+        self.assertNotIn("video.import_prepare", {x["name"] for x in server.VIDEO_TOOLS_SCHEMA})
         original = self.prepare(image_task_id=None)
         self.assertEqual((original["source_verification"], original["offset"]), ("caller_supplied", 0))
         self.assertEqual(self.calls, [])

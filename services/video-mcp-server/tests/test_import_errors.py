@@ -113,8 +113,6 @@ class ImportToolErrorTests(unittest.TestCase):
                 self.assertEqual(result.structured_content['error']['source'], 'video')
                 self.assertEqual(json.loads(result.content[0].text), result.structured_content)
 
-    def test_mcp_schema_retains_original_arguments(self):
+    def test_internal_commit_is_not_a_client_tool(self):
         tools = asyncio.run(server.mcp.list_tools())
-        tool = next(t for t in tools if t.name == 'video.import_commit')
-        self.assertEqual(set(tool.input_schema['required']), {'project_id', 'import_id'})
-        self.assertEqual(set(tool.input_schema['properties']), {'project_id', 'import_id'})
+        self.assertNotIn("video.import_commit", {t.name for t in tools})
