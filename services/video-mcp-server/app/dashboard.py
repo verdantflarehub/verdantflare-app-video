@@ -711,7 +711,7 @@ class Dashboard:
         if record.service in {"higgsfield", "google-flow"}:
             self.member_adapter(record).authorize_record(record)
             return
-        if uses_order_film(record) and not record.video_task_id.startswith("vec-"):
+        if uses_order_film(record) and not record.video_task_id.startswith(("vec-", "tela-")):
             check_actor(self.executor, record, write=require_write)
             if record.service == "fal":
                 self.executor.fal.authorize_record(record)
@@ -766,7 +766,7 @@ class Dashboard:
                 key = (record.service, record.project_id, org_id)
                 auth_groups.setdefault(key, record)
                 record_keys.append((record, key))
-            elif uses_order_film(record) and not record.video_task_id.startswith("vec-"):
+            elif uses_order_film(record) and not record.video_task_id.startswith(("vec-", "tela-")):
                 owner = record.authority or {}
                 if not caller_user or caller_user != owner.get("user_id") or caller_org != owner.get("organization_id"):
                     continue
@@ -1562,7 +1562,7 @@ class Dashboard:
         tasks_store, artifacts_store, ratings_store = self._stores(request)
         include_nsfw = include_nsfw_from_headers(request.headers)
         artifact = artifacts_store.get(artifact_id)
-        if artifact.operation == "tela.station_input":
+        if artifact.operation in {"tela.station_input", "tela.output"}:
             raise ArtifactNotFound("private execution cache")
         if artifact.operation.startswith("videoh3."):
             try:

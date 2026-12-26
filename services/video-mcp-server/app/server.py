@@ -2249,7 +2249,7 @@ async def artifact_content(request: Request) -> Response:
         t_store = _active_tasks()
         r_store = _active_ratings()
         record = a_store.get(artifact_id)
-        if record.operation == "tela.station_input":
+        if record.operation in {"tela.station_input", "tela.output"}:
             raise ArtifactNotFound("private execution cache")
         scoped = _project_auth_enabled() and not request.url.path.startswith("/runtime-artifacts/")
         if scoped:

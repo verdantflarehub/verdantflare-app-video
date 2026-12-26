@@ -350,7 +350,9 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="gen
             raise ValueError("film_result_mismatch")
         fixed = "vfa1_" + ref["version_id"]
         size = row["size"]
-    if type(size) is not int or not 0 < size <= 1 << 30:
+    # Tela's read-only dashboard projection includes the digest but no byte count.
+    tela = read_only and record.service == "tela" and record.video_task_id.startswith("tela-")
+    if not tela and (type(size) is not int or not 0 < size <= 1 << 30):
         raise ValueError("film_result_mismatch")
     headers = {"Authorization": "Bearer " + os.environ["VIDEO_ARTIFACT_SERVICE_TOKEN"],
                "X-User-Id": actor["user_id"], "X-Organization-Id": key[0],
@@ -362,6 +364,10 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="gen
             raise PermissionError("artifact_access_denied")
         response.raise_for_status()
         version = response.json()
+    if tela:
+        size = version.get("size") if isinstance(version, dict) else None
+        if type(size) is not int or not 0 < size <= 1 << 30:
+            raise ValueError("film_result_mismatch")
     source = dict(kind="task_output", service_id="video", project_id=project, run_id=task)
     expected = dict(ref, source=source, created_by=owner["user_id"], organization_id=key[0], sha256=digest, size=size, mime="video/mp4")
     if (not isinstance(version, dict) or any(version.get(k) != v for k, v in expected.items())

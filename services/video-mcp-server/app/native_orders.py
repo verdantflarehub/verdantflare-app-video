@@ -181,6 +181,8 @@ def fixed_result(executor, record):
 
 def station_shot(record):
     state = record.provider_state or {}
+    if record.service == "tela":
+        return bool(state.get("fixed_media_id"))
     if record.service == "jimeng":
         return state.get("archive_on_result") is True
     return (record.video_task_id.startswith("vec-") and

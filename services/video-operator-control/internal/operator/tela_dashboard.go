@@ -31,9 +31,13 @@ func dashboardTask(t Task) Task {
 	if t.Status == "succeeded" {
 		t.OutputArtifact = t.FixedMediaID
 	}
+	digest, _ := t.StageOutputs["output_sha256"].(string)
 	t.StageOutputs = map[string]any{}
 	if t.OutputArtifact != "" {
 		t.StageOutputs["artifact_id"] = t.OutputArtifact
+		if outputDigest.MatchString(digest) {
+			t.StageOutputs["output_sha256"] = digest
+		}
 	}
 	return t
 }

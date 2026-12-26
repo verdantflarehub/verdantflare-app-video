@@ -1,6 +1,9 @@
 """Exercise Studio's actual task, raw video and artifact chunk handlers offline."""
 import base64
+import hashlib
 import json
+import shutil
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -116,19 +119,23 @@ def test_downstream_reference_does_not_grant_shot_access(shared, monkeypatch):
         assert client.get(path).status_code == 404
 
 
-def test_station_input_is_not_a_dashboard_download(shared):
+@pytest.mark.parametrize("operation", ["tela.station_input", "tela.output"])
+def test_tela_cache_is_not_a_dashboard_download(shared, monkeypatch, operation):
+    from starlette.routing import Route
     s = shared
-    cache = s.executor.artifacts.create_from_chunks(project_id=s.project, operation="tela.station_input",
+    cache = s.executor.artifacts.create_from_chunks(project_id=s.project, operation=operation,
                                                     filename="input.mp4", media_type="video/mp4", chunks=[b"cache"])
     s.executor.tasks.create(project_id=s.project, authority=s.actor, idempotency_key="consumer",
                             input_digest="b" * 64, runtime_task_id=None, status="running",
                             request=dict(service="sr", source_artifact_id=cache.artifact_id))
-    app = Starlette(routes=s.api.routes())
+    monkeypatch.setattr(server, "_active_artifacts", lambda: s.executor.artifacts)
+    app = Starlette(routes=[*s.api.routes(), Route("/artifacts/{artifact_id}/content", server.artifact_content)])
     app.add_middleware(server.BearerAuthMiddleware)
     headers = {"Authorization": "Bearer unit", "X-Organization-Id": s.actor["organization_id"],
                "X-User-Id": s.actor["user_id"]}
     with TestClient(app, headers=headers) as client:
         assert client.get(f"/api/artifacts/{cache.artifact_id}/chunk/0").status_code == 404
+        assert client.get(f"/artifacts/{cache.artifact_id}/content").status_code == 404
 
 
 def test_read_original_and_recheck_each_chunk(shared):
@@ -320,11 +327,42 @@ def test_film_row_and_candidate_recover_the_same_original(shared, monkeypatch, l
     assert len(prepares) == 3
 
 
-def test_tela_dashboard_search_detail_and_media(shared, monkeypatch):
+@pytest.mark.parametrize("mode", ["legacy", "archived", pytest.param("cold", marks=pytest.mark.skipif(
+    not shutil.which("ffmpeg"), reason="requires ffmpeg"))])
+def test_tela_dashboard_search_detail_and_media(shared, monkeypatch, mode):
     s = shared
     tid = "tela-20261223134529-0029"
     row = {**s.row, "taskId": tid, "appId": "tela", "tool": "tela.render",
            "params": {"mode": "T2VA", "prompt": "dance", "source": "private"}}
+    if mode != "legacy":
+        from app import film_archive, image_source
+        raw = b"movie"
+        if mode == "cold":
+            raw = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                                           "color=blue:s=640x360:d=0.2", "-movflags", "frag_keyframe+empty_moov",
+                                           "-f", "mp4", "pipe:1"])
+        downloads = []
+        version = dict(store_id=uuid7(), artifact_id=uuid7(), version_id=uuid7(), mime="video/mp4",
+                       source=dict(kind="task_output", service_id="video", project_id=s.project, run_id=tid),
+                       size=len(raw), sha256=hashlib.sha256(raw).hexdigest(),
+                       organization_id=s.actor["organization_id"], created_by=row["userId"])
+        fixed = "vfa1_" + version["version_id"]
+        row.update(outputArtifactId=fixed, fixedMediaId=fixed,
+                   stageOutputs=dict(artifact_id=fixed, output_sha256=version["sha256"]))
+        monkeypatch.setenv("VIDEO_ARTIFACT_SERVICE_URL", "https://station.invalid")
+        monkeypatch.setenv("VIDEO_ARTIFACT_SERVICE_TOKEN", "test")
+        def station(req):
+            if req.method == "GET":
+                assert req.url.path == "/v2/artifacts/media/" + fixed + "/content"
+                assert req.headers["X-User-Id"] == s.actor["user_id"]
+                downloads.append(fixed)
+                return httpx.Response(200, content=raw, headers={"Content-Type": "video/mp4"})
+            assert req.url.path == "/v2/artifacts/media/resolve" and req.method == "POST"
+            assert req.headers["X-User-Id"] == s.actor["user_id"]
+            assert json.loads(req.content) == dict(project_id=s.project, artifact_id=fixed)
+            return httpx.Response(200, json=version)
+        monkeypatch.setattr(film_archive, "_client", lambda: httpx.Client(transport=httpx.MockTransport(station)))
+        monkeypatch.setattr(image_source, "_client", film_archive._client)
     monkeypatch.setenv("TELA_CALLBACK_TOKEN", "bridge")
     monkeypatch.setenv("TELA_OPERATOR_MCP_URL", "https://tela.invalid/mcp")
     original = operator_forward._client
@@ -365,6 +403,32 @@ def test_tela_dashboard_search_detail_and_media(shared, monkeypatch):
         detail = client.get(path)
         assert detail.status_code == 200 and "private" not in detail.text
         assert not detail.json()["can_mark_rating"]
+        if mode != "legacy":
+            assert detail.json()["order_film"] and detail.json()["artifact_id"] == fixed
+            assert detail.json()["media"]["size"] == version["size"]
+            assert client.get(path + "/video-chunk/0").status_code == 410
+            assert client.get(path + "/content").status_code == 410
+            assert client.get(path + "/receipt").json()["source"] == version["source"]
+            cache = s.executor.artifacts.root / "previews"
+            cache.mkdir(exist_ok=True)
+            if mode == "archived":
+                (cache / (version["sha256"] + ".jpg")).write_bytes(bytes.fromhex("ffd8ffe00001ffd9"))
+            assert not downloads
+            assert client.get(path + "/thumbnail-json").status_code == 200
+            assert client.get(path + "/thumbnail-json").status_code == 200
+            assert downloads == ([fixed] if mode == "cold" else [])
+            for key, value in (("sha256", "a" * 64), ("size", 0), ("created_by", uuid7()),
+                               ("source", dict(version["source"], run_id=s.task))):
+                with monkeypatch.context() as patch:
+                    patch.setitem(version, key, value)
+                    assert client.get(path + "/receipt").status_code == 400
+            row["archivePending"] = True
+            assert client.get(path).status_code == 404
+            row.pop("archivePending")
+            s.allowed = False
+            for suffix in ("", "/receipt", "/thumbnail-json"):
+                assert client.get(path + suffix).status_code == 404
+            return
         assert detail.json()["artifact"]["sha256"] == s.asset.sha256
         chunk = client.get(path + "/video-chunk/0")
         assert "no-store" in chunk.headers["cache-control"]

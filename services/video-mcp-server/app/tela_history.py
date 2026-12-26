@@ -24,14 +24,26 @@ def _project(row, org, project, task_id):
     params = row.get("params") or {}
     status = row["status"]
     artifact = row.get("outputArtifactId") if status == "succeeded" else None
-    if status == "succeeded" and (not isinstance(artifact, str) or not re.fullmatch(r"art_[0-9a-f]{32}", artifact)):
-        return None
+    fixed = op._fixed_tela(row.get("fixedMediaId"))
+    state = {}
+    if status == "succeeded":
+        if row.get("archivePending") or row.get("fixedMediaId") or op._fixed_tela(artifact):
+            stages = row.get("stageOutputs")
+            digest = stages.get("output_sha256") if isinstance(stages, dict) else None
+            if (row.get("archivePending") or not fixed or artifact != fixed or not isinstance(digest, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest) or stages.get("artifact_id") != fixed):
+                return None
+            state = {"archive_on_result": True, "fixed_media_id": fixed}
+        elif not isinstance(artifact, str) or not re.fullmatch(r"art_[0-9a-f]{32}", artifact):
+            return None
     request = {"model": "MiniMax H3 · Tela", "route": "tela", "mode": params.get("mode"),
                "prompt": params.get("prompt"), "duration_seconds": params.get("seconds"), "seed": None}
     media = {key: params[key] for key in ("width", "height") if params.get(key)}
+    if state:
+        media["sha256"] = digest
     return TaskRecord(
         service="tela", video_task_id=tid, runtime_task_id=tid, runtime_route="tela",
-        project_id=pid, status=status, request=request, media=media, artifact_id=artifact,
+        project_id=pid, status=status, request=request, media=media, artifact_id=artifact, provider_state=state,
         authority={"organization_id": org, "user_id": row["userId"]},
         idempotency_key="", input_digest="", created_at=row["createdAt"], updated_at=row["updatedAt"],
         completed_at=row["updatedAt"] if status in ("succeeded", "failed", "cancelled") else None,

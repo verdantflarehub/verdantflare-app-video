@@ -203,7 +203,9 @@ func (s *Server) videoHistory(w http.ResponseWriter, r *http.Request) {
 		for _, k := range []string{"prompt", "width", "height", "seconds", "mode"} {
 			params[k] = t.Params[k]
 		}
-		rows = append(rows, Task{TaskID: t.TaskID, AppID: t.AppID, Tool: t.Tool, ProjectID: t.ProjectID, OrganizationID: t.OrganizationID, UserID: t.UserID, Status: t.Status, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, OutputArtifact: t.OutputArtifact, Params: params})
+		view := dashboardTask(t)
+		rows = append(rows, Task{TaskID: t.TaskID, AppID: t.AppID, Tool: t.Tool, ProjectID: t.ProjectID, OrganizationID: t.OrganizationID, UserID: t.UserID, Status: view.Status, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, OutputArtifact: view.OutputArtifact, Params: params,
+			FixedMediaID: view.FixedMediaID, ArchivePending: view.ArchivePending, StageOutputs: view.StageOutputs})
 	}
 	writeJSON(w, 200, map[string]any{"items": rows})
 }

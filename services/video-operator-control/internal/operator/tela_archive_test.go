@@ -96,4 +96,20 @@ func TestTelaArchiveBinding(t *testing.T) {
 	if len(pending) != 0 || publicTask(saved)["artifact_id"] != fixed {
 		t.Fatal("missing receipt")
 	}
+	headers := map[string]string{"X-User-Id": "u", "X-Organization-Id": "o", "X-Project-Id": "p", "Authorization": "Bearer " + token}
+	for _, path := range []string{"/internal/video/history", "/api/v1/tasks", "/api/v1/tasks/" + job.TaskID} {
+		req := httptest.NewRequest("GET", path, nil)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		if path != "/internal/video/history" {
+			req.Header.Del("Authorization")
+		}
+		got := httptest.NewRecorder()
+		s.ServeHTTP(got, req)
+		body := got.Body.String()
+		if got.Code != 200 || !strings.Contains(body, fixed) || !strings.Contains(body, digest) || strings.Contains(body, "native") || strings.Contains(body, "private") {
+			t.Fatal(path, got.Code, body)
+		}
+	}
 }

@@ -30,9 +30,12 @@ test('order playback requires the fixed task version and a verified dashboard do
   task.video_task_id='vec-20261226000000-0001'
   assert.equal(await (await readOrderFilm(task)).text(),'movie')
   await assert.rejects(readOrderFilm(task,'original'),/权限/)
+  task.video_task_id='tela-20261226000000-0001'
+  assert.equal(await (await readOrderFilm(task)).text(),'movie')
+  await assert.rejects(readOrderFilm(task,'corrected'),/权限/)
   for (patch of [{artifact_id:'art_private'},{content_path:'https://example.invalid/'+path},{sha256:'a'.repeat(64)},{size:9}])
     await assert.rejects(readOrderFilm(task),/回执/)
-  assert.equal(reads,4)
+  assert.equal(reads,5)
   patch={}
   body='other'
   await assert.rejects(readOrderFilm(task),/校验/)
@@ -40,5 +43,5 @@ test('order playback requires the fixed task version and a verified dashboard do
   await assert.rejects(readOrderFilm(task),/长度/)
   globalThis.$wujie=undefined
   await assert.rejects(readOrderFilm(task),/权限/)
-  assert.equal(reads,6)
+  assert.equal(reads,7)
 })
