@@ -1382,8 +1382,18 @@ def _public_capabilities(value):
     if not isinstance(value, dict):
         return value
     public = {k: _public_capabilities(v) for k, v in value.items() if not k.endswith("_url")}
-    if isinstance(public.get("properties"), dict) and isinstance(public.get("required"), list):
-        public["required"] = [k for k in public["required"] if not isinstance(k, str) or not k.endswith("_url")]
+    props = public.get("properties")
+    if isinstance(props, dict):
+        # The Google adapter builds this object from an authorized frame.
+        # It is not a client input, even when advertised by a channel schema.
+        image = props.get("image")
+        fields = image.get("properties") if isinstance(image, dict) else None
+        inline = isinstance(fields, dict) and "data" in fields and "mime_type" in fields
+        if inline:
+            del props["image"]
+        if isinstance(public.get("required"), list):
+            public["required"] = [k for k in public["required"]
+                                  if not isinstance(k, str) or not (k.endswith("_url") or inline and k == "image")]
     return public
 
 
