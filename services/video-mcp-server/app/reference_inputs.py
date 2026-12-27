@@ -128,10 +128,26 @@ def history_images(imports, project, mapping):
     if not isinstance(project, str) or not UUID7.fullmatch(project) or not isinstance(mapping, list):
         return []
     result = []
-    for row in mapping:
-        if not isinstance(row, dict) or row.get("role") not in tuple(KINDS):
+    audio_index = 0
+    for index, row in enumerate(mapping):
+        if not isinstance(row, dict):
             return []
-        if row["role"] != "images":
+        role = row.get("role")
+        if role == "video_soundtrack":
+            # H3 emits the audio tag immediately before its owning video.
+            audio_index += 1
+            video = mapping[index + 1] if index + 1 < len(mapping) else None
+            native = row.get("artifact_id")
+            if (not isinstance(video, dict) or video.get("role") != "videos"
+                    or not isinstance(native, str) or not native or video.get("artifact_id") != native
+                    or row.get("tag") != f"<Audio {audio_index}>"):
+                return []
+            continue
+        if role not in tuple(KINDS):
+            return []
+        if role == "audios":
+            audio_index += 1
+        if role != "images":
             continue
         native = row.get("artifact_id")
         if (len(result) >= KINDS["images"][1] or not isinstance(native, str)
