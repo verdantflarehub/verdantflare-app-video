@@ -74,6 +74,29 @@ _PROCESSING = {"video.depth": "depth", "video.interpolate": "postprocess_rife",
                "video.regenerate_2k": "regenerate_2k"}
 
 
+class _FrameProjectError(ValueError):
+    """Public failure before any frame lookup."""
+
+
+def _frame_authorizer():
+    checked = False
+
+    def check(client, project_id):
+        nonlocal checked
+        try:
+            actor = authorize(client, project_id)
+        except (PermissionError, ExecutionError) as exc:
+            # Once lookup starts, even revocation must hide the state of the frame.
+            if checked:
+                raise ValueError("frame_unavailable") from exc
+            code = "project_access_denied" if isinstance(exc, PermissionError) else "project_unavailable"
+            raise _FrameProjectError(code) from exc
+        checked = True
+        return actor
+
+    return check
+
+
 class VideoServer(MCPServer):
     async def list_tools(self):
         # The private Tela bridge invokes its tools by name with separate credentials.
@@ -293,9 +316,10 @@ class VideoServer(MCPServer):
         try:
             frames = frame_pair(arguments)
             if frames:
-                bound = await asyncio.to_thread(bind_pair, executor, authorize, arguments, frames)
+                bound = await asyncio.to_thread(bind_pair, executor, _frame_authorizer(), arguments, frames)
         except (ValueError, PermissionError, ArtifactError, httpx.HTTPError, OSError) as exc:
-            code = str(exc) if str(exc) in {"invalid_frame_pair", "dual_frame_not_supported"} else "frame_unavailable"
+            public = isinstance(exc, _FrameProjectError) or str(exc) in {"invalid_frame_pair", "dual_frame_not_supported"}
+            code = str(exc) if public else "frame_unavailable"
             reply = _result({"error": {"code": code}})
             reply.is_error = True
             return reply
