@@ -105,7 +105,7 @@ function mediaScope() {
   const ctx = sdk?.context?.get();
   if (!selectedProject || !ctx?.userId || !ctx.organizationId || !ctx.stationId || !sdk?.capabilities?.call ||
       (ctx.projectId && ctx.projectId !== selectedProject)) throw Error("请在 Studio 中打开已授权的项目");
-  return JSON.stringify([ctx.stationId,ctx.organizationId,ctx.userId,selectedProject,ctx.contextRevision]);
+  return JSON.stringify([ctx.stationId,ctx.organizationId,ctx.userId,selectedProject,ctx.appId,ctx.installationId,ctx.contextRevision]);
 }
 function checkScope(scope) {
   if (mediaScope() !== scope) throw Error("项目或登录身份已变化，请重新选择素材");
@@ -136,6 +136,8 @@ async function boundedBytes(response, max) {
   } finally { reader.releaseLock(); }
 }
 const loading = new Map();
+const outputInfo = new WeakMap();
+const outputNodes = new Map();
 // Studio allows 16 in-flight calls per dashboard. Share eight slots across
 // gallery previews, recent videos and task inputs, leaving room for user actions.
 const mediaQueue = [];
@@ -162,7 +164,7 @@ async function readArtifact(taskId, role, id, scope) {
   });
   checkScope(scope);
   const type=receipt?.mime;
-  if (receipt?.status!=="hit" || receipt.artifact_id!==id || !mediaTypes.includes(type) ||
+  if (receipt?.status!=="hit" || receipt.artifact_id!==id || !mediaTypes.includes(type) || (role==="output" && type!=="video/mp4") ||
       !Number.isSafeInteger(receipt.size) || receipt.size<=0 || receipt.size>128*1024*1024 ||
       !/^[a-f0-9]{64}$/.test(receipt.sha256)) throw Error("素材回执无效或超出预览范围");
   const response=await fetch(sessionPath(receipt.content_path,"content"),{
@@ -173,6 +175,7 @@ async function readArtifact(taskId, role, id, scope) {
   if (bytes.length!==receipt.size || await sha256Of(bytes)!==receipt.sha256) throw Error("素材校验失败");
   checkScope(scope);
   const blob = new Blob([bytes], { type });
+  if (role === "output") outputInfo.set(blob, {scope, taskId, id, size:bytes.length, sha256:receipt.sha256});
   if (role === "source" && type === "video/mp4") {
     // ISO BMFF hdlr: type, version/flags, pre_defined, handler_type.
     for (let i = bytes.indexOf(104); i >= 0 && i + 16 <= bytes.length; i = bytes.indexOf(104,i+1)) {
@@ -186,9 +189,90 @@ async function readArtifact(taskId, role, id, scope) {
   return blob;
 }
 const urls = new Map();
+let outputEpoch = 0;
+async function readOutput(taskId, id) {
+  const epoch = outputEpoch;
+  const key = JSON.stringify([epoch, mediaScope(), taskId, id]);
+  if (!loading.has(key))
+    loading.set(key, readMovie(taskId, "output", id).finally(() => loading.delete(key)));
+  const blob = await loading.get(key);
+  if (epoch !== outputEpoch) throw Error("成片预览已失效");
+  return blob;
+}
+function releaseOutput(node) {
+  const info = outputNodes.get(node);
+  if (!info) return;
+  outputNodes.delete(node);
+  URL.revokeObjectURL(urls.get(node));
+  urls.delete(node);
+  node.removeAttribute("src");
+  node.load();
+  if (info.link && info.link.onclick === info.save) {
+    info.link.onclick = null;
+    info.link.hidden = true;
+    info.link.removeAttribute("href");
+  }
+}
+function clearOutputs() {
+  outputEpoch++;
+  for (const node of outputNodes.keys()) releaseOutput(node);
+}
+if (sdk?.context?.subscribe) {
+  const off = sdk.context.subscribe(() => {
+    let scope;
+    try { scope = mediaScope(); } catch {}
+    for (const [node, info] of outputNodes)
+      if (info.scope !== scope) releaseOutput(node);
+  });
+  window.addEventListener("pagehide", () => { if (typeof off === "function") off(); }, {once:true});
+}
+function trackOutput(node, blob, link) {
+  const info = outputInfo.get(blob);
+  const src = urls.get(node);
+  const current = { ...info, link };
+  outputNodes.set(node, current);
+  if (!link) return;
+  node.setAttribute("controlslist", "nodownload");
+  link.removeAttribute("download");
+  link.href = "#";
+  link.hidden = false;
+  let pending = false;
+  link.onclick = current.save = async event => {
+    event.preventDefault();
+    if (pending || !node.isConnected || urls.get(node)!==src) return;
+    pending = true;
+    try {
+      checkScope(info.scope);
+      const r = await sdk.capabilities.call("artifact.read", {
+        mode:"metadata", project_id:selectedProject, tela_task_id:info.taskId, role:"output", artifact_id:info.id
+      });
+      checkScope(info.scope);
+      if (r?.status!=="hit" || r.artifact_id!==info.id || r.mime!=="video/mp4" ||
+          r.size!==info.size || r.sha256!==info.sha256) throw Error("成片版本已变化");
+      if (!node.isConnected || !link.isConnected || link.onclick!==current.save ||
+          urls.get(node)!==src || node.src!==src || node.closest("[hidden]")) return;
+      const download = document.createElement("a");
+      download.href = src;
+      download.download = "Tela-" + info.taskId + ".mp4";
+      download.click();
+    } catch {
+      if (outputNodes.get(node)!==current) return;
+      for (const [other, entry] of outputNodes) {
+        if (entry.scope===info.scope && entry.taskId===info.taskId && entry.id===info.id) releaseOutput(other);
+      }
+      warn("成片授权或版本未确认，请重新打开任务。");
+    } finally {
+      pending = false;
+    }
+  };
+}
 function releaseMovies() {
   for (const [node, src] of urls) {
     if (!node.isConnected) {
+      if (outputNodes.has(node)) {
+        releaseOutput(node);
+        continue;
+      }
       URL.revokeObjectURL(src);
       urls.delete(node);
     }
@@ -196,24 +280,19 @@ function releaseMovies() {
 }
 new MutationObserver(releaseMovies).observe(document.body, {childList: true, subtree: true});
 window.addEventListener("pagehide", () => {
+  clearOutputs();
   for (const src of urls.values()) URL.revokeObjectURL(src);
   urls.clear();
 });
-async function showMovie(v, taskId) {
+async function showMovie(v, taskId, id) {
   try {
-    const key = mediaScope()+taskId;
-    if (!loading.has(key))
-      loading.set(key, readMovie(taskId).finally(() => loading.delete(key)));
-    const blob = await loading.get(key);
+    const blob = await readOutput(taskId, id);
     if (!v.isConnected) return;
+    checkScope(outputInfo.get(blob).scope);
     const src = URL.createObjectURL(blob);
     urls.set(v, src);
     v.src = src;
-    if (v.controls) {
-      $("download").href = src;
-      $("download").download = "Tela-" + taskId + ".mp4";
-      $("download").hidden = false;
-    }
+    trackOutput(v, blob, v.controls ? $("download") : null);
   } catch (e) {
     if (v.isConnected && !v.controls) v.onerror?.();
     if (v.isConnected && v.controls) {
@@ -228,12 +307,12 @@ function video(id, controls = false, taskId = "") {
   v.controls = controls;
   v.preload = "metadata";
   v.muted = !controls;
-  if (controls || !window.IntersectionObserver) showMovie(v, taskId);
+  if (controls || !window.IntersectionObserver) showMovie(v, taskId, id);
   else {
     const observer = new IntersectionObserver(entries => {
       if (!entries.some(entry => entry.isIntersecting)) return;
       observer.disconnect();
-      showMovie(v, taskId);
+      showMovie(v, taskId, id);
     });
     observer.observe(v);
   }
@@ -1037,12 +1116,13 @@ async function refresh() {
       else if (current.status !== viewed.status || current.outputArtifactId !== viewed.outputArtifactId) openTask(current);
     }
     const latest = task && tasks.find((t) => t.taskId === task.taskId);
-    if (task && (!latest || latest.status !== task.status)) {
+    if (task && (!latest || latest.status !== task.status || latest.outputArtifactId !== task.outputArtifactId)) {
       task = latest;
       result();
     }
   } catch (e) {
     if (seq !== serial) return;
+    clearOutputs();
     tasks = [];
     gallery();
     if (page === "task") go("works");
@@ -1460,14 +1540,15 @@ function openTask(t) {
   info.append(actions,audit);
   if (t.status === "succeeded" && t.outputArtifactId) {
     viewer.textContent = "成片加载中…";
-    readMovie(t.taskId).then(blob => {
+    readOutput(t.taskId, t.outputArtifactId).then(blob => {
       if (!viewer.isConnected) return;
+      checkScope(outputInfo.get(blob).scope);
       const v = el("video"), save = el("a","下载视频");
       v.controls = true;
       v.playsInline = true;
       viewer.replaceChildren(v);
-      save.href = attach(v,blob);
-      save.download = "Tela-" + t.taskId + ".mp4";
+      attach(v,blob);
+      trackOutput(v,blob,save);
       actions.append(save);
     }).catch(() => viewer.replaceChildren(btn("成片读取失败 · 重试",() => openTask(t))));
   } else {
@@ -1536,6 +1617,7 @@ async function loadProjects() {
 let routeEpoch = 0;
 function selectProject(id) {
   ++serial;
+  clearOutputs();
   selectedProject = id;
   tasks = [];
   viewed = null;
