@@ -56,8 +56,13 @@ def price(executor, actor, route, args, basis):
     if route == "fal":
         return executor.fal.budget(actor, args, basis)
     if route == "apimart":
+        # No references reach this branch. Validate Muse's indexed placeholders
+        # before replacing the prompt, which is not part of the rate key.
+        if muse.apimart_only(params["model"]) and re.search(r"@(Image|Video|Audio|File)[0-9]+", params["prompt"]):
+            raise ValueError("invalid_reference_index")
         if not args.get("channel_account_id"):
             return None
+        params["prompt"] = "budget"
         result = executor.apimart.orders.preflight(**params, workflow_params=args.get("workflow_params"),
                                                   channel_account_id=args["channel_account_id"])
         return result.get("estimate_usd")

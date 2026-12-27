@@ -25,12 +25,34 @@ def test_quote_no_submission_or_upload():
         unknown = query("video.create", route="apimart", channel_account_id="acct", **args)
         assert unknown["status"] == "unknown" and unknown["items"][0]["amount"] is None
         assert "acct" not in json.dumps(unknown)
-        media = query("video.create", route="higgsfield", references={"images": [{"artifact_id": "test"}]}, **args)
+        ref = dict(artifact_id="vfa1_01234567-89ab-7def-8123-456789abcdef", purpose="subject")
+        media = query("video.create", route="higgsfield", references={"images": [ref]}, **args)
         assert media["status"] == "unknown"
         executor.higgsfield.quote.assert_called_once()
         executor.generate.assert_not_called()
         executor.tasks.create.assert_not_called()
         executor.client.put.assert_not_called()
+
+
+def test_apimart_quote_uses_only_rate_inputs():
+    executor = Mock()
+    preflight = executor.apimart.orders.preflight
+    preflight.return_value = {"estimate_usd": "0.25"}
+    args = dict(project_id="p", prompt="private scene", route="apimart", model="pixverse-v7",
+                duration_seconds=5, mode="text_to_video", aspect_ratio="16:9")
+    with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}):
+        assert query("video.create", **args)["status"] == "unknown"
+        preflight.assert_not_called()
+        result = query("video.create", channel_account_id="acct", **args)
+        assert result["items"] == [{"source": "apimart", "unit": "USD", "amount": "0.25"}]
+        preflight.assert_called_once()
+        assert preflight.call_args.kwargs["prompt"] == "budget"
+        assert "private scene" not in repr(preflight.call_args)
+        assert preflight.call_args.kwargs["duration_seconds"] == 5
+        invalid = dict(args, model="muse-video-2-ext", prompt="animate @Image1", channel_account_id="acct")
+        assert query("video.create", **invalid)["error"]["code"] == "invalid_argument"
+        preflight.assert_called_once()
+        executor.tasks.create.assert_not_called()
 
 
 def test_discovery_and_legacy_fields():
