@@ -348,8 +348,10 @@ class VideoServer(MCPServer):
         if reply.is_error:
             return reply
         data = {k: payload[k] for k in ("status", "task_id", "video_task_id", "order_id", "created_at",
-                "input_digest", "quoted_credits", "quote_source", "can_submit", "blocked_reason",
-                "unit", "route", "reason_code", "generation_verified", "resolved_output", "price") if k in payload}
+                "input_digest", "can_submit", "blocked_reason", "route", "reason_code", "generation_verified",
+                "resolved_output") if k in payload}
+        if name != "video.preflight":
+            data.update({k: payload[k] for k in ("quoted_credits", "quote_source", "unit", "price") if k in payload})
         if h3_start(arguments):
             if payload.get("status") == "failed":
                 code = payload.get("error_code")
@@ -1674,6 +1676,7 @@ def video_preflight(project_id: str, prompt: str = "",
         return _result({"status": "validated", "generation_verified": False, "input_digest": digest,
             "resolved_output": {k: request[k] for k in ("model", "mode", "resolution", "duration_seconds", "aspect_ratio")},
             "reference_mapping": request["references"]})
+    from .cloud_inputs import channel_admission
     if selected == "grok":
         request, digest = executor.grok.normalize(project_id=require_project_id(project_id),
             prompt=prompt, model=model, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
@@ -1681,7 +1684,7 @@ def video_preflight(project_id: str, prompt: str = "",
         return _result({"status": "validated", "generation_verified": False, "input_digest": digest,
             "resolved_output": {k: request[k] for k in ("mode", "resolution", "duration_seconds", "aspect_ratio")},
             "reference_mapping": request["references"],
-            **executor.grok.preflight(request, channel_account_id=channel_account_id)})
+            **channel_admission(executor.grok.preflight(request, channel_account_id=channel_account_id))})
     if selected == "google":
         request, digest = executor.google.normalize(project_id=require_project_id(project_id),
             prompt=prompt, model=model, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
@@ -1689,7 +1692,7 @@ def video_preflight(project_id: str, prompt: str = "",
         return _result({"status": "validated", "generation_verified": False, "input_digest": digest,
             "resolved_output": {k: request[k] for k in ("model", "mode", "resolution", "duration_seconds", "aspect_ratio")},
             "reference_mapping": request["references"],
-            **executor.google.preflight(request, channel_account_id=channel_account_id)})
+            **channel_admission(executor.google.preflight(request, channel_account_id=channel_account_id))})
     if selected == 'fal':
         return _result(executor.fal.preflight(project_id=require_project_id(project_id), prompt=prompt,
             model=model, duration_seconds=duration_seconds, aspect_ratio=aspect_ratio, references=references,

@@ -50,17 +50,41 @@ def _scalars(record, keys):
             and (k != "input_digest" or isinstance(record[k], str) and re.fullmatch("(?:sha256:)?[0-9a-f]{64}", record[k]))}
 
 
+def channel_admission(payload):
+    """Preserve provider admission and quota facts without forwarding a price or replacing local inputs."""
+    def fields(record, keys):
+        return {k: record[k] for k in keys if k in record and
+                (record[k] is None or isinstance(record[k], (str, int, float, bool)))}
+
+    result = fields(payload, ("schema_version", "channel_id", "model_id", "status", "can_submit",
+                              "blocked_reason", "reason_code", "message"))
+    for key, names in (("parameters", ("mode", "duration", "resolution", "aspect_ratio")),
+                       ("model_status", ("state", "retired_on", "source_url", "checked_on"))):
+        if isinstance(payload.get(key), dict):
+            result[key] = fields(payload[key], names)
+    quota = payload.get("video_quota")
+    if isinstance(quota, dict):
+        public = fields(quota, ("status", "scope", "usage_source", "source", "timezone", "observed_at",
+                                "checked_at", "valid_until", "count_policy", "period", "reason_code",
+                                "reset_at", "provider_remaining"))
+        for key in ("daily", "monthly", "concurrent"):
+            if key in quota and quota[key] is None:
+                public[key] = None
+            elif isinstance(quota.get(key), dict):
+                public[key] = fields(quota[key], ("limit", "used", "reserved", "remaining", "starts_at", "resets_at"))
+        result["video_quota"] = public
+    return result
+
+
 def project_reply(payload, expected, route, preflight):
     data = _scalars(payload, ("status", "project_id", "task_id", "video_task_id", "order_id", "request_id",
                               "route", "model", "model_id", "channel_id", "created_at", "can_submit", "paid",
-                              "generation_verified", "quoted_credits", "credits", "quote_source", "price", "unit",
-                              "currency", "blocked_reason", "reason_code", "input_digest", "observed_at"))
+                              "generation_verified", "blocked_reason", "reason_code", "input_digest", "observed_at"))
+    if not preflight:
+        data.update(_scalars(payload, ("quoted_credits", "credits", "quote_source", "price", "unit", "currency")))
     if preflight and isinstance(payload.get("resolved_output"), dict):
         data["resolved_output"] = _scalars(payload["resolved_output"], (
             "model", "route", "operation", "mode", "duration_seconds", "resolution", "aspect_ratio", "upscale"))
-    if preflight and isinstance(payload.get("pricing"), dict):
-        data["pricing"] = _scalars(payload["pricing"], (
-            "model_id", "input_digest", "unit", "unit_price", "currency", "quantity", "amount", "estimated_cost"))
     mapping = payload.get("reference_mapping")
     if mapping is None and not preflight:
         return data

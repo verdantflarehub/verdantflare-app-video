@@ -485,12 +485,19 @@ class ImageImportTest(unittest.TestCase):
                     data = result.structured_content
                     self.assertRegex(data["input_digest"], "^sha256:[a-f0-9]{64}$")
                     self.assertEqual(data["reference_mapping"]["images"], images)
-                    if route == "higgsfield":
-                        self.assertNotIn("quoted_credits", data)
-                    else:
-                        self.assertEqual(data["pricing"]["amount"] if route == "fal" else data["quoted_credits"], 2)
+                    self.assertNotIn("quoted_credits", data)
+                    self.assertNotIn("pricing", data)
                     self.assertNotIn("art_", result.content[0].text)
         self.assertEqual(len(reads), 1)
+
+    def test_cloud_admission_keeps_quota_without_prices(self):
+        from app.cloud_inputs import channel_admission
+        payload = dict(can_submit=False, reason_code="daily_limit", pricing={"amount": "2"}, quoted_credits=9,
+                       input_digest="foreign", parameters=dict(duration=5, amount="2"),
+                       video_quota=dict(status="known", concurrent=None, daily=dict(limit=5, remaining=0, price=3)))
+        self.assertEqual(channel_admission(payload), dict(can_submit=False, reason_code="daily_limit",
+            parameters=dict(duration=5), video_quota=dict(status="known", concurrent=None,
+                                                           daily=dict(limit=5, remaining=0))))
 
     def test_cloud_reference_projection(self):
         from app.cloud_inputs import project_reply
@@ -505,9 +512,11 @@ class ImageImportTest(unittest.TestCase):
             data = dict(reference_mapping=dict(images=[dict(artifact_id="art_private", purpose="subject")]),
                         resolved_output=dict(mode="reference_to_video", path="private"),
                         can_submit=False, blocked_reason="not_ready", download_url="private",
-                        input_digest="art_private", pricing=dict(input_digest="private"))
+                        input_digest="art_private", pricing=dict(amount=5), quoted_credits=2, price=3, currency="USD")
             public = project_reply(data, expected, route, True)
             self.assertFalse(public["can_submit"])
+            self.assertFalse({"pricing", "quoted_credits", "price", "currency"} & public.keys())
+            self.assertEqual(project_reply(data, expected, route, False)["quoted_credits"], 2)
             self.assertNotIn("private", str(public))
             data["reference_mapping"]["images"][0]["purpose"] = "wrong"
             with self.assertRaisesRegex(ValueError, "reference_mapping_mismatch"):
