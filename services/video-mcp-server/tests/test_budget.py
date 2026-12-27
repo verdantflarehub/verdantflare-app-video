@@ -208,3 +208,27 @@ def test_pending_limit_summary_only_reports_known_fields():
     assert "video.budget" in projected["message"] and "private" not in projected["message"]
     error["field"] = "private"
     assert server._task_summary({"error": error})["error"] == {"code": "unsupported_parameter", "retryable": False}
+
+
+def test_lookup_quote_requires_one_locator_without_querying_tasks():
+    with patch.object(server, "authorize", return_value={"organization_id": "org"}) as auth, patch.object(server, "_active_tasks") as tasks:
+        for op in ("status", "result", "cancel"):
+            tool = "video." + op
+            assert query(tool)["error"]["code"] == "invalid_argument"
+            assert query(tool, task_id="  ")["error"]["field"] == "arguments.task_id"
+            assert query(tool, task_id="task")["status"] == "free"
+            assert query(tool, video_task_id="alias")["status"] == "free"
+            assert query(tool, task_id="a", video_task_id="b")["error"]["field"] == "arguments.video_task_id"
+        for key in (" key", "x" * 129):
+            assert query("video.status", project_id="p", idempotency_key=key)["error"]["code"] == "invalid_argument"
+        for args in ({"project_id": "p"}, {"idempotency_key": "key"},
+                     {"project_id": "p", "idempotency_key": " "},
+                     {"project_id": " ", "idempotency_key": "key"},
+                     {"project_id": "p", "idempotency_key": "key", "task_id": "task"}):
+            assert query("video.status", **args)["error"]["code"] == "invalid_argument"
+        auth.assert_not_called()
+        receipt = query("video.status", project_id="p", idempotency_key="private-key")
+        assert receipt["status"] == "free" and "private-key" not in json.dumps(receipt)
+        auth.assert_called_once()
+        assert auth.call_args.kwargs["require_write"] is False
+        assert not tasks.mock_calls

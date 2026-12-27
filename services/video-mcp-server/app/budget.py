@@ -259,6 +259,24 @@ def _estimate(executor, authorize, tool, args, schema):
     problem = next(validator.iter_errors(args), None)
     if problem:
         return invalid(str(next(iter(problem.path), "parameters")))
+    if tool in {"video.status", "video.result", "video.cancel"}:
+        # The generated schema has optional aliases. Do not quote an empty
+        # lookup or resolve an operator task just to validate its locator.
+        if tool == "video.status" and ("project_id" in args or "idempotency_key" in args):
+            from .artifacts import PROJECT_ID_PATTERN
+            if "task_id" in args or "video_task_id" in args:
+                return invalid("task_id" if "task_id" in args else "video_task_id")
+            if not PROJECT_ID_PATTERN.fullmatch(args.get("project_id") or ""):
+                return invalid("project_id")
+            key = args.get("idempotency_key")
+            if not key or key != key.strip() or len(key) > 128:
+                return invalid("idempotency_key")
+        else:
+            tid, alias = args.get("task_id"), args.get("video_task_id")
+            if tid and alias and tid != alias:
+                return invalid("video_task_id")
+            if not (alias or tid or "").strip():
+                return invalid("video_task_id" if "video_task_id" in args else "task_id")
     project = args.get("project_id")
     if "project_id" in required and not (project or "").strip():
         return invalid("project_id")
