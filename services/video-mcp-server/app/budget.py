@@ -8,7 +8,7 @@ import re
 import httpx
 from jsonschema import Draft202012Validator
 
-from . import muse
+from . import muse, muse_budget
 
 from . import operator_forward
 from .channel_errors import ChannelError
@@ -423,7 +423,7 @@ def _estimate(executor, authorize, tool, args, schema):
         if args.get(key) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", args[key]):
             basis[key] = args[key]
     if personal:
-        return muse.quote(result)
+        return muse_budget.quote(result, actor, project, args)
     item = dict(source=route, unit=UNITS.get(route), amount=None)
     result["items"] = [item]
     if route in {"h3-fasth3", "h3-singularity"} or (
