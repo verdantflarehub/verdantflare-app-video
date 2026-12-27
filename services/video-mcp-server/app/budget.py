@@ -503,6 +503,9 @@ def _estimate(executor, authorize, tool, args, schema):
     except ChannelError as exc:
         if exc.code in {"project_access_denied", "authorization_required", "forbidden"}:
             return {"error": {"code": exc.code}}
+        if exc.http_status in (401, 403):
+            code = "authorization_required" if exc.http_status == 401 else "forbidden"
+            return {"error": {"code": code}}
     except PermissionError:
         return {"error": {"code": "project_access_denied"}}
     except (httpx.HTTPError, OSError):

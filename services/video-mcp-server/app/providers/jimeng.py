@@ -321,8 +321,9 @@ class JimengAdapter:
             reply = self.client.post(url + "/v1/budget", timeout=3, follow_redirects=False,
                 headers={"Authorization": "Bearer " + token, "X-VF-Organization-Id": org},
                 json=dict(action=action, operation=operation, **fields))
-            if reply.status_code == 403:
-                raise PermissionError("project_access_denied")
+            if reply.status_code in (401, 403):
+                code = "authorization_required" if reply.status_code == 401 else "forbidden"
+                raise ChannelError(code, source="jimeng", http_status=reply.status_code)
             if reply.status_code != 200:
                 return None
             try:

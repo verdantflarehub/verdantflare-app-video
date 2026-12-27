@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ..channel_errors import ChannelError
 from .budget_catalog import supports_quote
 
 PIX = "pixverse-v7"
@@ -107,6 +108,9 @@ class APIMartAdapter:
         def read(data):
             reply = self.client.post(self.url + "/v1/budget", headers=headers, json=data,
                                      timeout=3, follow_redirects=False)
+            if reply.status_code in (401, 403):
+                code = "authorization_required" if reply.status_code == 401 else "forbidden"
+                raise ChannelError(code, source="apimart", http_status=reply.status_code)
             if reply.status_code != 200:
                 return None
             return reply.json()

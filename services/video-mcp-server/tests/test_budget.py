@@ -98,6 +98,11 @@ def test_apimart_quote_uses_only_rate_inputs():
         assert executor.client.post.call_args.kwargs["json"]["spec"]["image_count"] == 1
         for value in ("private scene", "acct", "vfa1_", "@Image1"):
             assert value not in repr(executor.client.post.call_args_list)
+        for status, code in [(401, "authorization_required"), (403, "forbidden")]:
+            executor.client.post.reset_mock()
+            reply.status_code = status
+            assert query("video.create", **args) == {"error": {"code": code}}
+            executor.client.post.assert_called_once()
         executor.apimart.orders.preflight.assert_not_called()
         executor.tasks.create.assert_not_called()
 
@@ -251,6 +256,12 @@ def test_jimeng_quote_never_exposes_balance_or_source_task():
             assert set(spec) == set(dims) and all(v in dims[k] for k, v in spec.items())
             assert second.kwargs["json"] == dict(action="quote", model_id=model, operation=operation, count=1, spec=spec)
         assert adapter.client.post.call_count == 4
+        for status, code in [(401, "authorization_required"), (403, "forbidden")]:
+            adapter.client.post.reset_mock()
+            adapter.client.post.side_effect = [httpx.Response(status, text="private")]
+            assert query("video.create", project_id="p", route="jimeng", model="seedance_2_6",
+                         prompt="private") == {"error": {"code": code}}
+            adapter.client.post.assert_called_once()
         adapter.client.post.side_effect = None
         # Jimeng 0.1.11 has no budget endpoint. Never fall back to a submit or sample call.
         adapter.client.post.reset_mock()
