@@ -24,7 +24,7 @@ import httpx
 from ..artifacts import ArtifactNotFound, MAX_ARTIFACT_BYTES
 from ..imports import UUID7, SHA256
 from ..channel_errors import ChannelError
-from ..delivery import CALLER, authorize, request_id
+from ..delivery import BUDGET_ACCESS, CALLER, authorize, request_id
 from ..tasks import TaskConflict, TaskRecord
 
 UUID_RE = re.compile(
@@ -692,6 +692,45 @@ class ComfyUIVideoAdapter:
         else:
             yield self.executor.client
 
+    def _quote_media(self, headers, project_id, fixed, prefix, expected):
+        # Ordinary resolve records version.read. A quote may only check metadata.
+        lookup = {"project_id": project_id, "artifact_id": fixed}
+
+        def probe(path, body):
+            scoped = {**headers, "X-Request-Id": request_id(), "Accept-Encoding": "identity"}
+            resp = client.post(self.artifact_service_url + "/v2/artifacts/media/" + path,
+                               headers=scoped, json=body, timeout=5, follow_redirects=False)
+            if resp.status_code in (401, 403):
+                raise PermissionError("project_access_denied")
+            if (resp.status_code != 200 or resp.headers.get("X-Request-Id") != scoped["X-Request-Id"]
+                    or resp.headers.get("Content-Encoding", "identity").lower() != "identity"):
+                raise ChannelError("reference_unavailable", source="comfyui", accepted=False)
+            value = resp.json()
+            if not isinstance(value, dict):
+                raise ValueError("invalid_reference")
+            return value
+
+        with self._artifact_http_client() as client:
+            if expected:
+                binding = probe("budget-ref", lookup).get("content_ref")
+                if binding != {k: expected[k] for k in ("store_id", "artifact_id", "version_id")}:
+                    raise ValueError("invalid_reference")
+            quote = probe("budget", {"tool": "artifact.lookup", "arguments": lookup})
+        basis = quote.get("basis")
+        if (quote.get("tool") != "artifact.lookup" or quote.get("status") != "free"
+                or quote.get("items") != [] or quote.get("points", False) is not None
+                or quote.get("reason", False) is not None or not quote.get("estimated_at")
+                or not isinstance(basis, dict) or basis.get("operation") != "lookup"
+                or type(basis.get("count")) is not int or basis["count"] != 1):
+            raise ValueError("invalid_reference")
+        size, mime = basis.get("size_bytes"), basis.get("mime")
+        if (type(size) is not int or not 0 < size <= min(MAX_ARTIFACT_BYTES, 256 << 20)
+                or mime not in ("image/png", "image/jpeg", "image/webp", "video/mp4", "video/webm")
+                or not mime.startswith(prefix)
+                or expected and (size != expected["size"] or mime != expected["mime"])):
+            raise ValueError("invalid_reference")
+        return fixed
+
     def _resolve_media(self, project_id, actor, value, prefix, *, receipt=None, run_id=None, resolved_source=None):
         if (not UUID7.fullmatch(project_id) or actor.get("caller_verified") != "true"
                 or not all(UUID7.fullmatch(actor[k]) for k in ("organization_id", "user_id"))):
@@ -716,6 +755,8 @@ class ComfyUIVideoAdapter:
         headers = {"Authorization": "Bearer " + self.artifact_service_token, "X-Project-Id": project_id,
                    "X-User-Id": actor["user_id"], "X-Organization-Id": actor["organization_id"],
                    "X-Request-Id": request_id()}
+        if BUDGET_ACCESS.get():
+            return self._quote_media(headers, project_id, fixed, prefix, expected)
         with self._artifact_http_client() as client:
             resp = client.post(self.artifact_service_url + "/v2/artifacts/media/resolve",
                                headers=headers, json={"project_id": project_id, "artifact_id": fixed},

@@ -326,6 +326,74 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                     resolve(local)
         self.assertEqual(self.upload_commits, [])
 
+    def test_budget_media_never_resolves_or_downloads(self):
+        from app.delivery import BUDGET_ACCESS
+        provider = self.executor.comfyui
+        actor = dict(organization_id=ORG_A, user_id=USER_A, caller_verified="true")
+        binding = {k: self.version[k] for k in ("store_id", "artifact_id", "version_id")}
+        basis = dict(operation="lookup", count=1, size_bytes=self.version["size"], mime="image/png")
+        quote = dict(tool="artifact.lookup", status="free", reason=None, points=None, items=[],
+                     estimated_at="2026-12-28T00:00:00Z", basis=basis)
+        paths = []
+        status, echo = 200, True
+
+        def respond(req):
+            paths.append(req.url.path)
+            self.assertEqual(req.headers["X-Project-Id"], PROJ_A)
+            self.assertEqual(req.headers["X-Organization-Id"], ORG_A)
+            self.assertEqual(req.headers["X-User-Id"], USER_A)
+            body = dict(project_id=PROJ_A, artifact_id=self.media_id)
+            if req.url.path == "/v2/artifacts/media/budget-ref":
+                self.assertEqual(json.loads(req.content), body)
+                value = dict(content_ref=binding)
+            else:
+                self.assertEqual(req.url.path, "/v2/artifacts/media/budget")
+                self.assertEqual(json.loads(req.content), dict(tool="artifact.lookup", arguments=body))
+                value = quote
+            return httpx.Response(status, json=value, headers={"X-Request-Id": req.headers["X-Request-Id"] if echo else "other"})
+
+        def read(value):
+            return provider._resolve_media(PROJ_A, actor, value, "image/")
+
+        meta = dict(source_content_ref=dict(binding), station_id=self.media_id,
+                    media_type="image/png", size=self.version["size"], sha256=self.version["sha256"])
+        with (mock.patch.object(provider, "_artifact_http_client",
+                                side_effect=lambda: httpx.Client(transport=httpx.MockTransport(respond))),
+              mock.patch.object(self.executor.imports, "managed_binding", return_value=meta)):
+            args = dict(project_id=PROJ_A, model="comfyui:wan-i2v-local@1.0.0", prompt="lantern",
+                        references=dict(images=[dict(artifact_id=self.media_id, purpose="first_frame")]))
+            charge = dict(tool="api.invoke", status="free", items=[], reason=None, points=None,
+                          basis=dict(count=1, operation="api.invoke", endpoint_slug="wan-i2v-local",
+                                     version="1.0.0", output_modality="video", local_only=True))
+            with (mock.patch.object(server, "authorize", return_value=actor),
+                  mock.patch.object(provider, "_resolve_actor", return_value=actor),
+                  mock.patch.object(provider, "_call_headless", return_value=(200, charge)) as measure):
+                reply = asyncio.run(server.mcp.call_tool("video.budget", dict(tool="video.create", arguments=args)))
+                self.assertEqual(reply.structured_content.get("status"), "free", reply.structured_content)
+                self.assertEqual(paths, ["/v2/artifacts/media/budget"])
+                self.assertFalse(BUDGET_ACCESS.get())
+                measure.assert_called_once()
+                self.assertEqual(measure.call_args.kwargs["tool_name"], "measure")
+                self.assertNotIn(self.media_id, str(reply.structured_content))
+            paths.clear()
+            token = BUDGET_ACCESS.set(True)
+            self.addCleanup(BUDGET_ACCESS.reset, token)
+            self.assertEqual(read(self.media_id), self.media_id)
+            self.assertEqual(read("local"), self.media_id)
+            self.assertEqual([p.rsplit("/", 1)[1] for p in paths], ["budget", "budget-ref", "budget"])
+            with mock.patch.dict(binding, version_id=ORG_B), self.assertRaises(ValueError):
+                read("local")
+            for bad in (dict(mime="video/mp4"), dict(size_bytes=True), dict(count=True)):
+                with mock.patch.dict(basis, bad), self.assertRaises(ValueError):
+                    read(self.media_id)
+            status = 403
+            with self.assertRaises(PermissionError):
+                read(self.media_id)
+            from app.channel_errors import ChannelError
+            for status, echo in ((404, True), (200, False)):
+                with self.assertRaises(ChannelError):
+                    read(self.media_id)
+
     def test_mcp_fixed_workflow_retries_without_upload(self):
         from app.artifact_output import uuid7
         spec = _video_workflow_spec()
