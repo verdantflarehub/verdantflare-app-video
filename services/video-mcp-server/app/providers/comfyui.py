@@ -791,10 +791,10 @@ class ComfyUIVideoAdapter:
         if actor.get("caller_verified") != "true":
             raise PermissionError()
         status, body = self._call_headless(
-            tool_name="comfyui.budget", actor=actor, timeout=5,
-            arguments={"tool": "api.invoke", "arguments": {
+            tool_name="measure", actor=actor, timeout=5,
+            arguments={
                 "project_id": request["project_id"], "endpoint_slug": entry["endpoint_slug"],
-                "version": entry["version"], "params": request["workflow_params"]}})
+                "version": entry["version"], "params": request["workflow_params"]})
         quote = body.get("structuredContent", body)
         error = quote.get("error") if isinstance(quote, dict) else None
         code = str(error.get("code", "")).lower() if isinstance(error, dict) else ""
@@ -815,14 +815,14 @@ class ComfyUIVideoAdapter:
         timeout: float = 30.0,
     ) -> tuple[int, dict[str, Any]]:
         resp = self.executor.client.post(
-            f"{self.origin}/internal/apps/comfyui-api/call",
+            f"{self.origin}/internal/apps/comfyui-api/{'measure' if tool_name == 'measure' else 'call'}",
             headers={
                 "Authorization": f"Bearer {self.token}",
                 "X-Organization-Id": actor["organization_id"],
                 "X-User-Id": actor["user_id"],
                 "X-Request-Id": request_id(),
             },
-            json={"name": tool_name, "arguments": arguments},
+            json=arguments if tool_name == "measure" else {"name": tool_name, "arguments": arguments},
             timeout=timeout,
         )
         try:
