@@ -331,7 +331,9 @@ const queueReasonText = (task: Task) => {
   }
   return `${baseLabel}（当前占用：${holderMap[holderPrefix] || '前序 GPU 实例'}）`
 }
+const finalArtifact = (task: Task) => task.artifact?.artifact_id || task.delivery?.final_artifact_id || task.artifact_id || ''
 const usesOrderFilm = (task: Task) => task.order_film === true || ['higgsfield', 'google-flow'].includes(task.service)
+  || finalArtifact(task).startsWith('vfa1_') || task.artifact_id?.startsWith('vfa1_') === true
 const hasResultPreview = (task: Task) => task.status === 'succeeded' && Boolean(task.artifact_id || task.delivery?.final_artifact_id || (usesOrderFilm(task) && task.media?.sha256))
 const thumbStatusText = (task: Task) => {
   if (task.order?.delivery === 'original_only') return '原片已保存，可在订单详情下载。校正版单独提供。'
@@ -581,7 +583,17 @@ function setupObserver() {
 }
 
 let detailRevision = 0
-const finalArtifact = (task: Task) => task.artifact?.artifact_id || task.delivery?.final_artifact_id || task.artifact_id || ''
+
+async function checkPreview(task: Task, mime: string) {
+  if (usesOrderFilm(task)) return checkOrderFilm(task, mime)
+  const current = await apiRequest<Task>({
+    method:'GET', path:'/api/tasks/'+encodeURIComponent(task.video_task_id), token:token.value, base,
+  })
+  if (current.video_task_id !== task.video_task_id || current.project_id !== task.project_id ||
+      current.status !== 'succeeded' || usesOrderFilm(current) || current.service !== task.service ||
+      current.content_rating !== task.content_rating || finalArtifact(current) !== finalArtifact(task) ||
+      !task.artifact?.sha256 || current.artifact?.sha256 !== task.artifact.sha256) throw Error()
+}
 
 async function downloadOperator() {
   const task = detailTask.value
@@ -590,17 +602,7 @@ async function downloadOperator() {
   if (!task || !url || actionBusy.value || hostPaused) return
   actionBusy.value = true
   try {
-    if (usesOrderFilm(task)) {
-      await checkOrderFilm(task, 'video/mp4')
-    } else {
-      const current = await apiRequest<Task>({
-        method:'GET', path:'/api/tasks/'+encodeURIComponent(task.video_task_id), token:token.value, base,
-      })
-      if (current.video_task_id !== task.video_task_id || current.project_id !== task.project_id ||
-          current.status !== 'succeeded' || usesOrderFilm(current) || current.service !== task.service ||
-          finalArtifact(current) !== finalArtifact(task) || !task.artifact?.sha256 ||
-          current.artifact?.sha256 !== task.artifact.sha256) throw Error()
-    }
+    await checkPreview(task, 'video/mp4')
     if (hostPaused || rev !== detailRevision || url !== detailVideoUrl.value) return
     const link = document.createElement('a')
     link.href = url
@@ -1064,13 +1066,15 @@ onMounted(() => {
     creator = mountCreation(creationRoot.value, {
       backToImage: () => appSDK?.capabilities?.call?.('navigation.openApp',{appId:'image-mcp',path:'/studio'}) ?? Promise.reject(new Error('CAPABILITY_DENIED')),
       call: body => appSDK?.capabilities?.call?.('video.creation',body) ?? Promise.reject(new Error('CAPABILITY_DENIED')),
-      blob: id => fetchChunkedMediaBlob('artifact',id,token.value,base,'video/mp4'),
-      preview: async id => {
+      preview: async (id, expected) => {
         const task = await apiRequest<Task>({method:'GET',path:'/api/tasks/'+encodeURIComponent(id),token:token.value,base})
         if (task.video_task_id !== id || task.content_rating === 'nsfw' || !hasResultPreview(task)) throw Error('NO_PREVIEW')
+        if (expected && (!usesOrderFilm(task) || task.artifact_id !== expected.artifactId ||
+            task.media?.sha256 !== expected.sha256)) throw Error('RESULT_MISMATCH')
         const art = task.service === 'tela' ? '' : task.artifact?.artifact_id || task.delivery?.final_artifact_id || task.artifact_id
         return {
           source: previewSource(task),
+          authorize: mime => checkPreview(task, mime),
           prompt: task.prompt,
           cover: () => fetchTaskThumbnailBlob(id, token.value, base),
           media: async () => {
@@ -1102,6 +1106,10 @@ onMounted(() => {
     if (typeof unsubNav === 'function') unsubscribers.push(unsubNav)
 
     const unsubPrefs = appSDK.contentPreferences?.subscribe?.(() => {
+      if (active.value === 'studio') {
+        creator?.hide()
+        if (!hostPaused) creator?.show()
+      }
       revokeAllThumbnails()
       void load()
       if (detailTaskId.value) void openTaskById(detailTaskId.value, false)

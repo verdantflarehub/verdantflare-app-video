@@ -1,6 +1,6 @@
 // Application-local Wujie panel. All authority and task IDs come from the
 // scoped Studio SDK. No URL, account, project or MCP tool is provided by a form.
-export function mountCreation(root, { call, blob, detail, preview, backToImage }) {
+export function mountCreation(root, { call, detail, preview, backToImage }) {
   const video = true
   function setupWriting(input, counter) {
     const hint = input.ownerDocument.createElement('small')
@@ -192,7 +192,7 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
   const bar = $('.cr-bar'), outputs = $('.cr-results'), query = $('input[type=search]')
   const providers = $('.cr-providers'), models = $('.cr-models'), alert = $('.cr-alert')
   let active = false, sending = false, menu = [], model, expand = false, draft = {}
-  let intent, current, seq = 0, tick, rev = 0, urls = [], original
+  let intent, current, seq = 0, tick, rev = 0, urls = []
   let ref = null, editing = false, refThumb = ''
   function releaseLocal(source) {
     if (source?.source === 'picked') call({action:'release',handle:source.handle}).catch(()=>{})
@@ -954,7 +954,6 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     urls = []
     current = null
     intent = null
-    original = null
     $('.cr-name').textContent = '创作预览'
     describe()
     outputs.replaceChildren()
@@ -978,50 +977,49 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
     check()
   }
 
+  function downloadButton(label, entry, file, url, name, serial) {
+    const button = btn(label, async () => {
+      if (button.disabled || !active || serial !== seq) return
+      button.disabled = true
+      try {
+        await entry.authorize(file.type)
+        if (!active || serial !== seq) return
+        const link = node('a')
+        link.href = url
+        link.download = name + (file.type === 'video/webm' ? '.webm' : '.mp4')
+        link.click()
+      } catch {
+        if (!active || serial !== seq) return
+        clear()
+        message('未下载','无法确认成片权限或版本，请重新打开作品。')
+        check()
+      } finally { button.disabled = false }
+    })
+    return button
+  }
+
   async function showResults(serial) {
     const data = await call({action:'result',intentId:intent})
-    if (preview && current?.taskId && serial === seq && active) {
-      preview(current.taskId).then(row => { if (serial === seq && active) describeTask(row) }).catch(()=>{})
-    }
     if (serial !== seq || !active) return
-    const files = []
-    for (const output of data.outputs) {
-      const file = await blob(output.artifactId)
-      if (output.bytes && file.size !== output.bytes) throw Error('SIZE')
-      const digest = await crypto.subtle.digest('SHA-256',await file.arrayBuffer())
-      const sha = Array.from(new Uint8Array(digest), b=>b.toString(16).padStart(2,'0')).join('')
-      if (output.sha256 !== sha) throw Error('DIGEST')
-      if (serial !== seq || !active) return
-      const url = URL.createObjectURL(file)
-      urls.push(url)
-      files.push({url, file, output})
-    }
-    if (!files.length) throw Error('EMPTY_RESULT')
-    const select = index => {
-      original = files[index]
-      const media = node(video ? 'video' : 'img')
-      if (video) { media.controls = true; media.playsInline = true }
-      else media.alt = '第 ' + (index+1) + ' 张生成结果'
-      media.src = original.url
-      stage.replaceChildren(media)
-      stage.classList.remove('cr-live')
-      const link = node('a','下载原件')
-      link.href = original.url
-      link.download = original.output.artifactId + '.' + (video ? 'mp4' : original.file.type.split('/')[1] || 'png')
-      bar.replaceChildren(node('span',current.status === 'partial' ? '部分完成' : '已完成'),link,
-        btn('查看详情',()=>detail(current.taskId)))
-      Array.from(outputs.children).forEach((el,n)=>el.setAttribute('aria-pressed',String(index===n)))
-    }
-
-    if (files.length>1) files.forEach(({url},i)=>{
-      const b = btn('',()=>select(i))
-      const img = node('img')
-      img.src = url
-      img.alt = '候选 ' + (i+1)
-      b.append(img)
-      outputs.append(b)
-    })
-    select(0)
+    if (!current?.taskId || data.taskId !== current.taskId || !Array.isArray(data.outputs) ||
+        data.outputs.length !== 1 || !data.outputs[0]?.artifactId || !data.outputs[0].sha256) throw Error('RESULT_MISMATCH')
+    const output = data.outputs[0]
+    const entry = await preview(data.taskId, output)
+    if (serial !== seq || !active) return
+    describeTask(entry)
+    const file = await entry.media()
+    if (serial !== seq || !active) return
+    const media = node('video')
+    media.controls = true
+    media.setAttribute('controlslist','nodownload')
+    media.playsInline = true
+    media.src = URL.createObjectURL(file)
+    urls.push(media.src)
+    stage.replaceChildren(media)
+    stage.classList.remove('cr-live')
+    bar.replaceChildren(node('span','已完成'),
+      downloadButton('下载原件',entry,file,media.src,output.artifactId,serial),
+      btn('查看详情',()=>detail(data.taskId)))
   }
   async function update(row,serial) {
     if (!active || serial!==seq) return
@@ -1101,17 +1099,14 @@ export function mountCreation(root, { call, blob, detail, preview, backToImage }
       if (!active || serial !== seq) return
       if (!file.size) throw Error('EMPTY_PREVIEW')
       const media = node(video ? 'video' : 'img')
-      if (video) { media.controls = true; media.playsInline = true }
+      if (video) { media.controls = true; media.playsInline = true; media.setAttribute('controlslist','nodownload') }
       else media.alt = '历史作品预览'
       const ready = () => {
         if (serial !== seq || !active) return
         const size = video ? [media.videoWidth,media.videoHeight] : [media.naturalWidth,media.naturalHeight]
         const duration = video && Number.isFinite(media.duration) ? ' · ' + media.duration.toFixed(1) + ' 秒' : ''
         bar.firstChild.textContent = '已完成 · ' + size.join(' × ') + duration
-        const download = node('a',video ? '下载视频' : '下载原图')
-        download.download = task.taskId + '.' + (video ? 'mp4' : ({'image/webp':'webp','image/jpeg':'jpg','image/png':'png'}[file.type] || 'img'))
-        download.href = media.src
-        bar.lastChild.before(download)
+        bar.lastChild.before(downloadButton('下载视频',data,file,media.src,task.taskId,serial))
       }
       media.addEventListener(video ? 'loadedmetadata' : 'load',ready,{once:true})
       media.src = URL.createObjectURL(file)
