@@ -780,8 +780,19 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			IdempotencyKey string         `json:"idempotencyKey"`
 			Arguments      map[string]any `json:"arguments"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, (64<<10)+1))
+		var fields map[string]json.RawMessage
+		if err != nil || len(raw) > 64<<10 || json.Unmarshal(raw, &fields) != nil || fields == nil || json.Unmarshal(raw, &req) != nil {
 			writeErr(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid json")
+			return
+		}
+		field := removedBudgetField(fields)
+		if key := removedBudgetField(req.Arguments); field == "" && key != "" {
+			field = "arguments." + key
+		}
+		if field != "" {
+			const code = "unsupported_parameter"
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": code, "errorCode": code, "field": field, "message": "Remove this field and query the operator budget tool."})
 			return
 		}
 		if req.Arguments == nil {
@@ -1054,6 +1065,10 @@ func (s *Server) validateInputs(ctx context.Context, p principal, source, toolNa
 }
 
 func (s *Server) submitLocal(ctx context.Context, source string, p principal, toolName, idemKey string, args map[string]any, fixedInputs map[string]string) (Task, bool, int, error) {
+	// Tela can also arrive through Video's internal callback.
+	if field := removedBudgetField(args); field != "" {
+		return Task{}, false, http.StatusBadRequest, errors.New("unsupported_parameter: " + field)
+	}
 	var parentID, relation string
 	if s.Profile.AppID == "tela" {
 		if raw, has := args["parent_task_id"]; has {

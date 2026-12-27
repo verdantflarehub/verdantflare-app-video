@@ -232,6 +232,18 @@ func Rules() []Rule {
 
 // Registration returns the canonical studio/registration.json bytes.
 func Registration(r Release) []byte {
+	// Studio exposes only the published character-swap tools. Cancellation
+	// remains available to the internal controller.
+	if r.AppID == "video-minimax-h3-character-swap" {
+		var published []string
+		for _, name := range r.Tools {
+			switch name {
+			case "h3charswap.swap", "h3charswap.status", "h3charswap.budget":
+				published = append(published, name)
+			}
+		}
+		r.Tools = published
+	}
 	type backend struct {
 		Origin          string `json:"origin"`
 		TokenEnv        string `json:"tokenEnv"`
