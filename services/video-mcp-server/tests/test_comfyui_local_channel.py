@@ -326,6 +326,29 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                     resolve(local)
         self.assertEqual(self.upload_commits, [])
 
+    def test_budget_catalog_denial_and_invalid_measurement(self):
+        actor = dict(organization_id=ORG_A, user_id=USER_A, caller_verified="true")
+        provider = self.executor.comfyui
+        args = dict(project_id=PROJ_A, model="comfyui:wan-i2v-local@1.0.0", prompt="lantern")
+
+        def quote():
+            return asyncio.run(server.mcp.call_tool("video.budget", dict(tool="video.create", arguments=args))).structured_content
+
+        with (mock.patch.object(server, "authorize", return_value=actor),
+              mock.patch.object(provider, "_resolve_actor", return_value=actor),
+              mock.patch.object(provider, "_call_headless") as measure):
+            for status, code in [(401, "authorization_required"), (403, "forbidden")]:
+                with mock.patch.object(self.executor.client, "post", return_value=httpx.Response(status, text="private")):
+                    self.assertEqual(quote(), {"error": {"code": code}})
+                    self.assertEqual(provider.discover_models(ORG_A), [])
+            measure.assert_not_called()
+            normalized = (dict(project_id=PROJ_A, workflow_params={}), "", dict(endpoint_slug="demo", version="1.0.0"), actor)
+            with mock.patch.object(provider, "normalize", return_value=normalized):
+                measure.return_value = (400, {"code": "INVALID_PARAMETERS"})
+                self.assertEqual(quote()["error"]["code"], "invalid_argument")
+                measure.return_value = (503, {"code": "ARTIFACT_UNAVAILABLE"})
+                self.assertEqual(quote()["status"], "unknown")
+
     def test_budget_media_never_resolves_or_downloads(self):
         from app.delivery import BUDGET_ACCESS
         provider = self.executor.comfyui

@@ -323,9 +323,14 @@ class ComfyUIVideoAdapter:
                 json={"organization_id": org_id, "mount_channel": "video"},
                 timeout=10,
             )
+            if BUDGET_ACCESS.get() and response.status_code in (401, 403):
+                code = "authorization_required" if response.status_code == 401 else "forbidden"
+                raise ChannelError(code, source="video", http_status=response.status_code)
             if response.status_code != 200:
                 return []
             payload = response.json()
+        except ChannelError:
+            raise
         except (httpx.HTTPError, ValueError, TypeError):
             return []
         items = payload.get("items") if isinstance(payload, dict) else None
@@ -838,7 +843,7 @@ class ComfyUIVideoAdapter:
                 "version": entry["version"], "params": request["workflow_params"]})
         quote = body.get("structuredContent", body)
         error = quote.get("error") if isinstance(quote, dict) else None
-        code = str(error.get("code", "")).lower() if isinstance(error, dict) else ""
+        code = str(error.get("code", "") if isinstance(error, dict) else body.get("code", "")).lower()
         if status in (401, 403) or code in {"unauthorized", "forbidden", "project_access_denied"}:
             raise PermissionError()
         if code in {"invalid_argument", "invalid_parameters"}:
