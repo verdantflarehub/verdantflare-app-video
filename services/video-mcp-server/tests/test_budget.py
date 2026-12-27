@@ -15,7 +15,7 @@ def test_quote_no_submission_or_upload():
     executor.higgsfield.normalize.return_value = ({"model": "seedance_2_5"}, "digest")
     executor.higgsfield.quote.return_value = {"credits": 3}
     executor.fal.budget.return_value = {"unit": "USD", "amount": "0.25"}
-    executor.apimart.orders.preflight.return_value = {"estimate_usd": None}
+    executor.apimart.budget.return_value = None
     with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}):
         args = dict(prompt="private", project_id="p", duration_seconds=5)
         quote = query("video.create", route="higgsfield", **args)
@@ -36,22 +36,35 @@ def test_quote_no_submission_or_upload():
 
 def test_apimart_quote_uses_only_rate_inputs():
     executor = Mock()
-    preflight = executor.apimart.orders.preflight
-    preflight.return_value = {"estimate_usd": "0.25"}
-    args = dict(project_id="p", prompt="private scene", route="apimart", model="pixverse-v7",
+    from app.providers.apimart import APIMartAdapter, PIX, MUSE
+    executor.apimart = APIMartAdapter(executor.client, orders=Mock(), env={
+        "APIMART_VIDEO_CHANNEL_URL": "https://apimart.invalid", "APIMART_VIDEO_EXECUTION_TOKEN": "x"*40})
+    reply = executor.client.post.return_value
+    reply.status_code = 200
+    def read():
+        data = executor.client.post.call_args.kwargs["json"]
+        if data["action"] == "list":
+            return dict(source="apimart", models=[dict(model_id=m, operation="video.generate", unit="USD")
+                                                  for m in (PIX, MUSE)])
+        return dict(source="apimart", model_id=data["model_id"], operation="video.generate", count=1,
+                    unit="USD", status="estimated", reason=None, amount="0.25")
+    reply.json.side_effect = read
+    args = dict(project_id="p", prompt="private scene", route="apimart", model=PIX,
                 duration_seconds=5, mode="text_to_video", aspect_ratio="16:9")
     with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}):
-        assert query("video.create", **args)["status"] == "unknown"
-        preflight.assert_not_called()
+        assert query("video.create", **args)["status"] == "estimated"
         result = query("video.create", channel_account_id="acct", **args)
         assert result["items"] == [{"source": "apimart", "unit": "USD", "amount": "0.25"}]
-        preflight.assert_called_once()
-        assert preflight.call_args.kwargs["prompt"] == "budget"
-        assert "private scene" not in repr(preflight.call_args)
-        assert preflight.call_args.kwargs["duration_seconds"] == 5
-        invalid = dict(args, model="muse-video-2-ext", prompt="animate @Image1", channel_account_id="acct")
+        assert executor.client.post.call_args.args[0].endswith("/v1/budget")
+        invalid = dict(args, model=MUSE, prompt="animate @Image1")
         assert query("video.create", **invalid)["error"]["code"] == "invalid_argument"
-        preflight.assert_called_once()
+        ref = {"artifact_id": "vfa1_01234567-89ab-7def-8123-456789abcdef"}
+        result = query("video.create", **dict(invalid, mode="reference", references=dict(images=[ref])))
+        assert result["status"] == "estimated"
+        assert executor.client.post.call_args.kwargs["json"]["spec"]["image_count"] == 1
+        for value in ("private scene", "acct", "vfa1_", "@Image1"):
+            assert value not in repr(executor.client.post.call_args_list)
+        executor.apimart.orders.preflight.assert_not_called()
         executor.tasks.create.assert_not_called()
 
 
@@ -98,7 +111,9 @@ def test_shared_channel_rates():
         price = dict(unit="USD", source="google", model_id=DEFAULT_MODEL, operation="video.generate",
                      count=1, status="partial", amount=None, reason="input_and_text_usage_unknown",
                      items=[dict(unit="USD", amount="0.051")])
-        executor.client.post.return_value.json.return_value = price
+        executor.client.post.return_value.json.side_effect = lambda: (
+            dict(source="google", models=[dict(model_id=DEFAULT_MODEL, operation="video.generate", unit="USD")])
+            if executor.client.post.call_args.kwargs["json"]["action"] == "list" else price)
         result = query("video.create", route="google", **args)
         assert result["status"] == "partial"
         assert [item["amount"] for item in result["items"]] == ["0.051", None]

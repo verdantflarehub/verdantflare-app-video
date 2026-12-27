@@ -64,6 +64,59 @@ class APIMartAdapter:
             raise ValueError("unsupported_parameter")
         return self.orders.create(self, **request)
 
+    def budget(self, actor, args, basis):
+        """Only pricing dimensions leave Video. Do not call the artifact resolver."""
+        model = args.get("model")
+        if model not in MODELS:
+            return None
+        options = args.get("workflow_params") or {}
+        allowed = {"generate_audio"} | ({"source_video_task_id"} if model == MUSE else set())
+        if (not isinstance(options, dict) or set(options) - allowed or any(args.get(key) is not None
+                for key in ("quality_profile", "upscale", "audio_guidance", "image_guidance", "seed"))):
+            raise ValueError("unsupported_parameter")
+        refs = args.get("references") or {}
+        kinds = ("images", "videos", "audios", "documents")
+        if set(refs) - set(kinds):
+            raise ValueError("invalid_references")
+        spec = dict(duration_seconds=basis["duration_seconds"], resolution=args.get("resolution") or "720p",
+                    generation_type=args.get("mode") or "text_to_video", audio=options.get("generate_audio", model == MUSE),
+                    extend="source_video_task_id" in options)
+        if spec["extend"]:
+            identifier(options["source_video_task_id"])
+        for kind in kinds:
+            group = refs.get(kind, [])
+            if len(group) > limits(model)[kind]:
+                raise ValueError("invalid_references")
+            for ref in group:
+                if not isinstance(ref, dict) or set(ref) - {"artifact_id", "ref_name"}:
+                    raise ValueError("invalid_references")
+                identifier(ref.get("artifact_id"))
+            spec[kind[:-1] + "_count"] = len(group)
+        if model == MUSE:
+            names = dict(zip(("Image", "Video", "Audio", "File"), kinds))
+            for label, idx in re.findall(r"@(Image|Video|Audio|File)([0-9]+)", args["prompt"]):
+                if not 1 <= int(idx) <= len(refs.get(names[label], [])):
+                    raise ValueError("invalid_reference_index")
+        basis.update(model=model, resolution=spec["resolution"], mode=spec["generation_type"])
+        if not self.url or len(self.token) < 32:
+            return None
+        headers = self.headers(actor["organization_id"], args["project_id"])
+
+        def read(data):
+            reply = self.client.post(self.url + "/v1/budget", headers=headers, json=data,
+                                     timeout=3, follow_redirects=False)
+            if reply.status_code != 200:
+                return None
+            return reply.json()
+
+        catalog = read(dict(action="list", operation="video.generate"))
+        rows = catalog.get("models") if isinstance(catalog, dict) else None
+        if (not isinstance(rows, list) or catalog.get("source") != "apimart" or not any(
+                isinstance(row, dict) and row.get("model_id") == model and row.get("unit") == "USD"
+                and row.get("operation") == "video.generate" for row in rows)):
+            return None
+        return read(dict(action="quote", operation="video.generate", model_id=model, count=1, spec=spec))
+
     def prepare(self, request, resolve):
         model = request["model"]
         options = request.get("workflow_params")

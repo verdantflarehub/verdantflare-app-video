@@ -208,12 +208,21 @@ class GoogleVideoAdapter:
         basis.update(spec, model=model)
         if not self.configured():
             return None
-        response = self.executor.client.post(self.channel_url + "/v1/budget",
-            headers={"Authorization": "Bearer " + self.channel_token,
-                     "X-Organization-Id": actor["organization_id"], "X-Caller-Id": "video-mcp"},
-            json=dict(action="quote", operation="video.generate", model_id=model, count=1, spec=spec), timeout=3)
-        check_response(response, "google", accepted=False)
-        return response.json()
+        def read(data):
+            response = self.executor.client.post(self.channel_url + "/v1/budget",
+                headers={"Authorization": "Bearer " + self.channel_token,
+                         "X-Organization-Id": actor["organization_id"], "X-Caller-Id": "video-mcp"},
+                json=data, timeout=3)
+            check_response(response, "google", accepted=False)
+            return response.json()
+
+        catalog = read(dict(action="list", operation="video.generate"))
+        rows = catalog.get("models") if isinstance(catalog, dict) else None
+        if (not isinstance(rows, list) or catalog.get("source") != "google" or not any(
+                isinstance(row, dict) and row.get("model_id") == model and row.get("unit") == "USD"
+                and row.get("operation") == "video.generate" for row in rows)):
+            return None
+        return read(dict(action="quote", operation="video.generate", model_id=model, count=1, spec=spec))
 
     def preflight(self, request, channel_account_id=None):
         if not self.configured():

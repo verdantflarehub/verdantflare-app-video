@@ -47,7 +47,7 @@ def decimal_amount(value):
 
 def price(executor, actor, route, args, basis):
     # Some provider preflights stage reference files. Do not enter those paths.
-    if (basis["reference_count"] and route not in {"google", "google-flow", "fal", "jimeng", "grok"}) or args.get("image_guides") or args.get("postprocess"):
+    if (basis["reference_count"] and route not in {"google", "google-flow", "fal", "jimeng", "grok", "apimart"}) or args.get("image_guides") or args.get("postprocess"):
         return None
     params = {k: args.get(k) for k in ("project_id", "prompt", "model", "aspect_ratio", "resolution",
                                       "mode", "quality_profile")}
@@ -59,16 +59,7 @@ def price(executor, actor, route, args, basis):
     if route == "fal":
         return executor.fal.budget(actor, args, basis)
     if route == "apimart":
-        # No references reach this branch. Validate Muse's indexed placeholders
-        # before replacing the prompt, which is not part of the rate key.
-        if muse.apimart_only(params["model"]) and re.search(r"@(Image|Video|Audio|File)[0-9]+", params["prompt"]):
-            raise ValueError("invalid_reference_index")
-        if not args.get("channel_account_id"):
-            return None
-        params["prompt"] = "budget"
-        result = executor.apimart.orders.preflight(**params, workflow_params=args.get("workflow_params"),
-                                                  channel_account_id=args["channel_account_id"])
-        return result.get("estimate_usd")
+        return executor.apimart.budget(actor, args, basis)
     if route not in {"grok", "google-flow", "higgsfield"}:
         return None
     adapter = getattr(executor, route.replace("-", "_"))
@@ -461,10 +452,10 @@ def _estimate(executor, authorize, tool, args, schema):
             workflow, quote = executor.comfyui.quote(args)
             return workflow_quote(result, workflow, quote)
         quote = price(executor, actor, route, args, basis)
-        if route in {"google", "grok", "fal", "jimeng"}:
+        if route in {"google", "grok", "fal", "jimeng", "apimart"}:
             if not isinstance(quote, dict) or quote.get("unit") != UNITS[route]:
                 return result
-            if route in {"google", "grok"}:
+            if route in {"google", "grok", "apimart"}:
                 if (quote.get("source") != route or quote.get("operation") != "video.generate"
                         or not basis.get("model") or quote.get("model_id") != basis["model"]
                         or type(quote.get("count")) is not int or quote["count"] != 1

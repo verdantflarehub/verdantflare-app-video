@@ -64,8 +64,7 @@ class APIMartOrders:
         result = adapter.exchange(actor["organization_id"], project, "/preflight", {
             "model": request["model"], "parameters": params, "account_id": identifier(request["channel_account_id"])})
 
-        return {key: result[key] for key in ("model", "reserved", "estimate_usd", "rate_version",
-                "can_submit", "blocked_reason", "currency") if isinstance(result.get(key), (str, int, float, bool))}
+        return {key: result[key] for key in ("model", "reserved", "can_submit", "blocked_reason") if isinstance(result.get(key), (str, int, float, bool))}
 
     def create(self, adapter, *, project_id, idempotency_key, **request):
         actor = authorize(self.executor.client, project_id)
