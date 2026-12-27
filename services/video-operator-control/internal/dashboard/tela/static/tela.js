@@ -195,11 +195,42 @@ async function readArtifact(taskId, role, id, scope, signal) {
 }
 const urls = new Map();
 let outputEpoch = 0;
+async function confirmOutput(info) {
+  checkScope(info.scope);
+  const r = await sdk.capabilities.call("artifact.read", {
+    mode:"metadata", project_id:selectedProject, tela_task_id:info.taskId, role:"output", artifact_id:info.id
+  });
+  checkScope(info.scope);
+  if (r?.status!=="hit" || r.artifact_id!==info.id || r.mime!=="video/mp4" ||
+      r.size!==info.size || r.sha256!==info.sha256) throw Error("成片版本已变化");
+}
+function discardOutput(blob) {
+  outputInfo.delete(blob);
+  for (const [node, entry] of outputNodes) {
+    if (entry.blob === blob) releaseOutput(node);
+  }
+}
+async function previewOutput(scope, taskId, id) {
+  for (const [node, info] of outputNodes) {
+    if (!node.isConnected || info.scope !== scope || info.taskId !== taskId || info.id !== id) continue;
+    try {
+      await confirmOutput(info);
+    } catch (err) {
+      discardOutput(info.blob);
+      throw err;
+    }
+    // Changing views detaches the old node while the metadata request is in flight.
+    if (!outputInfo.has(info.blob)) throw Error("成片预览已失效");
+    return info.blob;
+  }
+  return readMovie(taskId, "output", id);
+}
 async function readOutput(taskId, id) {
   const epoch = outputEpoch;
-  const key = JSON.stringify([epoch, mediaScope(), taskId, id]);
+  const scope = mediaScope();
+  const key = JSON.stringify([epoch, scope, taskId, id]);
   if (!loading.has(key))
-    loading.set(key, readMovie(taskId, "output", id).finally(() => loading.delete(key)));
+    loading.set(key, previewOutput(scope, taskId, id).finally(() => loading.delete(key)));
   const blob = await loading.get(key);
   if (epoch !== outputEpoch) throw Error("成片预览已失效");
   return blob;
@@ -255,7 +286,7 @@ if (sdk?.context?.subscribe) {
 function trackOutput(node, blob, link) {
   const info = outputInfo.get(blob);
   const src = urls.get(node);
-  const current = { ...info, link };
+  const current = { ...info, link, blob };
   outputNodes.set(node, current);
   if (!link) return;
   node.setAttribute("controlslist", "nodownload");
@@ -268,13 +299,7 @@ function trackOutput(node, blob, link) {
     if (pending || !node.isConnected || urls.get(node)!==src) return;
     pending = true;
     try {
-      checkScope(info.scope);
-      const r = await sdk.capabilities.call("artifact.read", {
-        mode:"metadata", project_id:selectedProject, tela_task_id:info.taskId, role:"output", artifact_id:info.id
-      });
-      checkScope(info.scope);
-      if (r?.status!=="hit" || r.artifact_id!==info.id || r.mime!=="video/mp4" ||
-          r.size!==info.size || r.sha256!==info.sha256) throw Error("成片版本已变化");
+      await confirmOutput(info);
       if (!node.isConnected || !link.isConnected || link.onclick!==current.save ||
           urls.get(node)!==src || node.src!==src || node.closest("[hidden]")) return;
       const download = document.createElement("a");
@@ -283,9 +308,7 @@ function trackOutput(node, blob, link) {
       download.click();
     } catch {
       if (outputNodes.get(node)!==current) return;
-      for (const [other, entry] of outputNodes) {
-        if (entry.scope===info.scope && entry.taskId===info.taskId && entry.id===info.id) releaseOutput(other);
-      }
+      discardOutput(blob);
       warn("成片授权或版本未确认，请重新打开任务。");
     } finally {
       pending = false;
