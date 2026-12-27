@@ -68,7 +68,7 @@ func TestTelaAdmission(t *testing.T) {
 	args["width"] = 1280
 	args["project_id"] = "prj"
 	quoted := do(s, "POST", "/mcp", mcpCall("tela.budget", map[string]any{"tool": "tela.render", "arguments": args}), hdr)
-	if quoted.Code != 200 || !strings.Contains(quoted.Body.String(), `"width":1280`) || len(j.Snapshot()) != 0 {
+	if quoted.Code != 404 || !strings.Contains(quoted.Body.String(), "tool_not_found") || len(j.Snapshot()) != 0 {
 		t.Fatal(quoted.Body.String())
 	}
 	delete(args, "project_id")

@@ -12,7 +12,7 @@ const MotionTransferAppID = "video-minimax-h3-motion-transfer"
 func MotionTransferProfile() operator.Profile {
 	text := map[string]any{"type": "string"}
 	p := operator.Profile{
-		AppID: MotionTransferAppID, AppVersion: "0.1.7", DisplayName: "H3 动作迁移", TaskPrefix: "hmt", MediaKind: "video",
+		AppID: MotionTransferAppID, AppVersion: "0.1.8", DisplayName: "H3 动作迁移", TaskPrefix: "hmt", MediaKind: "video",
 		StatusTool: "h3motion.status", ProjectScopedReads: true,
 		Workloads: []engine.Workload{{Name: MotionTransferAppID, DisplayName: "H3 动作迁移", StageID: "motion_transfer",
 			ConsumerKind: "video.motion_transfer", ReclaimMode: "epoch_unload", Endpoint: "motion-transfer",

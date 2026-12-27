@@ -75,7 +75,7 @@ func (p Profile) ToolNames() []string {
 	for _, t := range p.Tools {
 		out = append(out, t.Name)
 	}
-	return append(out, p.StatusTool, p.BudgetTool().Name)
+	return append(out, p.StatusTool)
 }
 
 // StatusToolDescription and StatusToolSchema describe the read-only status tool.
@@ -792,7 +792,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		if field != "" {
 			const code = "unsupported_parameter"
-			writeJSON(w, http.StatusBadRequest, map[string]any{"code": code, "errorCode": code, "field": field, "message": "Remove this field and query the operator budget tool."})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": code, "errorCode": code, "field": field, "message": "Remove this field and query video.budget."})
 			return
 		}
 		if req.Arguments == nil {
@@ -1243,8 +1243,6 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "inputSchema": t.InputSchema})
 		}
 		tools = append(tools, map[string]any{"name": s.Profile.StatusTool, "description": StatusToolDescription, "inputSchema": StatusToolSchema()})
-		budget := s.Profile.BudgetTool()
-		tools = append(tools, map[string]any{"name": budget.Name, "description": budget.Description, "inputSchema": budget.InputSchema})
 		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"tools": tools}})
 	case "tools/call":
 		p, ok := s.principalOf(r)
@@ -1266,8 +1264,8 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		if rejectBudgetControls(w, rpc.ID, call.Arguments) {
 			return
 		}
-		if call.Name == s.Profile.BudgetTool().Name {
-			s.quote(w, r, rpc.ID, p, call.Arguments)
+		if strings.HasSuffix(call.Name, ".budget") {
+			writeMCPToolError(w, http.StatusNotFound, rpc.ID, "tool_not_found", "Use video.budget.")
 			return
 		}
 		spec, _ := s.Profile.tool(call.Name)

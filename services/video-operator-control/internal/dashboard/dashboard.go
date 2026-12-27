@@ -238,7 +238,7 @@ func Registration(r Release) []byte {
 		var published []string
 		for _, name := range r.Tools {
 			switch name {
-			case "h3charswap.swap", "h3charswap.status", "h3charswap.budget":
+			case "h3charswap.swap", "h3charswap.status":
 				published = append(published, name)
 			}
 		}
