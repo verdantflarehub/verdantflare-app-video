@@ -144,6 +144,26 @@ class GoogleFlowTests(unittest.TestCase):
         self.assertNotIn("quoted_credits", record.provider_state or {})
         self.assertNotIn("budget_limit", record.request)
 
+    def test_budget_stops_at_gateway_denial(self):
+        from app.budget import price
+        from app.channel_errors import ChannelError
+        actor = dict(organization_id=self.org, user_id=self.user)
+        args = dict(project_id=self.project, model="veo-lite", prompt="secret", references={})
+        basis = dict(reference_count=0, duration_seconds=4)
+        send = self.client.post
+        for status, code in [(401, "authorization_required"), (403, "forbidden")]:
+            for phase in ("list", "quote"):
+                def reply(url, **kwargs):
+                    if kwargs["json"]["action"] == phase:
+                        return httpx.Response(status, json={"error": {"code": "private"}})
+                    return send(url, **kwargs)
+
+                with patch.object(self.client, "post", side_effect=reply) as post:
+                    with self.assertRaises(ChannelError) as caught:
+                        price(self.exe, actor, "google-flow", args, basis)
+                    self.assertEqual(caught.exception.code, code)
+                    self.assertEqual(post.call_count, 1 if phase == "list" else 2)
+
     def test_price_with_reference_never_reads_or_uploads_it(self):
         from app.budget import price
         actor = dict(organization_id=self.org, user_id=self.user)

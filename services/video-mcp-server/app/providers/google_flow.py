@@ -226,7 +226,8 @@ class GoogleFlowAdapter(MembershipAccess):
             response = self.client.post(self.url + "/v1/budget", headers=headers, timeout=3,
                                         follow_redirects=False, json=dict(action=action, operation=operation, **fields))
             if response.status_code in (401, 403):
-                return self.response(response)
+                code = "authorization_required" if response.status_code == 401 else "forbidden"
+                raise ChannelError(code, source=ROUTE, http_status=response.status_code)
             if response.status_code != 200:
                 return None
             try:
