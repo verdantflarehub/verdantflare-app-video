@@ -12,6 +12,7 @@ from . import muse, muse_budget
 from . import operator_forward
 from .channel_errors import ChannelError
 from .execution_fields import LIMITS as LIMITS
+from .generation_route import explicit_route_for_model
 
 
 SCHEMA = {
@@ -408,7 +409,7 @@ def _estimate(executor, authorize, tool, args, schema):
     if tool not in GENERATORS:
         result["items"] = [dict(source=None, unit=None, amount=None)]
         return result
-    route = args.get("route")
+    route = explicit_route_for_model(args.get("route"), args.get("model"))
     if muse.apimart_only(args.get("model")) and args.get("route") != "apimart":
         return invalid("route")
     if muse.selected(route, args.get("model")):

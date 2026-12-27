@@ -23,6 +23,7 @@ import httpx
 
 from .artifacts import MAX_ARTIFACT_BYTES, ArtifactRecord, ArtifactStore, require_filename, require_project_id
 from .channel_errors import MESSAGES
+from .generation_route import explicit_route_for_model
 from .gpu_lease import (
     SCHEDULER_CONSUMER_SPECS,
     EngineConcurrencyGate,
@@ -1917,9 +1918,7 @@ class VideoExecutor:
             from . import muse
             if muse.selected(route, model):
                 raise ValueError("channel_unavailable")
-            explicit_route = route
-            if explicit_route in {None, "local"} and isinstance(model, str) and model.strip().startswith("comfyui:"):
-                explicit_route = "comfyui"
+            explicit_route = explicit_route_for_model(route, model)
             explicit_qp = quality_profile
             existing_hint = self.tasks.find_idempotency(project_id, idempotency_key) if explicit_route is None else None
             route = explicit_route if explicit_route is not None else (self._record_route(existing_hint) if existing_hint is not None else self.runtime_route)

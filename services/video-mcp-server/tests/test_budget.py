@@ -310,6 +310,16 @@ def test_pinned_workflow_budget():
         quote.update(status="estimated", points="1.25", items=[dict(source="comfyui", unit="credits", amount="0")])
         result = read()
         assert result["items"] == quote["items"] and result["points"] is None
+        for tool, selection in (("video.create", {}), ("video.create", {"route": "local"}),
+                                ("video.generate", {"route": "local"})):
+            with patch.object(server.executor, "runtime_route", "h3-fasth3"):
+                downstream.reset_mock()
+                implicit = query(tool, project_id="p", prompt="private", model="comfyui:demo@1.0.0",
+                                 duration_seconds=5, aspect_ratio="16:9", references={}, **selection)
+                downstream.assert_called_once()
+                assert downstream.call_args.kwargs["tool_name"] == "measure"
+                assert implicit["basis"]["route"] == "comfyui"
+                assert implicit["status"] == "estimated" and implicit["items"] == quote["items"]
         for key, bad in (("operation", "other"), ("count", True), ("count", 2)):
             original = quote["basis"][key]
             quote["basis"][key] = bad

@@ -26,6 +26,7 @@ from . import __version__, titles
 from .content_rating import ContentRatingError, ContentRatingStore, include_nsfw_from_headers
 from .executor import ExecutionError, VideoExecutor
 from .channel_errors import MESSAGES, tool_errors
+from .generation_route import explicit_route_for_model
 from . import h3_history, operator_forward, motion_fixed, sr_fixed, processing_fixed
 from .dashboard import (Dashboard, _etag_matches, _record_organization_id, _require_history_identity,
                         public_admission_reconciliation, public_gpu_queue, public_task)
@@ -1611,11 +1612,7 @@ def video_preflight(project_id: str, prompt: str = "",
             postprocess=postprocess,
         ))
     references = {} if references is None else references
-    selected = (
-        "comfyui"
-        if (route in {None, "local"} and isinstance(model, str) and model.strip().startswith("comfyui:"))
-        else (route or executor.runtime_route)
-    )
+    selected = explicit_route_for_model(route, model) or executor.runtime_route
     from .singularity import check_audio_guidance, runtime_supports_timeline, check_image_guidance, runtime_supports_first_frame
     check_audio_guidance(audio_guidance, executor._service_for_route(selected))
     check_image_guidance(image_guidance, executor._service_for_route(selected))
