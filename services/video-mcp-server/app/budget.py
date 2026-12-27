@@ -76,12 +76,7 @@ def price(executor, actor, route, args, basis):
         if request.get(key):
             basis[key] = request[key]
     if route == "google-flow":
-        if not adapter.enabled or not adapter.configured():
-            return None
-        headers = adapter.headers(request["project_id"], adapter.authorize_member(actor))
-        result = adapter.response(adapter.client.post(adapter.url + "/v1/cost", headers=headers,
-                                                      json=adapter.payload(request), timeout=3))
-        return result.get("credits")
+        return adapter.quote(request, actor)
     if route == "higgsfield":
         if not adapter.enabled or not adapter.configured():
             return None
@@ -456,10 +451,10 @@ def _estimate(executor, authorize, tool, args, schema):
             workflow, quote = executor.comfyui.quote(args)
             return workflow_quote(result, workflow, quote)
         quote = price(executor, actor, route, args, basis)
-        if route in {"google", "grok", "fal", "jimeng", "apimart", "higgsfield"}:
+        if route in {"google", "grok", "fal", "jimeng", "apimart", "higgsfield", "google-flow"}:
             if not isinstance(quote, dict) or quote.get("unit") != UNITS[route]:
                 return result
-            if route in {"google", "grok", "apimart"}:
+            if route in {"google", "grok", "apimart", "google-flow"}:
                 if (quote.get("source") != route or quote.get("operation") != "video.generate"
                         or not basis.get("model") or quote.get("model_id") != basis["model"]
                         or type(quote.get("count")) is not int or quote["count"] != 1

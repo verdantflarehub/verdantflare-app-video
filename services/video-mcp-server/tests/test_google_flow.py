@@ -99,9 +99,15 @@ class GoogleFlowTests(unittest.TestCase):
         if path=="/v1/capabilities":
             return httpx.Response(200,json={"models":{"video":["veo-lite","omni-1.2-flash"]}})
         if path=="/v1/account":
-            return httpx.Response(200,json={"authorized":True,"credits":99})
-        if path=="/v1/cost":
-            return httpx.Response(200,json={"credits":3})
+            return httpx.Response(200,json={"authorized":True})
+        if path=="/v1/budget":
+            payload = json.loads(req.content)
+            row = dict(operation="video.generate", model_id="veo-lite", unit="credits")
+            if payload["action"] == "list":
+                return httpx.Response(200, json=dict(source="google-flow", models=[
+                    dict(row, duration_seconds=[4], aspect_ratio=["16:9"], reference_count=[0, 1], video_count=[0])]))
+            return httpx.Response(200, json=dict(row, source="google-flow", status="estimated",
+                                                  amount="3", reason=None, count=1))
         if path=="/v1/inputs":
             digest=hashlib.sha256(req.content).hexdigest()
             self.uploads.append(digest)
@@ -131,6 +137,13 @@ class GoogleFlowTests(unittest.TestCase):
         with patch("app.artifact_output.httpx.Client",side_effect=lambda **kw:self.client_type(transport=self.transport,**kw)):
             return self.exe.status(record.video_task_id)
 
+    def test_create_does_not_request_or_store_a_quote(self):
+        with patch.object(self.client, "post", wraps=self.client.post) as post:
+            record = self.create()
+        self.assertFalse(any(call.args[0].endswith(("/v1/budget", "/v1/cost")) for call in post.call_args_list))
+        self.assertNotIn("quoted_credits", record.provider_state or {})
+        self.assertNotIn("budget_limit", record.request)
+
     def test_price_with_reference_never_reads_or_uploads_it(self):
         from app.budget import price
         actor = dict(organization_id=self.org, user_id=self.user)
@@ -139,13 +152,21 @@ class GoogleFlowTests(unittest.TestCase):
         basis = dict(reference_count=1, duration_seconds=4)
         with patch.object(self.adapter, "reference_source", side_effect=AssertionError), \
                 patch.object(self.client, "post", wraps=self.client.post) as post:
-            self.assertEqual(price(self.exe, actor, "google-flow", args, basis), 3)
-            self.assertEqual(post.call_count, 1)
-            self.assertEqual(post.call_args.kwargs["json"]["parameters"],
-                             dict(prompt="budget", duration=4, aspect="16:9"))
+            self.assertEqual(price(self.exe, actor, "google-flow", args, basis)["amount"], "3")
+            self.assertEqual(post.call_count, 2)
+            listing, quote = post.call_args_list
+            self.assertEqual(listing.args[0], self.adapter.url + "/v1/budget")
+            self.assertEqual(listing.args, quote.args)
+            self.assertEqual(listing.kwargs["json"], dict(action="list", operation="video.generate"))
+            self.assertEqual(quote.kwargs["json"], dict(action="quote", operation="video.generate",
+                model_id="veo-lite", count=1, spec=dict(duration_seconds=4, aspect_ratio="16:9",
+                                                       reference_count=1, video_count=0)))
             with self.assertRaises(PermissionError):
                 price(self.exe, dict(actor, organization_id="other"), "google-flow", args, basis)
-            self.assertEqual(post.call_count, 1)
+            self.assertEqual(post.call_count, 2)
+            post.return_value = httpx.Response(404)
+            self.assertIsNone(price(self.exe, actor, "google-flow", args, basis))
+            self.assertEqual(post.call_count, 3)
         self.assertEqual((self.posts, self.uploads), (0, []))
 
     def test_mismatch_is_preserved_without_another_fetch(self):

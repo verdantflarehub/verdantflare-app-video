@@ -215,6 +215,47 @@ class GoogleFlowAdapter(MembershipAccess):
             result["channel_account_id"] = request["channel_account_id"]
         return result
 
+    def quote(self, request, actor):
+        if not self.enabled or not self.configured():
+            return None
+        headers = self.headers(request["project_id"], self.authorize_member(actor))
+        operation = "video.generate"
+
+        def read(action, **fields):
+            response = self.client.post(self.url + "/v1/budget", headers=headers, timeout=3,
+                                        follow_redirects=False, json=dict(action=action, operation=operation, **fields))
+            if response.status_code in (401, 403):
+                return self.response(response)
+            if response.status_code != 200:
+                return None
+            try:
+                data = response.json()
+            except ValueError:
+                return None
+            return data if isinstance(data, dict) and data.get("source") == ROUTE else None
+
+        catalog = read("list")
+        if not catalog or not isinstance(catalog.get("models"), list):
+            return None
+        model = request["model"]
+        rows = [row for row in catalog["models"] if isinstance(row, dict)
+                and row.get("model_id") == model and row.get("operation") == operation]
+        if len(rows) != 1 or rows[0].get("unit") != "credits":
+            return None
+        spec = dict(duration_seconds=request["duration_seconds"], aspect_ratio=request["aspect_ratio"],
+                    reference_count=len(request["references"]["images"]),
+                    video_count=len(request["references"]["videos"]))
+        if request.get("upscale"):
+            spec["upscale"] = request["upscale"]
+        for key, value in spec.items():
+            options = rows[0].get(key)
+            if not isinstance(options, list) or not any(type(x) is type(value) and x == value for x in options):
+                return None
+        reply = read("quote", model_id=model, count=1, spec=spec)
+        if not reply or reply.get("status") not in ("estimated", "unknown") or "items" in reply:
+            return None
+        return reply
+
     def check(self, request, actor):
         if not self.enabled or not self.configured():
             raise ValueError("channel_not_configured")
@@ -226,25 +267,17 @@ class GoogleFlowAdapter(MembershipAccess):
         account = self.response(self.client.get(self.url+"/v1/account",headers=headers))
         if account.get("authorized") is not True:
             raise ChannelError("authorization_required", source=ROUTE, accepted=False)
-        quote = self.response(self.client.post(self.url+"/v1/cost",headers=headers,json=self.payload(request))).get("credits")
-        if quote is None:
-            return None
-        if type(quote) is not int or quote < 0 or type(account.get("credits")) is not int:
-            raise ValueError("invalid_cost")
-        if quote > account["credits"]:
-            raise ChannelError("quota_exhausted", source=ROUTE, accepted=False)
-        return quote
 
     def preflight(self, **kwargs):
         actor = self.authorize(kwargs["project_id"])
         request,digest = self.normalize(**kwargs)
-        quote = self.check(request,actor)
+        self.check(request,actor)
         resolved = {k:request[k] for k in ("route","model","mode","duration_seconds","aspect_ratio")}
         if request.get("upscale"):
             resolved["upscale"] = request["upscale"]
         return dict(status="validated", can_submit=True, generation_verified=False, input_digest=digest,
                     resolved_output=resolved,
-                    reference_mapping=request["references"], quoted_credits=quote, unit="Credits")
+                    reference_mapping=request["references"])
 
     def generate(self, idempotency_key, **kwargs):
         actor = self.authorize(kwargs["project_id"])
@@ -257,10 +290,10 @@ class GoogleFlowAdapter(MembershipAccess):
             if old.input_digest not in {digest, original} or old.authority != actor:
                 raise TaskConflict("idempotency_conflict")
             return old
-        quote = self.check(request,actor)
+        self.check(request,actor)
         return tasks.create(project_id=request["project_id"], idempotency_key=idempotency_key,
                             input_digest=digest, request=request, runtime_task_id="", status="queued",
-                            authority=actor, runtime_route=ROUTE, provider_state={"quoted_credits":quote})
+                            authority=actor, runtime_route=ROUTE, provider_state={})
 
     def status(self, record, *, defer_collect: bool = False):
         tasks = self.executor.tasks
