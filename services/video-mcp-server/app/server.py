@@ -1535,7 +1535,7 @@ def video_preflight(project_id: str, prompt: str = "",
                     quality_mode: str | None = None, backend: str | None = None,
                     target_fps_num: StrictInt | None = None, target_fps_den: StrictInt | None = None,
                     output_format: str | None = None) -> types.CallToolResult:
-    """Validate exact media and parameters and read the selected channel's real pricing and admission.
+    """Validate media, parameters and channel admission. Use video.budget for cost estimates.
 
     Use fixed vfa1_ IDs in references.images. A first_frame can stand alone. Add last_frame only for an end frame.
     For SeedVR2 use route=sr, source_artifact_id and target_width/target_height. GPU admission is separate.

@@ -48,6 +48,7 @@ class FalPreflightTest(unittest.TestCase):
         before = list(self.fixture.tasks.root.glob('*.json'))
         quoted = executor.fal.preflight(**self.preflight_inputs())
         self.assertTrue(quoted['can_submit'])
+        self.assertNotIn('pricing', quoted)
         self.assertEqual(list(self.fixture.tasks.root.glob('*.json')), before)
         executor.generate(**self.fixture.inputs())
         self.assertEqual([r.url.path for r in seen], ['/v1/video-preflight', '/v1/calls'])
@@ -56,6 +57,23 @@ class FalPreflightTest(unittest.TestCase):
         self.assertEqual(first['model_id'], second['model_id'])
         self.assertNotIn('budget_limit', first)
         self.assertNotIn('budget_limit', second)
+
+    def test_digest_only_and_conflicting_legacy_response(self):
+        def handler(request):
+            data = self.quote(request).json()
+            legacy = data.pop('pricing')
+            if mode != 'missing':
+                data['input_digest'] = legacy['input_digest']
+            if mode == 'conflict':
+                data['pricing'] = dict(legacy, input_digest='bad')
+            return httpx.Response(200, json=data)
+
+        executor = self.executor(handler)
+        mode = 'digest'
+        self.assertTrue(executor.fal.preflight(**self.preflight_inputs())['can_submit'])
+        for mode in ('missing', 'conflict'):
+            with self.subTest(mode=mode), self.assertRaises(ChannelError):
+                executor.fal.preflight(**self.preflight_inputs())
 
     def test_historical_lock_returns_specific_error_without_create(self):
         executor = self.executor(lambda request: self.quote(request, allowed=False, reason='historical_cost_unknown'))

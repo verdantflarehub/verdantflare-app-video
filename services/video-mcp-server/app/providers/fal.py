@@ -559,17 +559,20 @@ class FalAdapter:
         check_response(response, 'fal', accepted=False)
         try:
             value = response.json()
-            pricing = value.get('pricing', {})
+            legacy = value.get('pricing')
             expected_digest = hashlib.sha256(json.dumps([provider_model, payload], sort_keys=True,
                 separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
             if (value.get('schema_version') != 1 or value.get('channel_id') != 'fal'
                     or value.get('model_id') != provider_model or type(value.get('can_submit')) is not bool
-                    or pricing.get('model_id') != provider_model or pricing.get('input_digest') != expected_digest):
+                    or ('input_digest' not in value and 'pricing' not in value)
+                    or value.get('input_digest', expected_digest) != expected_digest
+                    or ('pricing' in value and (legacy.get('model_id') != provider_model
+                                               or legacy.get('input_digest') != expected_digest))):
                 raise ValueError()
         except (ValueError, AttributeError, TypeError):
             raise ChannelError('provider_protocol_error', source='fal', accepted=False) from None
         result = {key: value[key] for key in ('schema_version', 'channel_id', 'can_submit', 'blocked_reason',
-                  'pricing', 'observed_at', 'account_id', 'admission_scope') if key in value}
+                  'observed_at', 'account_id', 'admission_scope') if key in value}
         result.update(status='validated', model=request['model'], route='fal', input_digest=digest,
                       reference_mapping=request['references'])
         if not value['can_submit']:
