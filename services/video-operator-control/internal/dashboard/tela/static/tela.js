@@ -142,7 +142,9 @@ const outputNodes = new Map();
 // gallery previews, recent videos and task inputs, leaving room for user actions.
 const mediaQueue = [];
 let activeMedia = 0;
+let projectRequests = new AbortController();
 async function readMovie(taskId, role = "output", fixed) {
+  const {signal} = projectRequests;
   const scope=mediaScope();
   const row=[task,viewed,...tasks].find(t=>t?.taskId===taskId && t.projectId===selectedProject);
   const id=fixed || (role==="output" ? row?.outputArtifactId : row?.fixedInputs?.[role]);
@@ -151,14 +153,17 @@ async function readMovie(taskId, role = "output", fixed) {
   else await new Promise(resolve => mediaQueue.push(resolve));
   try {
     checkScope(scope);
-    return await readArtifact(taskId, role, id, scope);
+    signal.throwIfAborted();
+    const blob = await readArtifact(taskId, role, id, scope, signal);
+    signal.throwIfAborted();
+    return blob;
   } finally {
     const next = mediaQueue.shift();
     if (next) next();
     else activeMedia--;
   }
 }
-async function readArtifact(taskId, role, id, scope) {
+async function readArtifact(taskId, role, id, scope, signal) {
   const receipt=await sdk.capabilities.call("artifact.read",{
     mode:"download",project_id:selectedProject,tela_task_id:taskId,role,artifact_id:id
   });
@@ -168,7 +173,7 @@ async function readArtifact(taskId, role, id, scope) {
       !Number.isSafeInteger(receipt.size) || receipt.size<=0 || receipt.size>128*1024*1024 ||
       !/^[a-f0-9]{64}$/.test(receipt.sha256)) throw Error("素材回执无效或超出预览范围");
   const response=await fetch(sessionPath(receipt.content_path,"content"),{
-    credentials:"same-origin",redirect:"error",cache:"no-store"
+    credentials:"same-origin",redirect:"error",cache:"no-store",signal
   });
   if (response.headers.get("Content-Type")?.split(";")[0]!==type) throw Error("素材类型不一致");
   const bytes=await boundedBytes(response,receipt.size);
@@ -217,12 +222,33 @@ function clearOutputs() {
   outputEpoch++;
   for (const node of outputNodes.keys()) releaseOutput(node);
 }
+function invalidateProject() {
+  ++routeEpoch;
+  boundProjectId = "";
+  availableProjects = [];
+  selectProject("");
+  go("works", false);
+  warn("项目或登录身份已变化，请重新打开项目。");
+}
+if (sdk?.lifecycle?.subscribe) {
+  const off = sdk.lifecycle.subscribe(event => {
+    if (event === "dispose") invalidateProject();
+  });
+  window.addEventListener("pagehide", () => off?.(), {once:true});
+}
 if (sdk?.context?.subscribe) {
+  function contextKey() {
+    try {
+      const c = sdk.context.get();
+      return JSON.stringify([c.stationId,c.organizationId,c.userId,c.projectId,c.appId,c.installationId,c.contextRevision]);
+    } catch { return null; }
+  }
+  let previous = contextKey();
   const off = sdk.context.subscribe(() => {
-    let scope;
-    try { scope = mediaScope(); } catch {}
-    for (const [node, info] of outputNodes)
-      if (info.scope !== scope) releaseOutput(node);
+    const key = contextKey();
+    if (key === previous) return;
+    previous = key;
+    invalidateProject();
   });
   window.addEventListener("pagehide", () => { if (typeof off === "function") off(); }, {once:true});
 }
@@ -280,6 +306,8 @@ function releaseMovies() {
 }
 new MutationObserver(releaseMovies).observe(document.body, {childList: true, subtree: true});
 window.addEventListener("pagehide", () => {
+  projectRequests.abort();
+  resetReferences();
   clearOutputs();
   for (const src of urls.values()) URL.revokeObjectURL(src);
   urls.clear();
@@ -721,7 +749,7 @@ function writeID() {
   const now=Date.now().toString(16).padStart(12,"0");
   return now.slice(0,8)+"-"+now.slice(8)+"-7"+seed.slice(15);
 }
-async function uploadRef(src) {
+async function uploadRef(src, signal) {
   const entry=fileRefs.get(src);
   if(fixedID.test(src))return src;
   if(entry?.id && fixedID.test(entry.id))return entry.id;
@@ -732,6 +760,7 @@ async function uploadRef(src) {
   const size=file.size;
   if(!mediaTypes.includes(mime)||!size||size>128*1024*1024)throw Error("素材类型或大小不支持");
   const sha256=await sha256Of(await file.arrayBuffer());
+  signal.throwIfAborted();
   checkScope(scope);
   const slot="tela.upload."+JSON.stringify([scope,sha256,size,mime]);
   let key=sessionStorage.getItem(slot);
@@ -742,11 +771,12 @@ async function uploadRef(src) {
   if(!fixedID.test("vfa1_"+key))throw Error("上传记录无效");
   const intent={mode:"prepare_media",write_id:key,source:{kind:"user_import",project_id:selectedProject},mime,size,sha256};
   let receipt=await sdk.capabilities.call("artifact.write",intent);
+  signal.throwIfAborted();
   checkScope(scope);
   if(receipt?.status==="prepared"){
     $("submit").textContent="上传素材…";
     const response=await fetch(sessionPath(receipt.content_path,"uploads",key),{
-      method:"PUT",credentials:"same-origin",redirect:"error",cache:"no-store",
+      method:"PUT",credentials:"same-origin",redirect:"error",cache:"no-store",signal,
       headers:{"Content-Type":"application/octet-stream","X-Artifact-Metadata":JSON.stringify(intent)},body:file
     });
     receipt=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(await boundedBytes(response,65536)));
@@ -1200,23 +1230,27 @@ async function submit() {
   busy = true;
   check();
   warn("");
+  const {signal} = projectRequests;
   try {
     $("studio").inert=true
-    const project=selectedProject;
     const keys=m==="REF2VA"?roleList(data):slotList[m].filter(key=>data[key]);
-    for(const key of keys)data[key]=await uploadRef(data[key]);
-    if(project!==selectedProject)throw Error("项目已变化，请重新选择素材");
+    for(const key of keys) {
+      data[key]=await uploadRef(data[key], signal);
+      if (signal.aborted) return;
+    }
     $("submit").textContent = "提交中…";
-    task = await api("tasks", {
+    const submitted = await api("tasks", {
       tool: "tela.render",
       arguments: data,
       idempotencyKey: lastKey,
     });
+    if (signal.aborted) return;
+    task = submitted;
     lastBody = "";
     result();
     await refresh();
   } catch (e) {
-    warn(e);
+    if (!signal.aborted) warn(e);
   } finally {
     $("studio").inert=false
     $("submit").textContent="生成视频"
@@ -1350,7 +1384,7 @@ async function monitor() {
   }
 }
 let worksScroll;
-function go(p) {
+function go(p, reload = true) {
   if (page === "works" && p === "task") {
     worksScroll = [];
     for (let node = $("works"); node; node = node.parentElement)
@@ -1388,7 +1422,7 @@ function go(p) {
   if (p !== "studio") $("screen").querySelector("video")?.pause();
   if (p === "engine") monitor();
   if (p === "studio") renderRecent();
-  if (p === "works" || p === "studio") refresh();
+  if (reload && (p === "works" || p === "studio")) refresh();
 }
 const terminal = t => ["failed","cancelled","succeeded"].includes(t.status);
 const menu = $("taskMenu");
@@ -1600,14 +1634,17 @@ function syncProjectSelect() {
   sel.value = selectedProject;
 }
 async function loadProjects() {
+  const {signal} = projectRequests;
   try {
     const data = await api("projects", undefined, "GET", true);
+    if (signal.aborted) return;
     boundProjectId = data.boundProjectId || profile.boundProjectId || "";
     availableProjects = Array.isArray(data.items) ? data.items : [];
     if (boundProjectId) selectedProject = boundProjectId;
     syncProjectSelect();
     profile.projectRequired = !(boundProjectId || selectedProject);
   } catch (error) {
+    if (signal.aborted) return;
     warn(error, "projects");
     boundProjectId = profile.boundProjectId || "";
     if (boundProjectId) selectedProject = boundProjectId;
@@ -1617,7 +1654,14 @@ async function loadProjects() {
 let routeEpoch = 0;
 function selectProject(id) {
   ++serial;
+  projectRequests.abort();
+  projectRequests = new AbortController();
   clearOutputs();
+  $("modal").close();
+  $("inside").replaceChildren();
+  $("taskPage").replaceChildren();
+  releaseMovies();
+  if (selectedProject !== id) lastBody = "";
   selectedProject = id;
   tasks = [];
   viewed = null;
@@ -1662,9 +1706,12 @@ async function followRoute() {
 $("submit").disabled = true;
 (async () => {
   try {
+    const {signal} = projectRequests;
     profile = await api("profile");
+    if (signal.aborted) return;
     load(null, false);
     await loadProjects();
+    if (signal.aborted) return;
     check();
     const unsubscribe = sdk?.navigation?.subscribe?.(followRoute);
     if (unsubscribe) window.addEventListener("pagehide", unsubscribe, {once:true});
