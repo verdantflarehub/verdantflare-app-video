@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import math
+import os
 import re
 
 import httpx
@@ -127,6 +128,54 @@ def workflow_quote(result, workflow, quote):
     if quote.get("status") == status:
         result.update(status=status, items=[dict(source="comfyui", amount=amount, unit=unit)],
                       points=points, reason=None if amount is not None else "rate_unknown")
+    return result
+
+
+def internal_gpu(executor, service):
+    owner = operator_forward.TELA if service == "tela.render" else operator_forward.OPERATOR_FOR_SERVICE.get(service)
+    endpoint = operator_forward.operator_url(owner) if owner else ""
+    if endpoint:
+        return endpoint in (f"http://{owner}-control:8080/mcp",
+                            f"http://{owner}-control.verdantflare-app.svc.cluster.local:8080/mcp")
+    # Direct workers can be configured independently of their operator aliases.
+    if service in operator_forward.ROUTE_WORKLOAD or service in ("h3", "local", "h3-sol", "h3-vdn"):
+        name = operator_forward.ROUTE_WORKLOAD.get(service) or {
+            "h3": "video-minimax-h3", "local": "video-minimax-h3",
+            "h3-sol": "video-minimax-h3-sol", "h3-vdn": "video-minimax-h3-vdn",
+        }[service]
+        routes = getattr(executor, "runtime_routes", None)
+        if not isinstance(routes, dict):
+            return False
+        if service in routes:
+            origin = routes[service].get("url")
+        elif service == "h3-sol":
+            origin = executor.sol_url
+        elif service == "h3" or (service in ("h3-fasth3", "local") and service == executor.runtime_route):
+            origin = executor.runtime_url
+        else:
+            return False
+    elif service == "depth":
+        name, origin = "video-depth-anything", executor.depth.url
+    else:
+        name = {"sr": "video-super-resolution", "interpolate": "video-frame-interpolation",
+                "h3.latent.upscale": "video-h3-latent-upscaler", "lipsync": "video-lipsync",
+                "regenerate_2k": "video-minimax-h3-regenerate-2k",
+                "character_swap": "video-minimax-h3-character-swap"}.get(service)
+        workers = getattr(executor, "processing", None)
+        if not name or not isinstance(workers, dict):
+            return False
+        origin = getattr(workers.get(service.replace(".", "-")), "url", None)
+        if service in {"character_swap", "regenerate_2k", "lipsync"}:
+            override = os.environ.get(f"VIDEO_{service.upper()}_RUNTIME_URL", "").strip()
+            origin = override.rstrip("/") if override else origin
+    return origin in (f"http://{name}:8000", f"http://{name}.verdantflare-app.svc.cluster.local:8000")
+
+
+def gpu_quote(result, executor, service, source, stages=None):
+    if internal_gpu(executor, service) and all(internal_gpu(executor, step) for step in stages or ()):
+        result.update(status="free", items=[], reason=None)
+    else:
+        result.update(status="unknown", reason="rate_unknown", items=[dict(source=source, unit=None, amount=None)])
     return result
 
 
@@ -320,9 +369,7 @@ def _estimate(executor, authorize, tool, args, schema):
         spec = plan["request"]
         seconds = spec["duration_seconds"]
         basis.update(h3_basis("h3-fasth3", seconds), aspect_ratio=spec["aspect_ratio"])
-        result.update(status="unknown", reason="rate_unknown",
-                      items=[dict(source=operator_forward.ENGINE_CLUSTER, unit=None, amount=None)])
-        return result
+        return gpu_quote(result, executor, "h3-fasth3", operator_forward.ENGINE_CLUSTER, spec.get("postprocess"))
     if not processing and tool not in GENERATORS and not tool.endswith(".generate"):
         return result
     result.update(status="unknown", reason="estimate_unavailable")
@@ -340,8 +387,14 @@ def _estimate(executor, authorize, tool, args, schema):
         source = owner if owner and (service == "motion_transfer" or operator_forward.operator_url(owner)) else service
         if service == "tela.render":
             source = operator_forward.TELA
-        result.update(items=[dict(source=source, unit=None, amount=None)], reason="rate_unknown")
-        return result
+        stages = None
+        if service == "regenerate_2k":
+            from .delivery import normalize_regenerate_postprocess
+            try:
+                stages = normalize_regenerate_postprocess(args.get("postprocess"))
+            except ValueError:
+                return invalid("postprocess")
+        return gpu_quote(result, executor, service, source, stages)
     if tool not in GENERATORS:
         result["items"] = [dict(source=None, unit=None, amount=None)]
         return result
@@ -382,8 +435,16 @@ def _estimate(executor, authorize, tool, args, schema):
         basis.update(h3_basis(service, duration))
         if operator_forward.operator_url(operator_forward.ENGINE_CLUSTER):
             item["source"] = operator_forward.ENGINE_CLUSTER
-        result["reason"] = "rate_unknown"
-        return result
+        from .delivery import normalize
+        try:
+            stages = normalize(args.get("postprocess"), service)
+        except ValueError:
+            return invalid("postprocess")
+        return gpu_quote(result, executor, service, item["source"], stages)
+    if route in ("h3", "local", "h3-sol", "h3-vdn"):
+        if args.get("postprocess") is not None:
+            return invalid("postprocess")
+        return gpu_quote(result, executor, route, route)
     try:
         if route == "comfyui":
             if args.get("image_guides") or args.get("postprocess"):

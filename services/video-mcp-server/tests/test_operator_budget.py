@@ -26,6 +26,12 @@ def test_operator_specs():
             assert quote["status"] == "unknown" and quote["reason"] == "rate_unknown", case["tool"]
             assert quote["items"] == [dict(source=case["source"], unit=None, amount=None)]
             assert quote["points"] is None
+            def internal_url(owner):
+                return f"http://{owner}-control.verdantflare-app.svc.cluster.local:8080/mcp"
+            with patch.object(operator_forward, "operator_url", side_effect=internal_url):
+                local = query(case["tool"], **args)
+                assert local["status"] == "free" and local["items"] == [], case["tool"]
+                assert local["points"] is None and local["reason"] is None
             assert case["basis"].items() <= quote["basis"].items()
             assert "private" not in json.dumps(quote) and "vfa1_" not in json.dumps(quote)
             auth.assert_called_with(executor.client, "prj", require_write=True)
@@ -73,3 +79,16 @@ def test_local_and_fixed_shot_quotes():
             quote = asyncio.run(server.mcp.call_tool("video.budget", {
                 "tool": "video.production_shoot", "arguments": fixed})).structured_content
             assert quote["status"] == "free" and quote["items"] == [] and quote["points"] is None
+
+def test_route_provenance_includes_postprocessing():
+    executor = Mock()
+    executor.runtime_routes = {"h3-singularity": {"url": "http://video-minimax-h3-singularity:8000"}}
+    executor.processing = {"interpolate": Mock(url="http://video-frame-interpolation:8000")}
+    args = dict(route="h3-singularity", prompt="private", postprocess={"interpolate": {"profile": "rife_2x"}})
+    with (patch.object(server, "authorize", return_value={}), patch.object(server, "executor", executor),
+          patch.object(operator_forward, "operator_url", return_value="")):
+        assert query("video.create", **args)["status"] == "free"
+        executor.processing["interpolate"].url = "https://outside.invalid"
+        assert query("video.create", **args)["status"] == "unknown"
+        assert query("video.create", **dict(args, postprocess={"other": {}}))["error"]["code"] == "invalid_argument"
+        executor.generate.assert_not_called()
