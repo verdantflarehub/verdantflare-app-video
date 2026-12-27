@@ -56,7 +56,15 @@ class CreationRecoveryTests(unittest.TestCase):
         with patch.object(server, "_is_task_nsfw", return_value=True):
             self.assertTrue(server.video_status(**self.query).is_error)
         self.store._write(row.model_copy(update={"video_task_id": "video_task_" + "a" * 32}))
-        self.assertTrue(server.video_status(**self.query).is_error)
+        self.assert_unverified_submission()
+
+    def assert_unverified_submission(self):
+        reply = server.video_status(**self.query)
+        self.assertTrue(reply.is_error)
+        self.assertEqual(set(reply.structured_content), {"error"})
+        error = reply.structured_content["error"]
+        self.assertEqual(error["code"], "submission_lookup_unavailable")
+        self.assertFalse(error["retryable"])
 
     def test_file_cache_and_list_do_not_survive_loss_of_access(self):
         self.seed()
@@ -146,7 +154,7 @@ class CreationRecoveryTests(unittest.TestCase):
         self.assertEqual(reply.structured_content, {**self.query, "task_id": data["task_id"],
                           "video_task_id": data["task_id"], "status": "warming"})
         self.seed()
-        self.assertTrue(server.video_status(**self.query).is_error)
+        self.assert_unverified_submission()
         data["project_id"] = "another"
         self.assertTrue(server.video_status(**self.query).is_error)
         with patch.object(operator_forward, "call_tool", return_value=(503, {})):

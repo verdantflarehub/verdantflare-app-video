@@ -2008,14 +2008,21 @@ def video_status(video_task_id: str = "", task_id: str = "", project_id: str | N
                 or not key or key != key.strip() or len(key) > 128):
             raise ValueError("invalid_submission_lookup")
         actor = authorize(executor.client, project_id, require_write=False)
-        local = _active_tasks().find_idempotency(project_id, key, unique=True)
+        try:
+            local = _active_tasks().find_idempotency(project_id, key, unique=True)
+        except (OSError, ValueError) as exc:
+            # An unreadable or ambiguous ledger cannot prove absence.
+            raise RuntimeError("submission_lookup_unavailable") from exc
         remote = operator_forward.lookup_h3(project_id, key)
         if remote and local is None:
             return _result(remote)
-        if (not local or remote or not local.authority or local.project_id != project_id
+        if (not local or not local.authority or local.project_id != project_id
                 or local.idempotency_key != key or _is_task_nsfw(local)
                 or any(not actor.get(k) or local.authority.get(k) != actor[k] for k in ("user_id", "organization_id"))):
             raise TaskNotFound("submission_not_found")
+        if remote:
+            # Both sources matched. Neither ID can safely resume this submission.
+            raise RuntimeError("submission_lookup_unavailable")
         return _result({"task_id": local.video_task_id, "video_task_id": local.video_task_id,
                         "project_id": project_id, "idempotency_key": key, "status": local.status})
     if video_task_id and task_id and video_task_id != task_id:
