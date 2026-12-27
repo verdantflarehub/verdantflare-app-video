@@ -46,11 +46,13 @@ def decimal_amount(value):
 
 def price(executor, actor, route, args, basis):
     # Some provider preflights stage reference files. Do not enter those paths.
-    if (basis["reference_count"] and route not in {"google-flow", "fal", "jimeng"}) or args.get("image_guides") or args.get("postprocess"):
+    if (basis["reference_count"] and route not in {"google", "google-flow", "fal", "jimeng"}) or args.get("image_guides") or args.get("postprocess"):
         return None
     params = {k: args.get(k) for k in ("project_id", "prompt", "model", "aspect_ratio", "resolution",
                                       "mode", "quality_profile")}
     params.update(duration_seconds=basis["duration_seconds"], references={})
+    if route == "google":
+        return executor.google.budget(actor, args, basis)
     if route == "jimeng":
         return executor.jimeng.budget(actor, args, basis)
     if route == "fal":
@@ -66,7 +68,7 @@ def price(executor, actor, route, args, basis):
         result = executor.apimart.orders.preflight(**params, workflow_params=args.get("workflow_params"),
                                                   channel_account_id=args["channel_account_id"])
         return result.get("estimate_usd")
-    if route not in {"google", "grok", "google-flow", "higgsfield"}:
+    if route not in {"grok", "google-flow", "higgsfield"}:
         return None
     adapter = getattr(executor, route.replace("-", "_"))
     if route == "google-flow":
@@ -89,10 +91,7 @@ def price(executor, actor, route, args, basis):
             return None
         adapter.authorize_member(actor)
         return adapter.quote(dict(request, prompt="budget")).get("credits")
-    if route == "grok":
-        return adapter.budget(request)
-    # Omni prices video output by duration and resolution. Text charges remain unknown.
-    return adapter.preflight(dict(request, prompt="budget"), channel_account_id=args.get("channel_account_id")).get("quote")
+    return adapter.budget(request)
 
 
 def workflow_quote(result, workflow, quote):
@@ -395,17 +394,37 @@ def _estimate(executor, authorize, tool, args, schema):
         if route in {"google", "grok", "fal", "jimeng"}:
             if not isinstance(quote, dict) or quote.get("unit") != UNITS[route]:
                 return result
+            if route == "google":
+                if (quote.get("source") != "google" or quote.get("operation") != "video.generate"
+                        or not basis.get("model") or quote.get("model_id") != basis["model"]
+                        or type(quote.get("count")) is not int or quote["count"] != 1
+                        or "amount" not in quote or "reason" not in quote):
+                    return result
+                if quote.get("status") in ("unknown", "partial"):
+                    reason = quote["reason"]
+                    if quote["amount"] is not None or not isinstance(reason, str) or not re.fullmatch("[a-z][a-z0-9_]*", reason):
+                        return result
+                    if quote["status"] == "partial":
+                        parts = quote.get("items")
+                        if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict):
+                            return result
+                        raw = parts[0].get("amount")
+                        if not isinstance(raw, str) or not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", raw):
+                            return result
+                        subtotal = decimal_amount(raw)
+                        if subtotal is None or parts[0].get("unit") != "USD":
+                            return result
+                        result["items"].insert(0, dict(source="google", unit="USD", amount=subtotal))
+                        result["status"] = "partial"
+                    result["reason"] = reason
+                    return result
+                if (quote.get("status") != "estimated" or quote["reason"] is not None or "items" in quote
+                        or not isinstance(quote["amount"], str) or not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", quote["amount"])):
+                    return result
             reason = quote.get("reason_code") or quote.get("reason")
             if reason in ("price_table_expired", "price_unknown", "rate_unknown", "pricing_review_required",
                           "provider_usage_required", "audio_duration_unknown"):
                 result["reason"] = reason
-                return result
-            if route == "google" and quote.get("complete") is False:
-                subtotal = decimal_amount(quote.get("known_amount"))
-                if subtotal is not None:
-                    item.update(source="google.video_output", amount=subtotal)
-                    result["items"].append(dict(source="google.other_tokens", unit="USD", amount=None))
-                    result.update(status="partial", reason="token_usage_unknown")
                 return result
             quote = quote.get("amount")
         item["amount"] = decimal_amount(quote)

@@ -184,6 +184,37 @@ class GoogleVideoAdapter:
             value["image"] = {"mime_type": info["mime"], "data": base64.b64encode(data).decode()}
         return value
 
+    def budget(self, actor, args, basis):
+        """Use declared reference counts only. Never open the first frame."""
+        refs = args.get("references") or {}
+        images = refs.get("images", [])
+        if (set(refs) - {"images", "videos", "audios"} or refs.get("videos") or refs.get("audios")
+                or len(images) > 1 or args.get("quality_profile") is not None):
+            raise ValueError("unsupported_references")
+        if images and (not isinstance(images[0], dict) or images[0].get("purpose") not in ("reference", "first_frame")
+                       or not images[0].get("artifact_id")):
+            raise ValueError("first_frame_reference_required")
+        mode = "image_to_video" if images else "text_to_video"
+        model = args.get("model") or self.model
+        if (model != DEFAULT_MODEL or args.get("mode") not in (None, mode)
+                or args.get("resolution") not in (None, "720p")
+                or args.get("aspect_ratio") not in (None, *RATIOS)
+                or not 3 <= basis["duration_seconds"] <= 10):
+            raise ValueError("unsupported_parameter")
+        spec = dict(duration_seconds=basis["duration_seconds"], mode=mode,
+                    resolution="720p", reference_count=len(images))
+        if args.get("aspect_ratio") or not images:
+            spec["aspect_ratio"] = args.get("aspect_ratio") or "16:9"
+        basis.update(spec, model=model)
+        if not self.configured():
+            return None
+        response = self.executor.client.post(self.channel_url + "/v1/budget",
+            headers={"Authorization": "Bearer " + self.channel_token,
+                     "X-Organization-Id": actor["organization_id"], "X-Caller-Id": "video-mcp"},
+            json=dict(action="quote", operation="video.generate", model_id=model, count=1, spec=spec), timeout=3)
+        check_response(response, "google", accepted=False)
+        return response.json()
+
     def preflight(self, request, channel_account_id=None):
         if not self.configured():
             raise ChannelError("channel_unavailable", source="google", accepted=False)

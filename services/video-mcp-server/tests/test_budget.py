@@ -80,23 +80,40 @@ def test_free_and_rejections():
 
 def test_shared_channel_rates():
     executor = Mock()
-    executor.google.normalize.return_value = (dict(prompt="secret"), "digest")
+    from app.providers.google import GoogleVideoAdapter, DEFAULT_MODEL
+    executor.google = GoogleVideoAdapter(executor)
+    executor.google.channel_url = "https://google.invalid"
+    executor.google.channel_token = "t" * 40
+    executor.google.model = DEFAULT_MODEL
+    executor.google.enabled = True
+    executor.google.source = Mock(side_effect=AssertionError("unexpected media access"))
+    executor.client.post.return_value.is_error = False
     executor.grok.normalize.return_value = (dict(model="grok-imagine-video"), "digest")
     executor.grok.budget.return_value = dict(unit="USD", amount=None, reason="rate_unknown")
     with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}):
         args = dict(prompt="secret", project_id="p", duration_seconds=5)
         assert query("video.create", route="grok", **args)["reason"] == "rate_unknown"
         executor.grok.preflight.assert_not_called()
-        price = dict(unit="USD", complete=False, amount=None, known_amount="0.051")
-        executor.google.preflight.return_value = dict(quote=price)
+        price = dict(unit="USD", source="google", model_id=DEFAULT_MODEL, operation="video.generate",
+                     count=1, status="partial", amount=None, reason="input_and_text_usage_unknown",
+                     items=[dict(unit="USD", amount="0.051")])
+        executor.client.post.return_value.json.return_value = price
         result = query("video.create", route="google", **args)
         assert result["status"] == "partial"
         assert [item["amount"] for item in result["items"]] == ["0.051", None]
-        assert "secret" not in str(executor.google.preflight.call_args)
-        price.update(reason_code="price_table_expired")
+        assert executor.client.post.call_args.args[0].endswith("/v1/budget")
+        assert "secret" not in str(executor.client.post.call_args)
+        price.pop("items")
+        price.update(status="unknown", reason="price_table_expired")
         result = query("video.create", route="google", **args)
         assert result["status"] == "unknown" and result["reason"] == "price_table_expired"
         assert result["items"][0]["amount"] is None
+        refs = {"images": [{"purpose": "first_frame", "artifact_id": "vfa1_01990000-0000-7000-8000-000000000001"}]}
+        result = query("video.create", route="google", references=refs, **args)
+        assert result["reason"] == "price_table_expired", result
+        assert executor.client.post.call_args.kwargs["json"]["spec"] == dict(
+            mode="image_to_video", resolution="720p", duration_seconds=5, reference_count=1)
+        assert "vfa1_" not in str(executor.client.post.call_args)
         executor.generate.assert_not_called()
 
 
