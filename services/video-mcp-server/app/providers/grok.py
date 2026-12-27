@@ -100,7 +100,7 @@ class GrokVideoAdapter:
             raise ValueError("source_integrity_failed") from exc
         return data, {"sha256": asset.sha256, "width": width, "height": height, "mime": mime}
 
-    def normalize(self, *, project_id, model, prompt, duration_seconds, aspect_ratio,
+    def budget_spec(self, *, project_id, model, prompt, duration_seconds, aspect_ratio,
                   references, mode=None, resolution=None, quality_profile=None):
         if quality_profile is not None:
             raise ValueError("unsupported_parameter")
@@ -122,15 +122,31 @@ class GrokVideoAdapter:
         resolution = resolution or "720p"
         if resolution not in {"480p", "720p"}:
             raise ValueError("unsupported_resolution")
-        info = None
         if refs["images"]:
             ref = refs["images"][0]
             if not isinstance(ref, dict) or set(ref) != {"artifact_id", "purpose"} or ref["purpose"] != "first_frame":
                 raise ValueError("first_frame_reference_required")
-            _, info = self.source(project_id, ref["artifact_id"])
+            if not isinstance(ref["artifact_id"], str) or not ref["artifact_id"]:
+                raise ValueError("invalid_references")
+        else:
+            aspect_ratio = aspect_ratio or "16:9"
+        if aspect_ratio is not None and aspect_ratio not in RATIOS:
+            raise ValueError("unsupported_aspect_ratio")
+        return dict(project_id=project_id, model=model, duration_seconds=duration_seconds,
+                    aspect_ratio=aspect_ratio, mode=resolved_mode, resolution=resolution,
+                    reference_count=len(refs["images"]))
+
+    def normalize(self, *, project_id, model, prompt, duration_seconds, aspect_ratio,
+                  references, mode=None, resolution=None, quality_profile=None):
+        spec = self.budget_spec(project_id=project_id, model=model, prompt=prompt,
+                                duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
+                                references=references, mode=mode, resolution=resolution,
+                                quality_profile=quality_profile)
+        refs = {k: references.get(k, []) for k in ("images", "videos", "audios")}
+        info = None
+        if refs["images"]:
+            _, info = self.source(project_id, refs["images"][0]["artifact_id"])
             if aspect_ratio is not None:
-                if aspect_ratio not in RATIOS:
-                    raise ValueError("unsupported_aspect_ratio")
                 a, b = map(int, aspect_ratio.split(":"))
                 if abs(info["width"] * b - info["height"] * a) > max(a, b):
                     raise ValueError("aspect_ratio_conflict")
@@ -138,13 +154,9 @@ class GrokVideoAdapter:
                 aspect_ratio = str(Fraction(info["width"], info["height"])).replace("/", ":")
                 if ":" not in aspect_ratio:
                     aspect_ratio += ":1"
-        else:
-            aspect_ratio = aspect_ratio or "16:9"
-            if aspect_ratio not in RATIOS:
-                raise ValueError("unsupported_aspect_ratio")
-        request = dict(project_id=project_id, model=model, prompt=prompt,
-                       duration_seconds=duration_seconds, aspect_ratio=aspect_ratio,
-                       references=refs, mode=resolved_mode, resolution=resolution, route="grok",
+                spec["aspect_ratio"] = aspect_ratio
+        spec.pop("reference_count")
+        request = dict(**spec, prompt=prompt, references=refs, route="grok",
                        source=info, endpoint_profile_id=self.profile)
         digest = "sha256:" + hashlib.sha256(json.dumps(request, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         return request, digest
@@ -157,12 +169,23 @@ class GrokVideoAdapter:
         if not self.channel_mode or not self.configured():
             return {}
         actor = self._resolve_actor(request["project_id"])
-        response = self.executor.client.post(self.channel_url + "/v1/budget",
-            headers={"Authorization": "Bearer " + self.channel_token,
-                     "X-Organization-Id": actor["organization_id"], "X-Caller-Id": "video-mcp"},
-            json={"model_id": request["model"], "capability": "video"}, timeout=3)
-        check_response(response, "grok", accepted=False)
-        return response.json()
+        def read(data):
+            response = self.executor.client.post(self.channel_url + "/v1/budget",
+                headers={"Authorization": "Bearer " + self.channel_token,
+                         "X-Organization-Id": actor["organization_id"], "X-Caller-Id": "video-mcp"},
+                json=data, timeout=3)
+            check_response(response, "grok", accepted=False)
+            return response.json()
+
+        catalog = read(dict(action="list", operation="video.generate"))
+        rows = catalog.get("models") if isinstance(catalog, dict) else None
+        if (not isinstance(rows, list) or catalog.get("source") != "grok" or not any(
+                isinstance(row, dict) and row.get("model_id") == request["model"]
+                and row.get("operation") == "video.generate" and row.get("unit") == "USD" for row in rows)):
+            return {}
+        spec = {key: request[key] for key in ("duration_seconds", "resolution", "aspect_ratio", "mode",
+                                              "reference_count") if request[key] is not None}
+        return read(dict(action="quote", operation="video.generate", model_id=request["model"], count=1, spec=spec))
 
     def preflight(self, request, channel_account_id=None):
         actor = self._resolve_actor(request['project_id'])

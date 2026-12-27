@@ -88,8 +88,9 @@ def test_shared_channel_rates():
     executor.google.enabled = True
     executor.google.source = Mock(side_effect=AssertionError("unexpected media access"))
     executor.client.post.return_value.is_error = False
-    executor.grok.normalize.return_value = (dict(model="grok-imagine-video"), "digest")
-    executor.grok.budget.return_value = dict(unit="USD", amount=None, reason="rate_unknown")
+    executor.grok.budget_spec.return_value = dict(model="grok-imagine-video")
+    executor.grok.budget.return_value = dict(unit="USD", amount=None, reason="rate_unknown",
+        source="grok", model_id="grok-imagine-video", operation="video.generate", count=1, status="unknown")
     with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}):
         args = dict(prompt="secret", project_id="p", duration_seconds=5)
         assert query("video.create", route="grok", **args)["reason"] == "rate_unknown"
@@ -255,3 +256,28 @@ def test_lookup_quote_requires_one_locator_without_querying_tasks():
         auth.assert_called_once()
         assert auth.call_args.kwargs["require_write"] is False
         assert not tasks.mock_calls
+
+def test_grok_first_frame_quote_omits_media():
+    from app.providers.grok import GrokVideoAdapter
+    adapter = object.__new__(GrokVideoAdapter)
+    adapter.executor = Mock()
+    adapter.channel_mode = True
+    adapter.model = "grok-imagine-video"
+    adapter.channel_url = "https://grok.invalid"
+    adapter.channel_token = "t" * 40
+    adapter.source = Mock(side_effect=AssertionError("unexpected media access"))
+    adapter._resolve_actor = Mock(return_value={"organization_id": "org"})
+    adapter.executor.client.post.return_value.is_error = False
+    spec = adapter.budget_spec(project_id="p", model=None, prompt="secret", duration_seconds=5,
+                               aspect_ratio=None, references={"images": [
+                                   {"artifact_id": "private", "purpose": "first_frame"}]})
+    reply = adapter.executor.client.post.return_value.json
+    reply.return_value = dict(source="grok", models=[])
+    assert adapter.budget(spec) == {}
+    assert adapter.executor.client.post.call_count == 1
+    reply.return_value = dict(source="grok", models=[dict(model_id=adapter.model,
+                              operation="video.generate", unit="USD")])
+    adapter.budget(spec)
+    assert adapter.executor.client.post.call_args.kwargs["json"] == dict(
+        action="quote", operation="video.generate", count=1, model_id=adapter.model,
+        spec=dict(duration_seconds=5, mode="image_to_video", resolution="720p", reference_count=1))

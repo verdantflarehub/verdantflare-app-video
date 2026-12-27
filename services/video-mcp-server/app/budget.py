@@ -47,7 +47,7 @@ def decimal_amount(value):
 
 def price(executor, actor, route, args, basis):
     # Some provider preflights stage reference files. Do not enter those paths.
-    if (basis["reference_count"] and route not in {"google", "google-flow", "fal", "jimeng"}) or args.get("image_guides") or args.get("postprocess"):
+    if (basis["reference_count"] and route not in {"google", "google-flow", "fal", "jimeng", "grok"}) or args.get("image_guides") or args.get("postprocess"):
         return None
     params = {k: args.get(k) for k in ("project_id", "prompt", "model", "aspect_ratio", "resolution",
                                       "mode", "quality_profile")}
@@ -72,7 +72,10 @@ def price(executor, actor, route, args, basis):
     if route not in {"grok", "google-flow", "higgsfield"}:
         return None
     adapter = getattr(executor, route.replace("-", "_"))
-    if route == "google-flow":
+    if route == "grok":
+        params["references"] = args.get("references") or {}
+        request = adapter.budget_spec(**params)
+    elif route == "google-flow":
         params.update(upscale=args.get("upscale"), references=args.get("references") or {})
         request = adapter.budget_spec(**params)
     else:
@@ -461,8 +464,8 @@ def _estimate(executor, authorize, tool, args, schema):
         if route in {"google", "grok", "fal", "jimeng"}:
             if not isinstance(quote, dict) or quote.get("unit") != UNITS[route]:
                 return result
-            if route == "google":
-                if (quote.get("source") != "google" or quote.get("operation") != "video.generate"
+            if route in {"google", "grok"}:
+                if (quote.get("source") != route or quote.get("operation") != "video.generate"
                         or not basis.get("model") or quote.get("model_id") != basis["model"]
                         or type(quote.get("count")) is not int or quote["count"] != 1
                         or "amount" not in quote or "reason" not in quote):
@@ -481,7 +484,7 @@ def _estimate(executor, authorize, tool, args, schema):
                         subtotal = decimal_amount(raw)
                         if subtotal is None or parts[0].get("unit") != "USD":
                             return result
-                        result["items"].insert(0, dict(source="google", unit="USD", amount=subtotal))
+                        result["items"].insert(0, dict(source=route, unit="USD", amount=subtotal))
                         result["status"] = "partial"
                     result["reason"] = reason
                     return result
