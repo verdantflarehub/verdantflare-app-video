@@ -21,7 +21,7 @@ def check_route(guides, service, image_guidance=None):
         raise ValueError("conflicting_image_guidance")
 
 
-def validate(guides, images, output):
+def validate_indices(guides, image_count, frames):
     if not isinstance(guides, list) or not 1 <= len(guides) <= 8:
         raise ValueError("image_guides_must_be_1_to_8")
     previous = -1
@@ -29,15 +29,21 @@ def validate(guides, images, output):
         if not isinstance(guide, dict) or set(guide) != {"image_index", "frame_index"}:
             raise ValueError("invalid_image_guide_fields")
         image, frame = guide["image_index"], guide["frame_index"]
-        if type(image) is not int or not 0 <= image < len(images):
+        if type(image) is not int or not 0 <= image < image_count:
             raise ValueError("image_guide_image_out_of_range")
-        if type(frame) is not int or not 0 <= frame < output["frames"]:
+        if type(frame) is not int or not 0 <= frame < frames:
             raise ValueError("image_guide_frame_out_of_range")
         if frame <= previous:
             raise ValueError("image_guides_must_be_strictly_ordered")
+        previous = frame
+
+
+def validate(guides, images, output):
+    validate_indices(guides, len(images), output["frames"])
+    for guide in guides:
+        image = guide["image_index"]
         if any(images[image][key] != output[key] for key in ("width", "height")):
             raise ValueError("image_guide_canvas_mismatch")
-        previous = frame
     return [dict(guide) for guide in guides]
 
 

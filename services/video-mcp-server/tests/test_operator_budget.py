@@ -38,6 +38,39 @@ def test_operator_specs():
         assert not executor.mock_calls
 
 
+def h3_refs():
+    return {"images": [dict(artifact_id="vfa1_01234567-89ab-7def-8123-456789abcdef", purpose="subject")]}
+
+
+def test_direct_h3_quote_checks_worker_specs_without_reading_media():
+    executor = Mock()
+    executor.runtime_routes = {"h3-fasth3": {"url": "http://video-minimax-h3-fasth3:8000"},
+                               "h3-vdn": {"url": "http://video-minimax-h3-vdn:8000"}}
+    args = dict(prompt="private", references=h3_refs(), route="h3-fasth3")
+    with (patch.object(server, "authorize", return_value={}), patch.object(server, "executor", executor),
+          patch.object(operator_forward, "operator_url", return_value="")):
+        for key, value in [("model", "other"), ("duration_seconds", 3), ("duration_seconds", 16),
+                           ("aspect_ratio", "5:1"), ("quality_profile", "du-0"), ("references", {}),
+                           ("resolution", "4k"), ("mode", "text_to_video"), ("audio_guidance", "timeline")]:
+            result = query("video.create", **{**args, key: value})
+            assert result["error"]["field"] == "arguments." + key
+        for seconds in (4, 15):
+            assert query("video.create", **args, duration_seconds=seconds)["status"] == "free"
+        legacy = dict(args, route="h3-vdn", aspect_ratio="9:16")
+        assert query("video.create", **legacy, duration_seconds=4)["error"]["field"] == "arguments.duration_seconds"
+        assert query("video.create", **legacy, duration_seconds=5)["status"] == "free"
+        with patch.object(operator_forward, "operator_url", return_value="http://video-engine-cluster-control:8080/mcp"):
+            assert query("video.create", **args, duration_seconds=20)["status"] == "free"
+            guided = dict(args, image_guides=[dict(image_index=0, frame_index=123)])
+            assert query("video.create", **guided)["status"] == "free"
+            assert query("video.create", **guided, duration_seconds=16)["error"]["field"] == "arguments.duration_seconds"
+            for index, frame in ((1, 0), (0, 124)):
+                guided["image_guides"] = [dict(image_index=index, frame_index=frame)]
+                assert query("video.create", **guided)["error"]["field"] == "arguments.image_guides"
+            assert query("video.create", **args, audio_guidance="timeline")["error"]["field"] == "arguments.audio_guidance"
+        assert not executor.mock_calls
+
+
 def test_invalid_operator_specs():
     with (patch.object(server, "authorize", return_value={}),
           patch.object(operator_forward, "operator_url", return_value="http://operator.invalid")):
@@ -77,7 +110,7 @@ def test_local_and_fixed_shot_quotes():
         assert query("video.shot_generate", **bad)["error"]["code"] == "invalid_argument"
         args["preview_digest"] = "wrong"
         assert query("video.shot_generate", **args)["error"]["field"] == "arguments.preview_digest"
-        local = query("video.create", route="h3-singularity", prompt="private")
+        local = query("video.create", route="h3-singularity", prompt="private", references=h3_refs())
         assert local["items"][0]["source"] == "h3-singularity" and local["basis"]["base_frames"] == 124
         for action in ("submit", "status", "preflight"):
             fixed = dict(project_id="01990000-0000-7000-8000-000000000001",
@@ -98,7 +131,7 @@ def test_route_provenance_includes_postprocessing():
     executor = Mock()
     executor.runtime_routes = {"h3-singularity": {"url": "http://video-minimax-h3-singularity:8000"}}
     executor.processing = {"interpolate": Mock(url="http://video-frame-interpolation:8000")}
-    args = dict(route="h3-singularity", prompt="private", postprocess={"interpolate": {"profile": "rife_2x"}})
+    args = dict(route="h3-singularity", prompt="private", references=h3_refs(), postprocess={"interpolate": {"profile": "rife_2x"}})
     with (patch.object(server, "authorize", return_value={}), patch.object(server, "executor", executor),
           patch.object(operator_forward, "operator_url", return_value="")):
         local = query("video.create", **args)

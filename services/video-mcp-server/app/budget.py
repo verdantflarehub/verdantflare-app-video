@@ -12,7 +12,7 @@ from . import muse, muse_budget
 from . import operator_forward
 from .channel_errors import ChannelError
 from .execution_fields import LIMITS as LIMITS
-from .generation_route import explicit_route_for_model
+from .generation_route import H3_LIMITS, MODERN_H3_SERVICES, direct_h3_error, explicit_route_for_model
 
 
 SCHEMA = {
@@ -187,6 +187,47 @@ def gpu_quote(result, executor, service, source, stages=None):
     else:
         result.update(status="free", items=[], reason=None)
     return result
+
+
+def direct_h3_invalid_field(route, args, duration, refs):
+    from . import image_guides, singularity
+    from .regenerate import ROUTE_QUALITY_PROFILE
+
+    for key in ("resolution", "upscale", "channel_account_id", "workflow_params"):
+        if args.get(key) is not None:
+            return key
+    if args.get("mode") is not None and (route not in MODERN_H3_SERVICES or args["mode"] != "reference_to_video"):
+        return "mode"
+    if args.get("quality_profile") not in (None, ROUTE_QUALITY_PROFILE.get(route, "du-0")):
+        return "quality_profile"
+    for key, check in (("audio_guidance", singularity.check_audio_guidance),
+                       ("image_guidance", singularity.check_image_guidance)):
+        try:
+            check(args.get(key), route)
+        except ValueError:
+            return key
+    try:
+        image_guides.check_route(args.get("image_guides"), route, args.get("image_guidance"))
+    except ValueError:
+        return "image_guides"
+    ratio = args.get("aspect_ratio") or "16:9"
+    error = direct_h3_error(route, args.get("model") or "minimax-h3-ref2va", args["prompt"],
+                            duration, ratio, refs, args.get("audio_guidance"))
+    if error:
+        return error[0]
+    if any(len(refs.get(kind, [])) > limit for kind, limit in H3_LIMITS.items()):
+        return "references"
+    if ratio == "adaptive" and not (refs.get("images") or refs.get("videos")):
+        return "aspect_ratio"
+    if args.get("image_guidance") == "first_frame" and not refs.get("images"):
+        return "references"
+    if args.get("image_guides") is not None:
+        try:
+            image_guides.validate_indices(args["image_guides"], len(refs.get("images", [])),
+                                          h3_basis(route, duration)["base_frames"])
+        except ValueError:
+            return "image_guides"
+    return None
 
 
 def h3_basis(route, seconds):
@@ -439,15 +480,27 @@ def _estimate(executor, authorize, tool, args, schema):
         return muse_budget.quote(result, actor, project, args)
     item = dict(source=route, unit=UNITS.get(route), amount=None)
     result["items"] = [item]
-    if route in {"h3-fasth3", "h3-singularity"} or (
-            route in {"h3", "local"} and operator_forward.operator_url(operator_forward.ENGINE_CLUSTER)):
+    h3_operator = route in {*MODERN_H3_SERVICES, "h3", "local"} and operator_forward.operator_url(
+        operator_forward.ENGINE_CLUSTER)
+    if route in {*MODERN_H3_SERVICES, "h3", "local", "h3-vdn", "h3-sol"} and not h3_operator:
+        field = direct_h3_invalid_field(route, args, duration, refs)
+        if field:
+            return invalid(field)
+    if route in MODERN_H3_SERVICES or (route in {"h3", "local"} and h3_operator):
         if route in {"h3", "local"} and args.get("model") not in (None, "", "minimax-h3-ref2va", "MiniMaxAI/MiniMax-H3"):
             return result
         if duration > 20:
             return invalid("duration_seconds")
         service = "h3-singularity" if route == "h3-singularity" else "h3-fasth3"
         basis.update(h3_basis(service, duration))
-        if operator_forward.operator_url(operator_forward.ENGINE_CLUSTER):
+        if h3_operator:
+            if args.get("audio_guidance") is not None:
+                return invalid("audio_guidance")
+            # Guided requests run the direct worker validator before forwarding.
+            if args.get("image_guides") is not None:
+                field = direct_h3_invalid_field(service, args, duration, refs)
+                if field:
+                    return invalid(field)
             item["source"] = operator_forward.ENGINE_CLUSTER
         from .delivery import normalize
         try:

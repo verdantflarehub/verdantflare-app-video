@@ -23,7 +23,7 @@ import httpx
 
 from .artifacts import MAX_ARTIFACT_BYTES, ArtifactRecord, ArtifactStore, require_filename, require_project_id
 from .channel_errors import MESSAGES
-from .generation_route import explicit_route_for_model
+from .generation_route import H3_LIMITS, MODERN_H3_SERVICES, direct_h3_error, explicit_route_for_model
 from .gpu_lease import (
     SCHEDULER_CONSUMER_SPECS,
     EngineConcurrencyGate,
@@ -49,7 +49,6 @@ MEDIA_TYPES = {
 }
 H3_DURATION_TOLERANCE_MS = 1000
 MAX_INLINE_IMAGE_BYTES = 3 * 1024 * 1024
-MODERN_H3_SERVICES = {"h3-fasth3", "h3-singularity"}
 LOCAL_H3_SERVICES = {"h3", "h3-vdn", "h3-sol", *MODERN_H3_SERVICES}
 LOCAL_GPU_SERVICES = LOCAL_H3_SERVICES | {"regenerate_2k", "character_swap", "lipsync", "interpolate", "sr", "depth", "h3-latent-upscale", "world_reconstruct"}
 TERMINAL_TASK_STATUS = {"succeeded", "failed", "cancelled", "canceled"}
@@ -1804,30 +1803,11 @@ class VideoExecutor:
                 raise ValueError("quality_profile_not_available")
         elif quality_profile != "du-0":
             raise ValueError("quality_profile_not_available")
-        if service in {"h3-sol", "h3-vdn"} and not 5 <= duration_seconds <= 15:
-            raise ValueError("Selected channel duration must be an integer from 5 to 15 seconds")
-        if model != "minimax-h3-ref2va":
-            raise ValueError("model must be minimax-h3-ref2va")
-        if type(duration_seconds) is not int or not 4 <= duration_seconds <= 15 or not prompt.strip():
-            raise ValueError("duration_seconds must be an integer from 4 to 15 and prompt must not be empty")
-        from .singularity import ASPECT_RATIOS, output_spec
-        if service in MODERN_H3_SERVICES and aspect_ratio not in ASPECT_RATIOS:
-            raise ValueError("Unsupported Singularity aspect_ratio")
-        if service not in MODERN_H3_SERVICES and aspect_ratio != "9:16":
-            raise ValueError("Selected local H3 channel supports only 9:16; query video.capabilities before submission")
-        limits = {"images": 9, "videos": 3, "audios": 3}
-        if not isinstance(references, dict) or set(references) - limits.keys() or any(not isinstance(v, list) for v in references.values()):
-            raise ValueError("references must contain only images, videos and audios arrays")
-        if service in MODERN_H3_SERVICES and not any(references.values()):
-            raise ValueError("at least one reference is required")
-        if service not in MODERN_H3_SERVICES and not references.get("images") and not references.get("videos"):
-            raise ValueError("at least one image or video reference is required")
-        if service in {"h3-vdn", *MODERN_H3_SERVICES} and sum(len(references.get(k, [])) for k in limits) > 12:
-            raise ValueError("Selected route supports at most 12 references")
-        if audio_guidance == "timeline" and (len(references.get("audios", [])) != 1 or references.get("videos")):
-            raise ValueError("timeline_requires_one_audio_and_no_video")
-        if audio_guidance == "timeline" and duration_seconds > 14:
-            raise ValueError("timeline_audio_requested_seconds_must_be_4_to_14")
+        from .singularity import output_spec
+        error = direct_h3_error(service, model, prompt, duration_seconds, aspect_ratio, references, audio_guidance)
+        if error:
+            raise ValueError(error[1])
+        limits = H3_LIMITS
         reference_bytes = 0
         media_by_kind = {kind: [] for kind in limits}
         normalized: dict[str, list[dict[str, str]]] = {}
