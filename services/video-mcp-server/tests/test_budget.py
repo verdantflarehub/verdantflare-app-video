@@ -133,28 +133,41 @@ def test_shared_channel_rates():
         executor.generate.assert_not_called()
 
 
-def test_fal_cost_metadata_is_bound_to_request():
-    import hashlib
+def test_fal_budget_metadata_is_bound_to_request():
     import httpx
-    from app.providers.fal import FalAdapter, FAL_MODEL_ID
+    from app.providers.fal import FalAdapter, FAL_MODEL_ID, FAL_LIP_MODEL_ID, FAL_LIP_PUBLIC_MODEL
     executor = Mock()
     executor.fal = FalAdapter(executor)
     executor.fal.gateway_url = "https://fal.invalid"
     executor.fal.gateway_token = "unused"
-    spec = dict(duration=5, resolution="480P", images=1, videos=0, audios=0)
-    digest = hashlib.sha256(json.dumps([FAL_MODEL_ID, spec], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    value = dict(model_id=FAL_MODEL_ID, input_digest=digest, estimate=dict(unit="USD", amount="0.25"))
+    spec = dict(duration_seconds=5, resolution="480P", image_count=1, video_count=0, audio_count=0)
+    row = dict(model_id=FAL_MODEL_ID, operation="video.generate.reference", unit="USD")
     refs = dict(images=[dict(artifact_id="vfa1_01234567-89ab-7def-8123-456789abcdef", purpose="subject")])
     with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}):
         args = dict(prompt="secret", project_id="p", duration_seconds=5, route="fal", references=refs)
-        for changed, status in [({}, "estimated"), ({"input_digest": "wrong"}, "unknown"),
-                                ({"reason_code": "pricing_review_required"}, "unknown")]:
-            executor.client.post.return_value = httpx.Response(200, json=value | changed)
+
+        def check(change):
+            catalog = dict(source="fal", models=[row | {k: [v] for k, v in spec.items()}])
+            value = dict(row, source="fal", count=1, amount="0.25", status="estimated", reason=None)
+            executor.client.post.side_effect = [httpx.Response(200, json=x) for x in (catalog, value | change)]
             result = query("video.create", **args)
-            assert result["status"] == status
-            assert executor.client.post.call_args.args[0] == "https://fal.invalid/v1/cost"
-            assert executor.client.post.call_args.kwargs["json"] == dict(model_id=FAL_MODEL_ID, spec=spec)
-        assert result["reason"] == "pricing_review_required"
+            first, second = executor.client.post.call_args_list[-2:]
+            assert first.args[0] == second.args[0] == "https://fal.invalid/v1/budget"
+            assert first.kwargs["json"] == dict(action="list", operation=row["operation"])
+            assert second.kwargs["json"] == dict(action="quote", operation=row["operation"],
+                                                 count=1, model_id=row["model_id"], spec=spec)
+            return result
+
+        assert check({})["status"] == "estimated"
+        for change in (dict(source="other"), dict(model_id="other"), dict(operation="other"),
+                       dict(count=True), dict(unit="credits"), dict(amount="-1")):
+            assert check(change)["status"] == "unknown"
+        assert check(dict(status="unknown", amount=None, reason="pricing_review_required"))["reason"] == "pricing_review_required"
+        row.update(model_id=FAL_LIP_MODEL_ID, operation="video.transform.lip_sync")
+        spec.pop("duration_seconds")
+        spec.update(resolution="768P", audio_count=1)
+        args.update(model=FAL_LIP_PUBLIC_MODEL, references=dict(refs, audios=refs["images"]))
+        assert check(dict(status="unknown", amount=None, reason="audio_duration_unknown"))["reason"] == "audio_duration_unknown"
         assert query("video.create", **dict(args, references={"images": [None]}))["error"]["code"] == "invalid_argument"
         executor.artifacts.get.assert_not_called()
         executor.tasks.create.assert_not_called()
@@ -167,18 +180,28 @@ def test_jimeng_quote_never_exposes_balance_or_source_task():
     adapter = executor.jimeng = JimengAdapter()
     adapter.client.close()
     adapter.client = Mock()
-    adapter.client.post.return_value = httpx.Response(200, request=httpx.Request("POST", "https://gateway.invalid"),
-        json=dict(unit="credits", amount=None, reason="rate_unknown", balance=315))
     adapter.organization = "org"
     with (patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}),
           patch.object(adapter, "_resolve_endpoint", return_value=("https://gateway.invalid", "unused"))):
         for model, operation in [("seedance_2_6", "video.generate"), ("kling_4_5_preview_promote", "video.promote_sample")]:
             args = dict(workflow_params={"source_video_task_id": "private"}) if operation.endswith("sample") else {}
+            dims = (dict(mode=["sample_promote"], resolution=["1080p"]) if args else
+                    dict(mode=["text_to_video"], resolution=["720p", "1080p"], aspect_ratio=["16:9"],
+                         duration_seconds=list(range(4, 31))))
+            row = dict(model_id=model, operation=operation, unit="credits")
+            catalog = dict(source="jimeng", models=[dict(row, **dims)])
+            quote = dict(row, source="jimeng", count=1, amount=None, reason="rate_unknown", status="unknown", balance=315)
+            adapter.client.post.side_effect = [httpx.Response(200, json=data) for data in (catalog, quote)]
             result = query("video.create", project_id="p", route="jimeng", model=model, prompt="private", **args)
             assert result["reason"] == "rate_unknown" and result["items"][0]["amount"] is None
             assert "private" not in json.dumps(result) and "315" not in str(result["items"])
-            assert adapter.client.post.call_args.kwargs["json"] == dict(model_id=model, operation=operation)
-        assert adapter.client.post.call_count == 2
+            first, second = adapter.client.post.call_args_list[-2:]
+            assert first.kwargs["json"] == dict(action="list", operation=operation)
+            spec = second.kwargs["json"]["spec"]
+            assert set(spec) == set(dims) and all(v in dims[k] for k, v in spec.items())
+            assert second.kwargs["json"] == dict(action="quote", model_id=model, operation=operation, count=1, spec=spec)
+        assert adapter.client.post.call_count == 4
+        adapter.client.post.side_effect = None
         # Jimeng 0.1.11 has no budget endpoint. Never fall back to a submit or sample call.
         adapter.client.post.reset_mock()
         adapter.client.post.return_value = httpx.Response(

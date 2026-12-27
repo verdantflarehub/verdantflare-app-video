@@ -310,13 +310,39 @@ class JimengAdapter:
         org = actor["organization_id"]
         if self.organization and self.organization != org:
             raise PermissionError("project_access_denied")
-        reply = self.client.post(url + "/v1/budget", timeout=3,
-            headers={"Authorization": "Bearer " + token, "X-VF-Organization-Id": org},
-            json={"model_id": model, "operation": normalized["operation"]})
-        if reply.status_code == 403:
-            raise PermissionError("project_access_denied")
-        reply.raise_for_status()
-        return reply.json()
+        operation = normalized["operation"]
+        spec = {k: v for k, v in normalized["parameters"].items()
+                if k in ("resolution", "mode", "aspect_ratio", "duration_seconds")}
+        if operation == "video.promote_sample":
+            spec["mode"] = "sample_promote"
+
+        def read(action, **fields):
+            reply = self.client.post(url + "/v1/budget", timeout=3, follow_redirects=False,
+                headers={"Authorization": "Bearer " + token, "X-VF-Organization-Id": org},
+                json=dict(action=action, operation=operation, **fields))
+            if reply.status_code == 403:
+                raise PermissionError("project_access_denied")
+            if reply.status_code != 200:
+                return None
+            try:
+                data = reply.json()
+            except ValueError:
+                return None
+            return data if isinstance(data, dict) and data.get("source") == "jimeng" else None
+
+        rows = (read("list") or {}).get("models")
+        if not isinstance(rows, list) or not any(
+                isinstance(row, dict) and row.get("model_id") == model and row.get("operation") == operation
+                and row.get("unit") == "credits" and all(isinstance(row.get(k), list) and v in row[k]
+                                                        for k, v in spec.items()) for row in rows):
+            return None
+        value = read("quote", model_id=model, count=1, spec=spec)
+        if (value and value.get("model_id") == model and value.get("operation") == operation
+                and type(value.get("count")) is int and value["count"] == 1 and value.get("unit") == "credits"
+                and value.get("status") == "unknown" and value.get("amount", False) is None
+                and value.get("reason") == "rate_unknown" and "items" not in value):
+            return dict(unit="credits", amount=None, reason="rate_unknown")
+        return None
 
     def preflight(
         self,

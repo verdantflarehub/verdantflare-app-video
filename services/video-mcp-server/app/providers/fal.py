@@ -323,23 +323,47 @@ class FalAdapter:
             raise ValueError("invalid_resolution")
         resolution = resolution or ("768p" if lip else "720p" if model == FAL_SD2_PUBLIC_MODEL else self.resolution)
         basis.update(model=model, mode=mode, aspect_ratio=aspect, resolution=resolution)
-        if lip:
-            # The billable duration comes from the WAV, never the requested video length.
-            return dict(unit="USD", amount=None, reason_code="audio_duration_unknown")
         if not self.connected():
             return None
-        provider = FAL_SD2_MODEL_ID if model == FAL_SD2_PUBLIC_MODEL else self.model_id
-        spec = {key: len(refs.get(key, [])) for key in ("images", "videos", "audios")}
-        spec.update(duration=basis["duration_seconds"], resolution=resolution)
-        response = self.executor.client.post(self.gateway_url + "/v1/cost",
-            headers=self._gateway_headers(actor["organization_id"]), json=dict(model_id=provider, spec=spec), timeout=3)
-        check_response(response, "fal", accepted=False)
-        value = response.json()
-        digest = hashlib.sha256(json.dumps([provider, spec], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        if (not isinstance(value, dict) or value.get("model_id") != provider or value.get("input_digest") != digest
-                or not isinstance(value.get("estimate"), dict)):
+        provider = (FAL_LIP_MODEL_ID if lip else FAL_SD2_MODEL_ID if model == FAL_SD2_PUBLIC_MODEL
+                    else self.model_id)
+        operation = "video.transform.lip_sync" if lip else "video.generate.reference"
+        spec = {kind + "_count": len(refs.get(kind + "s", [])) for kind in ("image", "video", "audio")}
+        spec["resolution"] = resolution.upper() if lip else resolution
+        # Only measured audio duration is billable for lip sync. Never read the WAV for a quote.
+        if not lip:
+            spec["duration_seconds"] = basis["duration_seconds"]
+        headers = self._gateway_headers(actor["organization_id"])
+
+        def read(action, **fields):
+            response = self.executor.client.post(self.gateway_url + "/v1/budget", headers=headers,
+                json=dict(action=action, operation=operation, **fields), timeout=3, follow_redirects=False)
+            check_response(response, "fal", accepted=False)
+            try:
+                value = response.json()
+            except ValueError:
+                return None
+            return value if isinstance(value, dict) and value.get("source") == "fal" else None
+
+        rows = (read("list") or {}).get("models")
+        if not isinstance(rows, list) or not any(
+                isinstance(row, dict) and row.get("model_id") == provider and row.get("operation") == operation
+                and row.get("unit") == "USD" and all(isinstance(row.get(k), list) and v in row[k]
+                                                    for k, v in spec.items()) for row in rows):
             return None
-        return dict(value["estimate"], reason_code=value.get("reason_code"))
+        value = read("quote", model_id=provider, count=1, spec=spec)
+        if (not value or value.get("model_id") != provider or value.get("operation") != operation
+                or value.get("unit") != "USD" or type(value.get("count")) is not int or value["count"] != 1
+                or "amount" not in value or "reason" not in value or "items" in value):
+            return None
+        amount = value["amount"]
+        if value.get("status") == "unknown" and amount is None and value["reason"] in (
+                "pricing_review_required", "provider_usage_required", "audio_duration_unknown"):
+            return dict(unit="USD", amount=None, reason_code=value["reason"])
+        if (not lip and value.get("status") == "estimated" and value["reason"] is None
+                and isinstance(amount, str) and re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", amount)):
+            return dict(unit="USD", amount=amount)
+        return None
 
     def normalize(
         self,
