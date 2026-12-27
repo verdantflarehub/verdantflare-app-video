@@ -5,8 +5,15 @@ def budget_response(response, source, action):
     """Unusable channel data is an unavailable estimate, not a caller input error."""
     if response.status_code != 200:
         return None
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate budget field")
+        return obj
+
     try:
-        value = response.json()
+        value = response.json(object_pairs_hook=unique)
     except (ValueError, RecursionError):
         return None
     if not isinstance(value, dict) or value.get("source") != source:

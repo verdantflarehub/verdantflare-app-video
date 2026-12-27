@@ -71,7 +71,7 @@ def test_apimart_quote_uses_only_rate_inputs():
         "APIMART_VIDEO_CHANNEL_URL": "https://apimart.invalid", "APIMART_VIDEO_EXECUTION_TOKEN": "x"*40})
     reply = executor.client.post.return_value
     reply.status_code = 200
-    def read():
+    def read(**kwargs):
         data = executor.client.post.call_args.kwargs["json"]
         if data["action"] == "list":
             return dict(source="apimart", models=[dict(
@@ -157,6 +157,11 @@ def test_channel_receipt_failure_is_not_invalid_user_input():
         price = dict(source="google-flow", operation="video.generate", count=1, model_id="veo-lite",
                      unit="credits", amount=None, status="partial", reason="rate_unknown",
                      items=[dict(unit="credits", amount="0.00")])
+        raw = httpx.Response(200, json=price).content
+        for key in (b'"amount":', b'"unit":'):
+            ambiguous = raw.replace(key, key + b'"other",' + key, 1)
+            assert budget_response(httpx.Response(200, content=ambiguous), "google-flow", "quote") is None
+
         def read():
             return budget_response(httpx.Response(200, json=price), "google-flow", "quote")
         executor.google_flow.budget_spec.return_value = dict(model="veo-lite")
@@ -200,7 +205,7 @@ def test_shared_channel_rates():
                    resolution=["720p"], duration_seconds=[5], mode=["text_to_video", "image_to_video"],
                    reference_count=[0, 1], aspect_ratio=["16:9"])
         catalog = dict(source="google", models=[row])
-        executor.client.post.return_value.json.side_effect = lambda: (
+        executor.client.post.return_value.json.side_effect = lambda **kwargs: (
             catalog
             if executor.client.post.call_args.kwargs["json"]["action"] == "list" else price)
         result = query("video.create", route="google", **args)

@@ -3,6 +3,8 @@ import os
 
 import httpx
 
+from .providers.budget_catalog import budget_response
+
 ENDPOINT = "http://muse-channel.verdantflare-app.svc.cluster.local:8000/v1/budget"
 
 
@@ -30,10 +32,7 @@ def quote(result, actor, project, args):
         response = client.post(ENDPOINT, json=dict(action=action, operation=operation, **fields))
         if response.status_code in (401, 403):
             response.raise_for_status()
-        if response.status_code != 200:
-            return {}
-        value = response.json()
-        return value if isinstance(value, dict) and value.get("source") == "muse" else {}
+        return budget_response(response, "muse", action) or {}
 
     try:
         with httpx.Client(headers=headers, timeout=3, follow_redirects=False, trust_env=False) as client:
