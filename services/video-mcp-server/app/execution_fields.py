@@ -1,7 +1,8 @@
 """Compatibility with pre-migration Video orders. Never send old limits."""
 
 LIMITS = ("budget_limit", "budget_unit", "price_ceiling", "budget_per_call", "total_budget",
-          "points", "platform_points")
+          "points", "platform_points", "budget", "quote_id", "approval", "approved",
+          "approval_id", "budget_approved")
 UPGRADE = "Update the client and use video.budget."
 
 

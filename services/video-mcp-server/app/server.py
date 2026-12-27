@@ -172,6 +172,12 @@ class VideoServer(MCPServer):
             reply.is_error = True
             return reply
         if isinstance(arguments, dict):
+            for key in budget.LIMITS:
+                if key in arguments:
+                    reply = _result({"error": {"code": "unsupported_parameter", "field": key,
+                                              "message": UPGRADE}})
+                    reply.is_error = True
+                    return reply
             if name.startswith("video.h3.latent.upscale."):
                 allowed = ({"source_video_task_id", "project_id", "idempotency_key", "profile_id",
                             "target_width", "target_height", "seed"} if name.endswith(".generate") else {"video_task_id"})
@@ -183,12 +189,6 @@ class VideoServer(MCPServer):
                 reply = _result({"error": {"code": "unsupported_parameter"}})
                 reply.is_error = True
                 return reply
-            for key in budget.LIMITS:
-                if key in arguments:
-                    reply = _result({"error": {"code": "unsupported_parameter", "field": key,
-                                              "message": UPGRADE}})
-                    reply.is_error = True
-                    return reply
             if name in {"video.create", "video.generate", "video.preflight"} and muse.selected(
                     arguments.get("route"), arguments.get("model")):
                 reply = _result(muse.unavailable())

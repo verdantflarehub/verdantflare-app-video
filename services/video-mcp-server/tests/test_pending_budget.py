@@ -60,6 +60,25 @@ def test_old_pending_limit_is_non_retryable_and_does_not_submit(pending):
     assert not client.mock_calls
 
 
+def test_pending_approval_controls_are_not_sent(pending):
+    provider, tasks, client, task, field = pending
+    # Exercise the order and adapter copies without touching nested crew approvals.
+    for key in ("budget", "quote_id", "approval", "approved", "approval_id", "budget_approved"):
+        request = dict(task.request)
+        state = dict(task.provider_state)
+        source = state if field in state else request
+        del source[field]
+        source[key] = None
+        queued = tasks.create(project_id="demo", idempotency_key=key, input_digest=key,
+                              request=request, runtime_task_id="", status="queued", authority=task.authority,
+                              runtime_route=task.runtime_route, provider_state=state)
+        if task.runtime_stage == "prepared":
+            queued = tasks.update(queued, runtime_stage="prepared")
+        result = provider.status(queued)
+        assert result.error["code"] == "unsupported_parameter" and result.error["field"] == key
+        assert not result.error["retryable"] and not client.mock_calls
+
+
 def test_unknown_acceptance_only_queries_original(pending):
     provider, tasks, client, task, _ = pending
     task = tasks.update(task, status="running", runtime_stage="submission_unknown",

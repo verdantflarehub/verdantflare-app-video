@@ -63,8 +63,9 @@ def test_discovery_and_legacy_fields():
     for tool in tools:
         assert not set(LIMITS).intersection(tool.input_schema.get("properties", {}))
     for key in LIMITS:
-        reply = asyncio.run(server.mcp.call_tool("video.create", {key: None}))
-        assert reply.is_error and reply.structured_content["error"]["field"] == key
+        for name in ("video.create", "video.result", "video.h3.latent.upscale.generate"):
+            reply = asyncio.run(server.mcp.call_tool(name, {key: None}))
+            assert reply.is_error and reply.structured_content["error"]["field"] == key
         assert query("video.create", **{key: "1"})["error"]["field"] == key
 
 
