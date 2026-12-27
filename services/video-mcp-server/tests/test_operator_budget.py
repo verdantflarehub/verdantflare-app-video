@@ -7,7 +7,7 @@ from app import operator_forward, server
 
 
 def query(tool, **args):
-    body = {"tool": tool, "arguments": dict(project_id="prj", **args)}
+    body = {"tool": tool, "arguments": {"project_id": "prj", **args}}
     return asyncio.run(server.mcp.call_tool("video.budget", body)).structured_content
 
 
@@ -67,6 +67,12 @@ def test_local_and_fixed_shot_quotes():
         args = dict(shot_yaml=example.text, preview_digest=plan["digest"], bindings=bindings)
         result = query("video.shot_generate", **args)
         assert result["basis"]["base_frames"] == 362 and "rain_01" not in json.dumps(result)
+        direct = {"h3-fasth3": {"url": "http://video-minimax-h3-fasth3:8000"},
+                  "h3-singularity": {"url": "http://video-minimax-h3-singularity:8000"}}
+        with patch.object(server.executor, "runtime_routes", direct):
+            assert query("video.shot_generate", **args)["status"] == "unknown"
+            with patch.object(operator_forward, "operator_url", return_value="http://video-engine-cluster-control:8080/mcp"):
+                assert query("video.shot_generate", **args)["status"] == "free"
         bad = dict(args, bindings=dict(bindings, person="art_" + "1" * 32))
         assert query("video.shot_generate", **bad)["error"]["code"] == "invalid_argument"
         args["preview_digest"] = "wrong"
@@ -76,9 +82,17 @@ def test_local_and_fixed_shot_quotes():
         for action in ("submit", "status", "preflight"):
             fixed = dict(project_id="01990000-0000-7000-8000-000000000001",
                          attempt="01990000-0000-7000-8000-000000000002", input_digest="a" * 64, action=action)
-            quote = asyncio.run(server.mcp.call_tool("video.budget", {
-                "tool": "video.production_shoot", "arguments": fixed})).structured_content
-            assert quote["status"] == "free" and quote["items"] == [] and quote["points"] is None
+            internal = "http://video-engine-cluster-control:8080/mcp"
+            for endpoint in ("", "https://outside.invalid", internal):
+                with (patch.object(server.executor, "runtime_routes", direct),
+                      patch.object(operator_forward, "operator_url", return_value=endpoint)):
+                    quote = query("video.production_shoot", **fixed)
+                assert quote["points"] is None and "outside.invalid" not in json.dumps(quote)
+                if action == "submit" and endpoint != internal:
+                    assert quote["status"] == "unknown" and quote["reason"] == "rate_unknown"
+                    assert quote["items"] == [dict(source="video-engine-cluster", unit=None, amount=None)]
+                else:
+                    assert quote["status"] == "free" and quote["items"] == []
 
 def test_route_provenance_includes_postprocessing():
     executor = Mock()

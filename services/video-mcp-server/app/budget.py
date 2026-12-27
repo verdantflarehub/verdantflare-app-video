@@ -129,10 +129,10 @@ def workflow_quote(result, workflow, quote):
     return result
 
 
-def internal_gpu(executor, service):
+def internal_gpu(executor, service, *, operator_only=False):
     owner = operator_forward.TELA if service == "tela.render" else operator_forward.OPERATOR_FOR_SERVICE.get(service)
     endpoint = operator_forward.operator_url(owner) if owner else ""
-    if endpoint:
+    if endpoint or operator_only:
         return endpoint in (f"http://{owner}-control:8080/mcp",
                             f"http://{owner}-control.verdantflare-app.svc.cluster.local:8080/mcp")
     # Direct workers can be configured independently of their operator aliases.
@@ -174,7 +174,8 @@ def gpu_quote(result, executor, service, source, stages=None):
     steps = []
     unknown = []
     for name in (service, *(stages or ())):
-        local = internal_gpu(executor, name)
+        # Fixed shots require the operator. Only ordinary generation can use direct workers.
+        local = internal_gpu(executor, name, operator_only=result["tool"] in SHOTS)
         steps.append(dict(operation=name, status="free" if local else "unknown"))
         if not local:
             unknown.append(dict(source=source if name == service else name, unit=None, amount=None))
@@ -358,8 +359,9 @@ def _estimate(executor, authorize, tool, args, schema):
             return invalid("action")
         basis["action"] = action
         if action == "submit":
-            # The approved fixed-frame production path is explicitly free.
-            basis["route"] = "h3-singularity"
+            from .film import FIXED
+            basis["route"] = FIXED["route"]
+            return gpu_quote(result, executor, FIXED["route"], operator_forward.ENGINE_CLUSTER)
         return result
     if tool == "video.shot_generate":
         from .h3_shot import compile_shot
