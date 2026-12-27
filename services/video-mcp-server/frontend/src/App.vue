@@ -9,6 +9,7 @@ import {
   extractSubPath,
   extractThemeMode,
   fetchChunkedMediaBlob,
+  checkOrderFilm,
   readOrderFilm,
   fetchDashboardData,
   fetchTaskThumbnailBlob,
@@ -419,6 +420,8 @@ function mergeTasks(existing: Task[], incoming: Task[]) {
 }
 
 function revokeDetailMedia() {
+  detailVideoLoading.value = false
+  previewModalImage.value = null
   if (detailVideoUrl.value) {
     URL.revokeObjectURL(detailVideoUrl.value)
     detailVideoUrl.value = ''
@@ -578,9 +581,42 @@ function setupObserver() {
 }
 
 let detailRevision = 0
+const finalArtifact = (task: Task) => task.artifact?.artifact_id || task.delivery?.final_artifact_id || task.artifact_id || ''
+
+async function downloadOperator() {
+  const task = detailTask.value
+  const url = detailVideoUrl.value
+  const rev = detailRevision
+  if (!task || !url || actionBusy.value || hostPaused) return
+  actionBusy.value = true
+  try {
+    if (usesOrderFilm(task)) {
+      await checkOrderFilm(task, 'video/mp4')
+    } else {
+      const current = await apiRequest<Task>({
+        method:'GET', path:'/api/tasks/'+encodeURIComponent(task.video_task_id), token:token.value, base,
+      })
+      if (current.video_task_id !== task.video_task_id || current.project_id !== task.project_id ||
+          current.status !== 'succeeded' || usesOrderFilm(current) || current.service !== task.service ||
+          finalArtifact(current) !== finalArtifact(task) || !task.artifact?.sha256 ||
+          current.artifact?.sha256 !== task.artifact.sha256) throw Error()
+    }
+    if (hostPaused || rev !== detailRevision || url !== detailVideoUrl.value) return
+    const link = document.createElement('a')
+    link.href = url
+    link.download = task.video_task_id+'.mp4'
+    link.click()
+  } catch {
+    if (rev !== detailRevision) return
+    detailRevision++
+    revokeDetailMedia()
+    detailVideoError.value = '无法确认原件权限或版本，未下载。'
+  } finally { actionBusy.value = false }
+}
+
 async function loadTaskDetailMedia(task: Task, rev: number) {
   detailVideoError.value = ''
-  const finalArtId = task.artifact?.artifact_id || task.delivery?.final_artifact_id || task.artifact_id || ''
+  const finalArtId = finalArtifact(task)
   const isNativeVideo = usesOrderFilm(task) && Boolean(task.media?.sha256)
   if (task.status === 'succeeded' && (finalArtId || isNativeVideo)) {
     detailVideoLoading.value = true
@@ -627,6 +663,7 @@ async function openTaskById(taskId: string, pushNav = true) {
   wipe.value = 0
   revokeDetailMedia()
   detailTaskId.value = taskId
+  if (hostPaused) return
   detailTask.value = tasks.value.find((t) => t.video_task_id === taskId) || null
   detailLoading.value = true
   detailError.value = ''
@@ -641,6 +678,7 @@ async function openTaskById(taskId: string, pushNav = true) {
       base,
     })
     if (rev !== detailRevision) return
+    if (detail.video_task_id !== taskId) throw Error('任务详情不一致')
     detailTask.value = detail
     void loadTaskDetailMedia(detail, rev)
   } catch (cause) {
@@ -672,6 +710,7 @@ const orderMessage = ref('')
 const correctionMethod = ref('')
 const showCorrection = ref(false)
 async function downloadOrder(corrected: boolean) {
+  const rev = detailRevision
   const task = detailTask.value
   const digest = corrected ? task?.order?.correction?.sha256 : task?.order?.measured.sha256
   if (!task || !digest || actionBusy.value) return
@@ -689,7 +728,7 @@ async function downloadOrder(corrected: boolean) {
         const chunk: {sha256:string; data_b64:string; total_chunks:number; chunk_index:number} = await apiRequest({
           method:'POST',path,body:{version, sha256:digest, index}, token:token.value, base,
         })
-        if (detailTaskId.value !== task.video_task_id) return
+        if (rev !== detailRevision || hostPaused) return
         if (chunk.sha256 !== digest || chunk.chunk_index !== index || !Number.isSafeInteger(chunk.total_chunks) ||
             chunk.total_chunks < 1 || chunk.total_chunks > 683 || (index && chunk.total_chunks !== total)) throw Error()
         total = chunk.total_chunks
@@ -702,13 +741,13 @@ async function downloadOrder(corrected: boolean) {
       const receipt = await apiRequest<{task_id:string; project_id:string; artifact_id:string; sha256:string; size:number}>({
         method:'POST',path,body:{version,sha256:digest},token:token.value,base,
       })
-      if (detailTaskId.value !== task.video_task_id) return
+      if (rev !== detailRevision || hostPaused) return
       if (receipt.task_id!==task.video_task_id || receipt.project_id!==task.project_id || receipt.sha256!==digest ||
           (corrected && receipt.artifact_id!==task.order?.correction?.artifact_id)) throw Error()
       blob = await readOrderFilm({video_task_id:task.video_task_id,project_id:task.project_id,
         artifact_id:receipt.artifact_id,media:{sha256:digest,size:receipt.size}}, version)
     }
-    if (detailTaskId.value !== task.video_task_id) return
+    if (rev !== detailRevision || hostPaused) return
     const link=document.createElement('a')
     const url=URL.createObjectURL(blob)
     link.href=url
@@ -748,7 +787,8 @@ async function actOnOrder(kind: 'recover' | 'revalidate' | 'correct') {
 }
 
 async function collectDetailResult() {
-  if (!detailTaskId.value || actionBusy.value) return
+  if (!detailTaskId.value || actionBusy.value || hostPaused) return
+  const requested = detailRevision
   actionBusy.value = true
   detailError.value = ''
   try {
@@ -759,13 +799,15 @@ async function collectDetailResult() {
       token: token.value,
       base,
     })
+    if (requested !== detailRevision) return
+    if (updated.video_task_id !== detailTaskId.value) throw Error('任务结果不一致')
     detailTask.value = updated
     const rev = ++detailRevision
     revokeDetailMedia()
     void loadTaskDetailMedia(updated, rev)
     void load(true)
   } catch (cause) {
-    detailError.value = cause instanceof Error ? cause.message : '取回结果失败'
+    if (requested === detailRevision) detailError.value = cause instanceof Error ? cause.message : '取回结果失败'
   } finally {
     actionBusy.value = false
   }
@@ -1008,7 +1050,7 @@ async function confirmCleanup() {
   }
 }
 function saveToken() { localStorage.setItem(tokenKey, token.value); void load() }
-function clearToken() { token.value = ''; localStorage.removeItem(tokenKey); connected.value = false; tasks.value = []; revokeAllThumbnails(); revokeDetailMedia() }
+function clearToken() { token.value = ''; localStorage.removeItem(tokenKey); connected.value = false; tasks.value = []; revokeAllThumbnails(); closeTaskDetail(false) }
 watch(token, resetWorkTotal)
 watch([channel, project, query, status], () => {
   tasks.value = []
@@ -1070,15 +1112,16 @@ onMounted(() => {
       const state = typeof ev === 'string' ? ev : ev?.state
       if (state === 'hidden' || state === 'dispose') creator?.hide(true)
       if (state === 'active' && active.value === 'studio') creator?.show()
-      if (state === 'hidden') {
+      if (state === 'hidden' || state === 'dispose') {
         hostPaused = true
-      } else if (state === 'active') {
-        hostPaused = false
-        void load(true)
-      } else if (state === 'dispose') {
-        hostPaused = true
-        revokeAllThumbnails()
+        detailRevision++
         revokeDetailMedia()
+        revokeAllThumbnails()
+      } else if (state === 'active') {
+        const resume = hostPaused
+        hostPaused = false
+        if (resume && detailTaskId.value) void openTaskById(detailTaskId.value, false)
+        void load(true)
       }
     })
     if (typeof unsubLife === 'function') unsubscribers.push(unsubLife)
@@ -1102,6 +1145,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  detailRevision++
   creator?.hide(true)
   document.removeEventListener('click', closeMenu)
   if (pollTimer) clearInterval(pollTimer)
@@ -1212,7 +1256,7 @@ onBeforeUnmount(() => {
               <div class="business-card detail-media-card">
                 <h3>成片预览</h3>
                 <div v-if="detailVideoUrl" class="detail-video-box cr-screen">
-                  <video :src="detailVideoUrl" controls playsinline preload="metadata" class="detail-video-player" />
+                  <video :src="detailVideoUrl" controls controlslist="nodownload" playsinline preload="metadata" class="detail-video-player" />
                   <img v-if="still && wipe" :src="still" alt="原始参考图" :style="{clipPath:'inset(0 '+(100-wipe)+'% 0 0)'}">
                 </div>
                 <p v-else-if="detailVideoLoading" class="empty">正在加载成片媒体流…</p>
@@ -1221,7 +1265,7 @@ onBeforeUnmount(() => {
                 <div class="cr-row cr-view-tools" v-if="detailVideoUrl && operatorTask(detailTask.video_task_id)">
                   <label v-if="still">原图对比 <input type="range" min="0" max="100" v-model.number="wipe" /></label>
                   <button v-if="wipe" class="button" @click="wipe=0">仅看成片</button>
-                  <a class="button" :href="detailVideoUrl" :download="detailTask.video_task_id+'.mp4'">下载原件</a>
+                  <button class="button" type="button" :disabled="actionBusy" @click="downloadOperator">下载原件</button>
                 </div>
               </div>
 

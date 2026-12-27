@@ -301,10 +301,17 @@ export async function fetchChunkedMediaBlob(
 }
 
 // A completed order is never a private Video artifact or a chunk stream.
-export async function readOrderFilm(task: {
+type FilmTask = {
   video_task_id: string; project_id: string; artifact_id?: string | null
   media?: {sha256?: string; size?: number} | null
-}, role?: 'original' | 'corrected'): Promise<Blob> {
+}
+
+export async function checkOrderFilm(task: FilmTask, mime: string): Promise<void> {
+  const receipt = await filmReceipt(task, 'metadata')
+  if (receipt.mime !== mime) throw Error('成片类型不一致')
+}
+
+async function filmReceipt(task: FilmTask, mode: 'metadata' | 'download', role?: 'original' | 'corrected') {
   const { appSDK, isWujie } = getWujieHost()
   const { video_task_id, project_id, artifact_id } = task
   const { sha256, size } = task.media ?? {}
@@ -314,12 +321,20 @@ export async function readOrderFilm(task: {
       || !project_id || !sha256 || !/^[a-f0-9]{64}$/.test(sha256)
       || !size || !Number.isSafeInteger(size) || size < 1 || size > 1 << 30) throw Error('成片读取权限或版本信息不完整')
   const receipt = await appSDK.capabilities.call<Record<string, unknown>>('artifact.read', {
-    mode: 'download', video_task_id, project_id, artifact_id, ...(role ? {video_role:role} : {}),
+    mode, video_task_id, project_id, artifact_id, ...(role ? {video_role:role} : {}),
   })
+  if (receipt?.status !== 'hit' || receipt.artifact_id !== artifact_id || receipt.size !== size ||
+      receipt.sha256 !== sha256 || (receipt.mime !== 'video/mp4' && (receipt.mime !== 'video/webm' || role || operator)))
+    throw Error('成片回执不一致')
+  return {mime:receipt.mime, size, sha256, content_path:receipt.content_path}
+}
+
+export async function readOrderFilm(task: FilmTask, role?: 'original' | 'corrected'): Promise<Blob> {
+  const receipt = await filmReceipt(task, 'download', role)
+  const {size, sha256} = receipt
   const handle = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
   const path = receipt?.content_path
-  if (receipt?.status !== 'hit' || receipt.artifact_id !== artifact_id || receipt.size !== size ||
-      receipt.sha256 !== sha256 || (receipt.mime !== 'video/mp4' && (receipt.mime !== 'video/webm' || role || operator)) || typeof path !== 'string' ||
+  if (typeof path !== 'string' ||
       !new RegExp('^/studio/dashboards/' + handle + '/content/' + handle + '$').test(path)) throw Error('成片回执不一致')
   const response = await fetch(path, {credentials:'same-origin', mode:'same-origin', redirect:'error', cache:'no-store'})
   if (response.status !== 200 || response.headers.get('content-type')?.split(';')[0] !== receipt.mime

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {readOrderFilm} from '../frontend/src/wujie.ts'
+import {checkOrderFilm,readOrderFilm} from '../frontend/src/wujie.ts'
 
 test('order playback requires the fixed task version and a verified dashboard download', async t => {
   const handle = '00000000-0000-4000-8000-000000000001'
@@ -64,5 +64,15 @@ test('order playback requires the fixed task version and a verified dashboard do
     await assert.rejects(readOrderFilm(task,'original'),/权限/)
     await assert.rejects(readOrderFilm(task,'corrected'),/权限/)
   }
+  assert.equal(reads,12)
+  globalThis.$wujie.props.appSDK.capabilities.call = async (name,args) => {
+    assert.equal(name,'artifact.read')
+    assert.deepEqual(args,{mode:'metadata',project_id:task.project_id,video_task_id:task.video_task_id,artifact_id:task.artifact_id})
+    return {status:'hit',artifact_id:task.artifact_id,mime:'video/mp4',size:5,sha256,...patch}
+  }
+  patch={}
+  await checkOrderFilm(task,'video/mp4')
+  for (patch of [{status:'miss'},{artifact_id:'other'},{mime:'video/webm'},{size:6},{sha256:'0'.repeat(64)}])
+    await assert.rejects(checkOrderFilm(task,'video/mp4'),/不一致/)
   assert.equal(reads,12)
 })
