@@ -476,22 +476,85 @@ test('a network error keeps the last snapshot but revocation clears it and suppo
     insertAdjacentHTML: (_, html) => { root.innerHTML = html + root.innerHTML; } };
   const base = {state:'ready', snapshot_id:'one', channels:[], groups:[], conflicts:[],
     catalog_notices:[{channel_id:'muse',media:'video',state:'website_only'}]};
-  let status = 0;
+  let failure;
   const view = new context.VideoCatalogView(root, async () => {
-    if (status) throw Object.assign(new Error(), {status});
+    if (failure) throw failure;
     return base;
   });
   await view.load();
   assert.match(root.innerHTML, /data-channel-filter="muse"/);
-  status = 503;
+  failure = {status: 503};
   await view.load();
   assert.ok(view.data);
   assert.match(root.innerHTML, /data-stale/);
-  status = 403;
-  await view.load();
-  assert.equal(view.data, null);
-  assert.doesNotMatch(root.innerHTML, /data-channel-filter/);
-  status = 0;
-  await view.load();
-  assert.match(root.innerHTML, /data-channel-filter="muse"/);
+  for (const error of [{status:403}, new Error('SESSION_EXPIRED'), new Error('DASHBOARD_DENIED'),
+    {status:410, code:'DASHBOARD_SESSION_EXPIRED'}, {code:'UNAUTHENTICATED'},
+    new Error('APP_STOPPED'), new Error('INVALID_DASHBOARD_BINDING'), new Error('DASHBOARD_UNSUPPORTED')]) {
+    failure = error;
+    view.open.add('private-entry');
+    await view.load();
+    assert.equal(view.data, null);
+    assert.equal(view.open.size, 0);
+    assert.doesNotMatch(root.innerHTML, /data-channel-filter/);
+    failure = null;
+    await view.load();
+    assert.match(root.innerHTML, /data-channel-filter="muse"/);
+  }
+});
+
+test('model view keeps personal Muse and APIMart states separate after a grouping correction', () => {
+  const context = vm.createContext({ URL });
+  vm.runInContext(readFileSync(new URL('../frontend/model-catalog.js', import.meta.url), 'utf8'), context);
+  const nodes = {};
+  const root = { addEventListener() {}, removeEventListener() {},
+    querySelectorAll: () => [], querySelector: selector => nodes[selector] ??= {} };
+  const view = new context.VideoCatalogView(root, async () => ({}));
+  const channel = (id, execution_status) => ({id, display_name:id, models:[
+    {id:'shared',display_name:'Same title',business_type:'video_generation',execution_status,
+      billing_modes:[],team_profiles:[],supplier_profiles:[]}
+  ]});
+  const entries = ['apimart','muse'].map(channel_id=>({channel_id,entry_id:'shared'}));
+  const data = {state:'ready', snapshot_id:'unchanged', conflicts:[],
+    channels:[channel('apimart','ready'),channel('muse','disabled')],
+    groups:[{id:'model:same-model',entries}]};
+  view.filters.view = 'models';
+  view.set(data);
+  view.set({...data,groups:[
+    {id:'model:same-model',entries:[entries[0]]},
+    {id:'entry:muse:shared',entries:[entries[1]]}
+  ]});
+  const html = () => nodes['[data-catalog-results]'].innerHTML;
+  assert.match(nodes['[data-catalog-count]'].textContent, /2 渠道 \/ 2 张模型卡 \/ 2 条能力/);
+  const cards = html().split('<article').slice(1);
+  assert.equal(cards.length, 2);
+  assert.match(cards[0], /APIMart[\s\S]*data-execution-state="ready"/);
+  assert.match(cards[1], /Muse[\s\S]*data-execution-state="disabled"/);
+  view.filters.channel = 'muse';
+  view.renderResults();
+  assert.doesNotMatch(html(), /APIMart|data-execution-state="ready"/);
+  assert.match(html(), /data-execution-state="disabled"/);
+});
+
+test('same snapshot refreshes Muse model status, specifications and removal', () => {
+  const context = vm.createContext({ URL });
+  vm.runInContext(readFileSync(new URL('../frontend/model-catalog.js', import.meta.url), 'utf8'), context);
+  const nodes = {};
+  const root = { addEventListener() {}, removeEventListener() {},
+    querySelectorAll: () => [], querySelector: selector => nodes[selector] ??= {} };
+  const view = new context.VideoCatalogView(root, async () => ({}));
+  const model = {id:'clip', display_name:'Original', business_type:'video_generation',
+    execution_status:'catalog_only', billing_modes:[],team_profiles:[],supplier_profiles:[]};
+  const data = {state:'ready',snapshot_id:'one',conflicts:[],
+    groups:[{id:'clip',entries:[{channel_id:'muse',entry_id:'clip'}]}]};
+  const update = models => view.set({...data,channels:[{id:'muse',models}]});
+  const html = () => nodes['[data-catalog-results]'].innerHTML;
+  update([model]);
+  view.filters.channel = 'muse';
+  update([{...model,display_name:'Updated',execution_status:'disabled'}]);
+  assert.match(html(), /Updated/);
+  assert.match(html(), /data-execution-state="disabled"/);
+  assert.doesNotMatch(html(), /Original/);
+  update([]);
+  assert.equal(view.filters.channel, 'all');
+  assert.doesNotMatch(root.innerHTML, /data-channel-filter="muse"/);
 });

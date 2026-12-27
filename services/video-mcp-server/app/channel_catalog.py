@@ -449,6 +449,17 @@ def project(executor):
                 'can_submit': True,
                 'capability_id': cap_id,
             }
+    # Apply the personal website restriction to both historical and live records.
+    for source in channels:
+        if source['id'] != 'muse':
+            continue
+        for model in source.get('models', []):
+            entry = execution.setdefault('muse', {}).setdefault(model['id'], {})
+            state = entry.get('state') or model.get('execution_status')
+            if state not in {'disabled', 'unavailable', 'adapter_disconnected'}:
+                state = 'catalog_only'
+            entry.update(state=state, can_submit=False)
+            model['execution_status'] = state
     groups, conflicts = group_entries(channels)
     # Both dashboard and MCP project this catalog. A website notice is never a route.
     notices = [] if any(c['id'] == 'muse' and c.get('models') for c in channels) else [

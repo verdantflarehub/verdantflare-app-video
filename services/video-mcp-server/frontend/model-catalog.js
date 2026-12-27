@@ -309,7 +309,12 @@
       try { const data = await this.fetchCatalog(); if (generation === this.generation) this.set(data); }
       catch (err) {
         if (generation !== this.generation) return;
-        if (this.data && ![401,403].includes(err?.status) && err?.code !== 'DASHBOARD_DENIED') {
+        // Studio SDK errors can arrive as plain Error messages across the iframe boundary.
+        const fatal = ['DASHBOARD_DENIED', 'DASHBOARD_SESSION_EXPIRED', 'SESSION_EXPIRED',
+          'UNAUTHENTICATED', 'APP_STOPPED', 'INVALID_DASHBOARD_BINDING', 'DASHBOARD_UNSUPPORTED'];
+        const denied = [401, 403].includes(err?.status) ||
+          fatal.includes(err?.code) || fatal.includes(err?.message);
+        if (this.data && !denied) {
           if (!this.root.querySelector('[data-stale]')) this.root.insertAdjacentHTML('afterbegin',
             '<p data-stale role="alert">目录刷新失败，当前显示上次结果。<button type="button" data-catalog-retry>重试</button></p>');
         } else { this.data = null; this.open.clear(); this.failure(); }
@@ -318,11 +323,14 @@
     set(data) {
       if (data.state === 'error') { this.data = null; this.failure(); return; }
       this.root.querySelector('[data-stale]')?.remove?.();
+      const channels = [...data.channels].sort((a,b)=>channelRank(a.id)-channelRank(b.id));
       if (this.data && this.data.snapshot_id === data.snapshot_id &&
+          JSON.stringify(this.data.channels) === JSON.stringify(channels) &&
+          JSON.stringify(this.data.groups) === JSON.stringify(data.groups) &&
           JSON.stringify(this.data.catalog_notices) === JSON.stringify(data.catalog_notices) &&
           JSON.stringify(this.data.execution || {}) === JSON.stringify(data.execution || {}) &&
           JSON.stringify(this.data.channel_capabilities || {}) === JSON.stringify(data.channel_capabilities || {})) return;
-      this.data = {...data, channels:[...data.channels].sort((a,b)=>channelRank(a.id)-channelRank(b.id))};
+      this.data = {...data, channels};
       const activeChannels = this.data.channels.filter(c => Array.isArray(c.models) && c.models.length > 0);
       this.website = Array.isArray(data.catalog_notices) && data.catalog_notices.some(n =>
         n?.channel_id === 'muse' && n.media === 'video' && n.state === 'website_only') &&

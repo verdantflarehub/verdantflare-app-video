@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-from app.catalog import ModelCatalog
+from app.catalog import ModelCatalog, group_entries
 
 
 def channel(channel_id):
@@ -89,6 +89,22 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual([c['id'] for c in remaining['channels']],['local'])
         self.assertEqual(len(remaining['groups'][0]['entries']),1)
         self.assertNotEqual(both['snapshot_id'],remaining['snapshot_id'])
+
+    def test_muse_membership_never_inherits_a_shared_provider_group(self):
+        channels = []
+        for channel_id in ('apimart', 'muse', 'other'):
+            model = dict(channel(channel_id)['models'][0], id='shared', model_id='same-model',
+                         display_name='Same title', identity_review='approved')
+            channels.append({'id': channel_id, 'models': [model]})
+
+        groups, conflicts = group_entries(channels)
+        self.assertEqual(conflicts, [])
+        self.assertEqual([[e['channel_id'] for e in g['entries']] for g in groups],
+                         [['apimart', 'other'], ['muse']])
+        self.assertEqual(len({g['id'] for g in groups}), 2)
+        channels[1]['models'][0]['display_name'] = 'Member variant'
+        self.assertEqual(group_entries(channels), (groups, []))
+        self.assertEqual(group_entries(channels[::2]), (groups[:1], []))
 
     def test_pending_identity_never_merges(self):
         data = self.load([self.write(channel('local')),self.write(channel('higgsfield'))])

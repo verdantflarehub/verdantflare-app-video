@@ -24,6 +24,41 @@ class ChannelCatalogTests(unittest.TestCase):
             google=SimpleNamespace(channel_url='', channel_token=''),
             higgsfield=SimpleNamespace(url='', token=''))
 
+    def test_muse_historical_registration_is_read_only(self):
+        snapshot = {'channels': [{'id': 'muse', 'display_name': 'Muse', 'models': [
+            {'id': 'old', 'display_name': 'Old', 'execution_status': 'enabled'},
+            {'id': 'off', 'display_name': 'Off', 'execution_status': 'disabled'}]}]}
+        for installed in ({}, {'muse': ('https://muse.invalid', 't'*32)}):
+            with patch('app.channel_catalog.connections', return_value=installed), patch(
+                    'app.channel_registry.ChannelRegistry.snapshot', return_value={}), patch(
+                    'app.channel_catalog.read_directory', return_value={'state': 'unavailable'}):
+                value = project(self.executor(snapshot))
+            states = ['unavailable'] * 2 if installed else ['catalog_only', 'disabled']
+            for model, state in zip(value['channels'][0]['models'], states, strict=True):
+                entry = value['execution']['muse'][model['id']]
+                self.assertFalse(entry['can_submit'])
+                self.assertEqual(entry['state'], state)
+                self.assertEqual(model['execution_status'], state)
+
+    def test_muse_dynamic_registration_does_not_enable_website_execution(self):
+        directory = self.directory('muse', 'Muse Video')
+        directory['channel_name'] = 'Muse'
+        cap = directory['capabilities'][0]
+        cap.update(model_id='muse-video-2', execution_state='enabled')
+        registration = {'muse': dict(execution_url='https://muse.invalid', dynamic=True, lease_valid=True,
+                                    capabilities=[dict(cap)])}
+        with patch('app.channel_catalog.connections', return_value={}), patch(
+                'app.channel_catalog.read_directory', return_value=directory), patch(
+                'app.channel_catalog.get_channel_token', return_value='t'*32), patch(
+                'app.channel_registry.ChannelRegistry.snapshot', return_value=registration):
+            value = project(self.executor())
+        entry = value['execution']['muse']['video.actual']
+        self.assertFalse(entry['can_submit'])
+        self.assertEqual(entry['state'], 'catalog_only')
+        self.assertEqual(value['channels'][0]['models'][0]['execution_status'], 'catalog_only')
+        self.assertEqual(value['catalog_notices'], [])
+        self.assertEqual(cap['execution_state'], 'enabled')
+
     def test_new_channel_comes_from_response_without_reviewed_static_entry(self):
         def read(channel, *_):
             return self.directory(channel) if channel == 'grok' else {

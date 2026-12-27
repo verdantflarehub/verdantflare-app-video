@@ -101,10 +101,16 @@ def project_channel(data):
 
 def group_entries(channels):
     candidates = {}
+    groups, conflicts = [], []
     for channel in channels:
         for model in channel["models"]:
+            # Personal membership has its own execution state and cost source,
+            # even when a supplier publishes the same approved model identity.
+            if channel["id"] == "muse":
+                groups.append({"id": f"entry:muse:{model['id']}",
+                               "entries": [{"channel_id": "muse", "entry_id": model["id"]}]})
+                continue
             candidates.setdefault(model["model_id"], []).append((channel["id"], model))
-    groups, conflicts = [], []
     for model_id, entries in candidates.items():
         approved = [(c, m) for c, m in entries if m["identity_review"] == "approved"]
         signatures = {(m["display_name"], m["entry_kind"], m["business_type"]) for _, m in approved}
