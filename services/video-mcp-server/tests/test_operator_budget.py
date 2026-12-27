@@ -91,4 +91,7 @@ def test_route_provenance_includes_postprocessing():
         executor.processing["interpolate"].url = "https://outside.invalid"
         assert query("video.create", **args)["status"] == "unknown"
         assert query("video.create", **dict(args, postprocess={"other": {}}))["error"]["code"] == "invalid_argument"
+        for external in ("google", "muse"):
+            assert query("video.create", **dict(args, route=external))["error"]["code"] == "invalid_argument"
+        executor.google.budget.assert_not_called()
         executor.generate.assert_not_called()

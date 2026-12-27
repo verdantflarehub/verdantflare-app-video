@@ -406,6 +406,9 @@ def _estimate(executor, authorize, tool, args, schema):
         route = "muse"
     route = route or executor.runtime_route
     personal = route == "muse"
+    # Only H3 can include a delivery pipeline in the generation request.
+    if args.get("postprocess") is not None and route not in {"h3", "local", "h3-fasth3", "h3-singularity"}:
+        return invalid("postprocess")
     if not personal and route not in UNITS and route not in {"local", "comfyui", "h3", "h3-fasth3", "h3-vdn",
                                           "h3-sol", "h3-singularity"}:
         return invalid("route")
