@@ -161,7 +161,7 @@ func TestBudgetFieldsNeverEnterVideoQueue(t *testing.T) {
 	for _, pr := range append(profiles.All(), profiles.TelaProfile("")) {
 		stopped := true
 		s, j := newServer(pr, nil, &stopped)
-		for _, key := range []string{"budget_limit", "budget_unit", "budget_per_call", "price_ceiling", "total_budget", "points", "platform_points", "budget", "quote_id", "approval", "approved", "budget_approved"} {
+		for _, key := range []string{"budget_limit", "budget_unit", "budget_per_call", "price_ceiling", "total_budget", "points", "platform_points", "budget", "quote_id", "approval", "approved", "approval_id", "budget_approved"} {
 			args := map[string]any{key: nil}
 			nested, _ := json.Marshal(map[string]any{"tool": pr.Tools[0].Name, "arguments": args})
 			outer, _ := json.Marshal(args)
