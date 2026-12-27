@@ -5,7 +5,12 @@ from .imports import UUID7
 
 
 _PRIVATE = frozenset("""
-    content contentref sourcecontentref cref contentpath base64 datab64 bytes data chunks chunk
+    content contentref sourcecontentref cref contentpath base64 datab64 bytes data blob chunks chunk
+    returnfile includefile returnmedia includemedia
+    inputstream outputstream filestream bytestream mediastream audiostream videostream imagestream
+    chunkdata uploadchunk downloadchunk chunkbytes chunkb64
+    audiobytes videobytes imagebytes filebytes mediabytes rawbytes contentbytes
+    audiob64 videob64 imageb64 fileb64 mediab64 rawb64 contentb64
     chunkindex chunksize chunkoffset chunkcount uploadid importid original returnoriginal includeoriginal
     file filename url uri path dataurl sourceurl downloadurl uploadurl audiourl videourl imageurl
     downloadpath filepath localpath storeid fixedsourceid fixedaudioid fixedmotioninputs fixedswapinputs
@@ -13,7 +18,11 @@ _PRIVATE = frozenset("""
 """.split())
 _TEXT = {"prompt", "negative_prompt", "text", "title", "caption", "description"}
 _SHOTS = {"video.shot_preview", "video.shot_generate"}
-_INLINE = re.compile(r"data:[^,\s]*;\s*base64\s*,", re.I)
+_INLINE = re.compile(
+    r"data:\s*(?:(?:(?:audio|image|video)/[^,;\s]+|application/octet-stream)"
+    r"\s*(?:;[^,]*)?|[^,\s]*;\s*base64\s*),",
+    re.I,
+)
 _LOCATION = re.compile(r"(?:https?|file|ftp|blob)://", re.I)
 
 
