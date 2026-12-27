@@ -20,6 +20,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 from PIL import Image, ImageOps
 
+from .budget_catalog import supports_quote
 from ..generation_orders import matches_native
 from ..native_orders import finish_download, has_download, transfer
 from ..tasks import TaskConflict
@@ -179,12 +180,11 @@ class GrokVideoAdapter:
 
         catalog = read(dict(action="list", operation="video.generate"))
         rows = catalog.get("models") if isinstance(catalog, dict) else None
-        if (not isinstance(rows, list) or catalog.get("source") != "grok" or not any(
-                isinstance(row, dict) and row.get("model_id") == request["model"]
-                and row.get("operation") == "video.generate" and row.get("unit") == "USD" for row in rows)):
-            return {}
         spec = {key: request[key] for key in ("duration_seconds", "resolution", "aspect_ratio", "mode",
                                               "reference_count") if request[key] is not None}
+        if (not supports_quote(rows, request["model"], "video.generate", "USD", spec)
+                or catalog.get("source") != "grok"):
+            return {}
         return read(dict(action="quote", operation="video.generate", model_id=request["model"], count=1, spec=spec))
 
     def preflight(self, request, channel_account_id=None):

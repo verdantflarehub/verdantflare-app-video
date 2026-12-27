@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .budget_catalog import supports_quote
 from ..execution_fields import reject_pending, submitted
 from ..channel_errors import ChannelError, channel_error
 from ..tasks import TaskConflict
@@ -238,19 +239,13 @@ class GoogleFlowAdapter(MembershipAccess):
         if not catalog or not isinstance(catalog.get("models"), list):
             return None
         model = request["model"]
-        rows = [row for row in catalog["models"] if isinstance(row, dict)
-                and row.get("model_id") == model and row.get("operation") == operation]
-        if len(rows) != 1 or rows[0].get("unit") != "credits":
-            return None
         spec = dict(duration_seconds=request["duration_seconds"], aspect_ratio=request["aspect_ratio"],
                     reference_count=len(request["references"]["images"]),
                     video_count=len(request["references"]["videos"]))
         if request.get("upscale"):
             spec["upscale"] = request["upscale"]
-        for key, value in spec.items():
-            options = rows[0].get(key)
-            if not isinstance(options, list) or not any(type(x) is type(value) and x == value for x in options):
-                return None
+        if not supports_quote(catalog["models"], model, operation, "credits", spec):
+            return None
         reply = read("quote", model_id=model, count=1, spec=spec)
         if not reply or reply.get("status") not in ("estimated", "unknown") or "items" in reply:
             return None

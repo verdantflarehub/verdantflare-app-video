@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .budget_catalog import supports_quote
+
 PIX = "pixverse-v7"
 MUSE = "muse-video-2-ext"
 MODELS = (PIX, MUSE)
@@ -111,9 +113,8 @@ class APIMartAdapter:
 
         catalog = read(dict(action="list", operation="video.generate"))
         rows = catalog.get("models") if isinstance(catalog, dict) else None
-        if (not isinstance(rows, list) or catalog.get("source") != "apimart" or not any(
-                isinstance(row, dict) and row.get("model_id") == model and row.get("unit") == "USD"
-                and row.get("operation") == "video.generate" for row in rows)):
+        if (not supports_quote(rows, model, "video.generate", "USD", spec)
+                or catalog.get("source") != "apimart"):
             return None
         return read(dict(action="quote", operation="video.generate", model_id=model, count=1, spec=spec))
 

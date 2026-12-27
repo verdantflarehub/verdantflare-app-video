@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .budget_catalog import supports_quote
 from ..artifacts import ArtifactNotFound
 from ..channel_errors import ChannelError
 from ..channel_registry import ChannelRegistry, RegistryUnavailable
@@ -331,10 +332,7 @@ class JimengAdapter:
             return data if isinstance(data, dict) and data.get("source") == "jimeng" else None
 
         rows = (read("list") or {}).get("models")
-        if not isinstance(rows, list) or not any(
-                isinstance(row, dict) and row.get("model_id") == model and row.get("operation") == operation
-                and row.get("unit") == "credits" and all(isinstance(row.get(k), list) and v in row[k]
-                                                        for k, v in spec.items()) for row in rows):
+        if not supports_quote(rows, model, operation, "credits", spec):
             return None
         value = read("quote", model_id=model, count=1, spec=spec)
         if (value and value.get("model_id") == model and value.get("operation") == operation

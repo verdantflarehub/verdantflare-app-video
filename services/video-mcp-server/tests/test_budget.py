@@ -74,8 +74,12 @@ def test_apimart_quote_uses_only_rate_inputs():
     def read():
         data = executor.client.post.call_args.kwargs["json"]
         if data["action"] == "list":
-            return dict(source="apimart", models=[dict(model_id=m, operation="video.generate", unit="USD")
-                                                  for m in (PIX, MUSE)])
+            return dict(source="apimart", models=[dict(
+                model_id=m, operation="video.generate", unit="USD", duration_seconds=[5],
+                resolution=["720p"], generation_type=["text_to_video", "reference"],
+                audio=[False, True], extend=[False], image_count=[0, 1], video_count=[0],
+                audio_count=[0], document_count=[0])
+                for m in (PIX, MUSE)])
         return dict(source="apimart", model_id=data["model_id"], operation="video.generate", count=1,
                     unit="USD", status="estimated", reason=None, amount="0.25")
     reply.json.side_effect = read
@@ -141,16 +145,32 @@ def test_shared_channel_rates():
         price = dict(unit="USD", source="google", model_id=DEFAULT_MODEL, operation="video.generate",
                      count=1, status="partial", amount=None, reason="input_and_text_usage_unknown",
                      items=[dict(unit="USD", amount="0.051")])
+        row = dict(model_id=DEFAULT_MODEL, operation="video.generate", unit="USD",
+                   resolution=["720p"], duration_seconds=[5], mode=["text_to_video", "image_to_video"],
+                   reference_count=[0, 1], aspect_ratio=["16:9"])
+        catalog = dict(source="google", models=[row])
         executor.client.post.return_value.json.side_effect = lambda: (
-            dict(source="google", models=[dict(model_id=DEFAULT_MODEL, operation="video.generate", unit="USD")])
+            catalog
             if executor.client.post.call_args.kwargs["json"]["action"] == "list" else price)
         result = query("video.create", route="google", **args)
         assert result["status"] == "partial"
         assert [item["amount"] for item in result["items"]] == ["0.051", None]
         assert executor.client.post.call_args.args[0].endswith("/v1/budget")
         assert "secret" not in str(executor.client.post.call_args)
+        precise = "0.01234567890123456789012345678900"
+        price["items"][0]["amount"] = precise
+        assert query("video.create", route="google", **args)["items"][0]["amount"] == precise
         price.pop("items")
-        price.update(status="unknown", reason="price_table_expired")
+        tiny = "0." + "0" * 34 + "1"
+        price.update(status="estimated", reason=None, amount=tiny)
+        assert query("video.create", route="google", **args)["items"][0]["amount"] == tiny
+        for rows in ([row, row], [dict(row, duration_seconds=[6])], [dict(row, reference_count=[False])]):
+            catalog["models"] = rows
+            before = executor.client.post.call_count
+            assert query("video.create", route="google", **args)["status"] == "unknown"
+            assert executor.client.post.call_count == before + 1
+        catalog["models"] = [row]
+        price.update(status="unknown", reason="price_table_expired", amount=None)
         result = query("video.create", route="google", **args)
         assert result["status"] == "unknown" and result["reason"] == "price_table_expired"
         assert result["items"][0]["amount"] is None
@@ -358,7 +378,8 @@ def test_grok_first_frame_quote_omits_media():
     assert adapter.budget(spec) == {}
     assert adapter.executor.client.post.call_count == 1
     reply.return_value = dict(source="grok", models=[dict(model_id=adapter.model,
-                              operation="video.generate", unit="USD")])
+                              operation="video.generate", unit="USD", duration_seconds=[5], mode=["image_to_video"],
+                              resolution=["720p"], reference_count=[1])])
     adapter.budget(spec)
     assert adapter.executor.client.post.call_args.kwargs["json"] == dict(
         action="quote", operation="video.generate", count=1, model_id=adapter.model,

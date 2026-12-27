@@ -16,6 +16,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 from PIL import Image, ImageOps
 
+from .budget_catalog import supports_quote
 from ..generation_orders import matches_native
 from ..native_orders import finish_download, has_download, transfer
 from ..artifacts import ArtifactNotFound
@@ -218,9 +219,8 @@ class GoogleVideoAdapter:
 
         catalog = read(dict(action="list", operation="video.generate"))
         rows = catalog.get("models") if isinstance(catalog, dict) else None
-        if (not isinstance(rows, list) or catalog.get("source") != "google" or not any(
-                isinstance(row, dict) and row.get("model_id") == model and row.get("unit") == "USD"
-                and row.get("operation") == "video.generate" for row in rows)):
+        if (not supports_quote(rows, model, "video.generate", "USD", spec)
+                or catalog.get("source") != "google"):
             return None
         return read(dict(action="quote", operation="video.generate", model_id=model, count=1, spec=spec))
 

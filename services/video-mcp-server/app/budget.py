@@ -1,6 +1,5 @@
 """Price queries must never call a task or upload handler."""
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
 import math
 import os
 import re
@@ -34,14 +33,9 @@ def invalid(key):
 
 
 def decimal_amount(value):
-    if not isinstance(value, (int, float, str)) or isinstance(value, bool):
-        return None
-    try:
-        number = Decimal(str(value))
-        if number.is_finite() and number >= 0 and abs(number.as_tuple().exponent) <= 32:
-            return format(abs(number), "f")
-    except InvalidOperation:
-        pass
+    # Amounts are native decimal strings. Arithmetic would round long quotes.
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", value):
+        return value
     return None
 
 
@@ -472,22 +466,20 @@ def _estimate(executor, authorize, tool, args, schema):
                     reason = quote["reason"]
                     if quote["amount"] is not None or not isinstance(reason, str) or not re.fullmatch("[a-z][a-z0-9_]*", reason):
                         return result
+                    if quote["status"] == "unknown" and "items" in quote:
+                        return result
                     if quote["status"] == "partial":
                         parts = quote.get("items")
                         if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict):
                             return result
-                        raw = parts[0].get("amount")
-                        if not isinstance(raw, str) or not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", raw):
-                            return result
-                        subtotal = decimal_amount(raw)
+                        subtotal = decimal_amount(parts[0].get("amount"))
                         if subtotal is None or parts[0].get("unit") != "USD":
                             return result
                         result["items"].insert(0, dict(source=route, unit="USD", amount=subtotal))
                         result["status"] = "partial"
                     result["reason"] = reason
                     return result
-                if (quote.get("status") != "estimated" or quote["reason"] is not None or "items" in quote
-                        or not isinstance(quote["amount"], str) or not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", quote["amount"])):
+                if quote.get("status") != "estimated" or quote["reason"] is not None or "items" in quote:
                     return result
             reason = quote.get("reason_code") or quote.get("reason")
             if reason in ("price_table_expired", "price_unknown", "rate_unknown", "pricing_review_required",

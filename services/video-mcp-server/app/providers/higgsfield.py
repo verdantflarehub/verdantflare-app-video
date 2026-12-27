@@ -14,6 +14,7 @@ import uuid
 
 import httpx
 
+from .budget_catalog import supports_quote
 from .membership import MembershipAccess
 from ..tasks import TaskConflict
 from ..media_validation import validate_reference_media
@@ -294,10 +295,7 @@ class HiggsfieldAdapter(MembershipAccess):
             return data if isinstance(data, dict) and data.get("source") == "higgsfield" else None
 
         rows = (read("list") or {}).get("models")
-        if not isinstance(rows, list) or not any(
-                isinstance(row, dict) and row.get("model_id") == model and row.get("operation") == "video.generate"
-                and row.get("unit") == "credits" and all(isinstance(row.get(k), list) and
-                any(type(x) is type(v) and x == v for x in row[k]) for k, v in spec.items()) for row in rows):
+        if not supports_quote(rows, model, "video.generate", "credits", spec):
             return None
         value = read("quote", model_id=model, count=1, spec=spec)
         if (not value or value.get("model_id") != model or value.get("operation") != "video.generate"

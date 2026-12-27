@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 from PIL import Image
 
+from .budget_catalog import supports_quote
 from ..artifacts import MAX_ARTIFACT_BYTES, ArtifactError, ArtifactNotFound
 from ..generation_orders import matches_native
 from ..native_orders import finish_download, has_download, staged_path, transfer
@@ -346,10 +347,7 @@ class FalAdapter:
             return value if isinstance(value, dict) and value.get("source") == "fal" else None
 
         rows = (read("list") or {}).get("models")
-        if not isinstance(rows, list) or not any(
-                isinstance(row, dict) and row.get("model_id") == provider and row.get("operation") == operation
-                and row.get("unit") == "USD" and all(isinstance(row.get(k), list) and v in row[k]
-                                                    for k, v in spec.items()) for row in rows):
+        if not supports_quote(rows, provider, operation, "USD", spec):
             return None
         value = read("quote", model_id=provider, count=1, spec=spec)
         if (not value or value.get("model_id") != provider or value.get("operation") != operation
