@@ -58,7 +58,7 @@ class MemberDashboard:
             raise ValueError("invalid_reference")
         return receipt
 
-    def normalize(self, body):
+    def normalize(self, body, *, metadata_only=False):
         inputs = Submission.model_validate(body)
         if inputs.route != 'higgsfield' or not inputs.model:
             raise ValueError('higgsfield_model_required')
@@ -67,24 +67,21 @@ class MemberDashboard:
         # This rejected supplier combination remains unavailable in the webpage.
         if inputs.model == 'grok_video_v15_lite' and inputs.references.images:
             raise MemberError('image_to_video_not_verified')
-        inputs = Submission.model_validate(bind_dashboard_references(self.executor, inputs.model_dump()))
+        if not metadata_only:
+            inputs = Submission.model_validate(bind_dashboard_references(self.executor, inputs.model_dump()))
         values = inputs.model_dump(exclude={'title', 'idempotency_key', 'route', 'quality_profile', 'postprocess', 'channel_account_id', 'workflow_params'})
-        request, digest = self.adapter.normalize(**values)
+        request, digest = (self.adapter.budget_spec if metadata_only else self.adapter.normalize)(**values)
         return inputs, request, digest
 
     def preflight(self, body):
         # Authorize before resolving any referenced content.
         self.identity(body.get('project_id'), body.get('idempotency_key'))
         self.executor.require_channel('higgsfield', Submission.model_validate(body).model)
-        inputs, request, digest = self.normalize(body)
+        inputs, request, digest = self.normalize(body, metadata_only=True)
         if not self.adapter.enabled or not self.adapter.configured():
             raise MemberError('higgsfield_not_configured')
         quote = self.adapter.quote(request)
-        if type(quote.get('can_submit')) is not bool or not quote.get('expires_at'):
-            raise MemberError('quote_admission_unavailable', 503)
-        value = {'input_digest': digest, 'quoted_credits': quote['credits'],
-                 **{k:quote[k] for k in ('can_submit','blocked_reason','observed_at','expires_at')}}
-        return value
+        return dict(input_digest=digest, quoted_credits=quote["amount"] if quote else None)
 
     def create(self, body):
         self.identity(body.get('project_id'), body.get('idempotency_key'))

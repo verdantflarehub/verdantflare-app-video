@@ -47,7 +47,7 @@ def decimal_amount(value):
 
 def price(executor, actor, route, args, basis):
     # Some provider preflights stage reference files. Do not enter those paths.
-    if (basis["reference_count"] and route not in {"google", "google-flow", "fal", "jimeng", "grok", "apimart"}) or args.get("image_guides") or args.get("postprocess"):
+    if (basis["reference_count"] and route not in {"google", "google-flow", "fal", "jimeng", "grok", "apimart", "higgsfield"}) or args.get("image_guides") or args.get("postprocess"):
         return None
     params = {k: args.get(k) for k in ("project_id", "prompt", "model", "aspect_ratio", "resolution",
                                       "mode", "quality_profile")}
@@ -70,7 +70,8 @@ def price(executor, actor, route, args, basis):
         params.update(upscale=args.get("upscale"), references=args.get("references") or {})
         request = adapter.budget_spec(**params)
     else:
-        request, _ = adapter.normalize(**params)
+        params["references"] = args.get("references") or {}
+        request, _ = adapter.budget_spec(**params)
     for key in ("model", "aspect_ratio", "resolution", "mode"):
         if request.get(key):
             basis[key] = request[key]
@@ -82,10 +83,10 @@ def price(executor, actor, route, args, basis):
                                                       json=adapter.payload(request), timeout=3))
         return result.get("credits")
     if route == "higgsfield":
-        if not adapter.enabled or not adapter.configured() or request.get("sources"):
+        if not adapter.enabled or not adapter.configured():
             return None
         adapter.authorize_member(actor)
-        return adapter.quote(dict(request, prompt="budget")).get("credits")
+        return adapter.quote(request)
     return adapter.budget(request)
 
 
@@ -452,7 +453,7 @@ def _estimate(executor, authorize, tool, args, schema):
             workflow, quote = executor.comfyui.quote(args)
             return workflow_quote(result, workflow, quote)
         quote = price(executor, actor, route, args, basis)
-        if route in {"google", "grok", "fal", "jimeng", "apimart"}:
+        if route in {"google", "grok", "fal", "jimeng", "apimart", "higgsfield"}:
             if not isinstance(quote, dict) or quote.get("unit") != UNITS[route]:
                 return result
             if route in {"google", "grok", "apimart"}:

@@ -52,9 +52,9 @@ class HiggsfieldTest(unittest.TestCase):
                 'credits':12, 'can_submit': True, 'blocked_reason':None, 'expires_at':'test-expiry'}) as quote:
             preview = server.video_preflight(project_id=PROJECT, route="higgsfield", model="seedance_2_5_draft",
                 prompt="dance", duration_seconds=4, references=refs).structured_content
-            self.assertEqual(preview["quoted_credits"], 12)
-            self.assertEqual(quote.call_args.args[0]["mode"], "reference_to_video")
-            self.assertEqual(len(quote.call_args.args[0]["sources"]), 2)
+            self.assertNotIn("quoted_credits", preview)
+            self.assertEqual(preview["resolved_output"]["mode"], "reference_to_video")
+            quote.assert_not_called()
         for changes in ({"mode": "image_to_video"}, {"resolution": "720p"}):
             with self.assertRaises(ValueError):
                 self.create(model="seedance_2_5_draft", duration_seconds=4, references=refs, **changes)
@@ -730,17 +730,23 @@ class HiggsfieldTest(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(req.content).hexdigest(), info["sha256"])
                 received.append(info)
                 return httpx.Response(200, json={"status": "committed", **info})
-            if req.url.path == "/v1/cost":
+            if req.url.path == "/v1/budget":
                 body = json.loads(req.content)
-                self.assertEqual(body["references"], received)
-                self.assertEqual((body["model"], body["duration_seconds"], body["resolution"], body["aspect_ratio"]),
-                                 (model, duration, resolution, "9:16"))
-                return httpx.Response(200, json={"credits": 0})
+                row = dict(model_id=model, operation="video.generate", unit="credits")
+                spec = dict(mode="reference_to_video", duration_seconds=duration, resolution=resolution,
+                    aspect_ratio="9:16", first_frame=False, last_frame=False, image_count=2, video_count=1, audio_count=0)
+                if body["action"] == "list":
+                    return httpx.Response(200, json=dict(source="higgsfield", models=[row | {k:[v] for k,v in spec.items()}]))
+                self.assertEqual(body["spec"], spec)
+                return httpx.Response(200, json=dict(row, source="higgsfield", count=1, status="unknown",
+                                                    amount=None, reason="rate_unknown"))
             return self.respond(req)
         self.executor.higgsfield.client = httpx.Client(transport=httpx.MockTransport(respond))
         record = self.create(model=model, duration_seconds=duration, aspect_ratio="9:16", resolution=resolution, references=refs)
         self.assertEqual(record.request["mode"], "reference_to_video")
-        self.assertEqual(self.executor.higgsfield.cost(record.request), 0)
+        self.assertEqual(self.executor.higgsfield.quote(record.request)["reason"], "rate_unknown")
+        self.assertEqual(received, [])
+        self.executor.higgsfield.generation_payload(record.request)
         self.assertEqual(probe.call_args.kwargs["video_limit"], {"happy_wan": 45, "magi_2": 30}.get(model, 15))
         self.assertEqual([r["kind"] for r in received], ["image", "image", "video"])
         self.assertEqual(record.runtime_stage, "prepared")

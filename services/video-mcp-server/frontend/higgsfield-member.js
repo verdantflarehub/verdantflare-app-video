@@ -162,9 +162,10 @@
       if (busy || pending) return; busy=true; updateQuoteButton();
       const revision=inputRevision;
       try { const value = await request('preflight', body()); if (epoch!==generation || revision!==inputRevision) return; clearTimeout(quoteTimer);
-        $('price').textContent=value.quoted_credits ?? '未知'; $('quote-state').textContent=value.can_submit?'当前允许生成 · '+new Date(value.expires_at).toLocaleTimeString()+' 前有效':errors[value.blocked_reason]||'当前不可生成';
-        message(value.can_submit?'报价已更新。':'当前请求不可提交。',!value.can_submit);
-        quoteTimer=setTimeout(()=>{invalidate(); message('报价已过期，可重新查询。');},Math.max(0,Date.parse(value.expires_at)-Date.now()));
+        $('price').textContent=value.quoted_credits ?? '未知';
+        $('quote-state').textContent=value.quoted_credits == null ? '渠道暂未提供价格。' : '预计消耗 Higgsfield 积分。';
+        message('报价已更新。');
+        quoteTimer=setTimeout(()=>{invalidate(); message('报价已过期，可重新查询。');},60000);
       } catch(e){message(e.message,true);} finally {busy=false;updateQuoteButton();}
     };
     $('submit').onclick = async () => {

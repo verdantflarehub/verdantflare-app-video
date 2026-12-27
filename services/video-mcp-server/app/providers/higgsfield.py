@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 import hashlib
 import json
 import os
+import re
 import ssl
 import time
 from urllib.parse import urlsplit
@@ -93,6 +94,21 @@ class HiggsfieldAdapter(MembershipAccess):
 
     def normalize(self, *, project_id, model, prompt, duration_seconds, aspect_ratio, references,
                   mode=None, resolution=None, quality_profile=None):
+        return self._normalize(project_id=project_id, model=model, prompt=prompt, duration_seconds=duration_seconds,
+            aspect_ratio=aspect_ratio, references=references, mode=mode, resolution=resolution,
+            quality_profile=quality_profile, metadata_only=False)
+
+    def budget_spec(self, **params):
+        from ..imports import UUID7
+        for items in params["references"].values():
+            for ref in items:
+                fixed = ref.get("artifact_id") if isinstance(ref, dict) else None
+                if not isinstance(fixed, str) or not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:]):
+                    raise ValueError("invalid_reference")
+        return self._normalize(**params, metadata_only=True)
+
+    def _normalize(self, *, project_id, model, prompt, duration_seconds, aspect_ratio, references,
+                   metadata_only, mode=None, resolution=None, quality_profile=None):
         model = model or "seedance_2_5"
         if model not in MODELS or quality_profile is not None:
             raise ValueError("unsupported_higgsfield_model_or_parameter")
@@ -133,9 +149,11 @@ class HiggsfieldAdapter(MembershipAccess):
                 by_purpose[ref["purpose"]] = ref
             if "first_frame" not in by_purpose:
                 raise ValueError("first_frame_reference_required")
-            _, source = self.executor.grok.source(project_id, by_purpose["first_frame"]["artifact_id"])
+            if not metadata_only:
+                _, source = self.executor.grok.source(project_id, by_purpose["first_frame"]["artifact_id"])
             if "last_frame" in by_purpose:
-                _, end_source = self.executor.grok.source(project_id, by_purpose["last_frame"]["artifact_id"])
+                if not metadata_only:
+                    _, end_source = self.executor.grok.source(project_id, by_purpose["last_frame"]["artifact_id"])
                 resolved_mode = "first_last_frame_to_video"
             else:
                 resolved_mode = "image_to_video"
@@ -148,6 +166,8 @@ class HiggsfieldAdapter(MembershipAccess):
                                 not isinstance(ref["purpose"], str) or not 0 < len(ref["purpose"]) <= 256 or
                                 ref["purpose"] in {"first_frame", "last_frame"}):
                             raise ValueError("invalid_reference")
+                        if metadata_only:
+                            continue
                         path, info = self.reference_source(project_id, ref["artifact_id"], kind)
                         if kind == "video":
                             validate_reference_media(path, "video/mp4", video_limit=high, probe_only=True)
@@ -249,20 +269,47 @@ class HiggsfieldAdapter(MembershipAccess):
             generation["references"] = references
         return generation
 
-    def cost(self, request):
-        return self.quote(request)["credits"]
-
     def quote(self, request):
-        response = self.client.post(self.url + "/v1/cost", headers=self.headers(), json=self.generation_payload(request))
-        check_response(response, "higgsfield", accepted=False)
-        data = response.json()
-        value = data.get("credits")
-        if "credits" in data and value is None:
-            return data
-        import math
-        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-            raise ValueError("invalid_cost")
-        return data
+        model = request["model"]
+        mode = request["mode"]
+        spec = {k: request[k] for k in ("mode", "resolution", "aspect_ratio", "duration_seconds")}
+        spec.update(first_frame=mode in ("image_to_video", "first_last_frame_to_video"),
+                    last_frame=mode == "first_last_frame_to_video")
+        if mode == "reference_to_video":
+            spec.update({k + "_count": len(request["references"].get(k + "s", []))
+                         for k in ("image", "video", "audio")})
+        headers = self.headers() | {"X-VF-Organization-Id": self.organization}
+
+        def read(action, **fields):
+            response = self.client.post(self.url + "/v1/budget", headers=headers, timeout=4,
+                follow_redirects=False, json=dict(action=action, operation="video.generate", **fields))
+            if response.status_code in (401, 403):
+                check_response(response, "higgsfield", accepted=False)
+            if response.status_code != 200:
+                return None
+            try:
+                data = response.json()
+            except ValueError:
+                return None
+            return data if isinstance(data, dict) and data.get("source") == "higgsfield" else None
+
+        rows = (read("list") or {}).get("models")
+        if not isinstance(rows, list) or not any(
+                isinstance(row, dict) and row.get("model_id") == model and row.get("operation") == "video.generate"
+                and row.get("unit") == "credits" and all(isinstance(row.get(k), list) and
+                any(type(x) is type(v) and x == v for x in row[k]) for k, v in spec.items()) for row in rows):
+            return None
+        value = read("quote", model_id=model, count=1, spec=spec)
+        if (not value or value.get("model_id") != model or value.get("operation") != "video.generate"
+                or type(value.get("count")) is not int or value["count"] != 1 or value.get("unit") != "credits"
+                or "reason" not in value or "amount" not in value or "items" in value):
+            return None
+        if value.get("status") == "unknown" and value["amount"] is None and value["reason"] == "rate_unknown":
+            return dict(unit="credits", amount=None, reason="rate_unknown")
+        if (value.get("status") == "estimated" and value["reason"] is None and isinstance(value["amount"], str)
+                and re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", value["amount"])):
+            return dict(unit="credits", amount=value["amount"])
+        return None
 
     def payload(self, record):
         if record.request.get("price_ceiling") is not None:

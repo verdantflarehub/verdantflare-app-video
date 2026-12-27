@@ -30,10 +30,15 @@ class MemberDashboardTest(unittest.TestCase):
         fixture.HiggsfieldTest.tearDown(self)
 
     def respond(self, request):
-        if request.url.path == '/v1/cost':
-            now = datetime.now(UTC)
-            return httpx.Response(200,json={'credits':self.price,'can_submit':True,'blocked_reason':None,
-                'observed_at':now.isoformat(),'expires_at':(now+timedelta(seconds=60)).isoformat()})
+        if request.url.path == '/v1/budget':
+            import json
+            body = json.loads(request.content)
+            row = dict(model_id="grok_video_v15_lite", operation="video.generate", unit="credits")
+            if body["action"] == "list":
+                return httpx.Response(200, json=dict(source="higgsfield", models=[dict(row, mode=["text_to_video"],
+                    resolution=["480p"], aspect_ratio=["16:9"], duration_seconds=[2], first_frame=[False], last_frame=[False])]))
+            return httpx.Response(200, json=dict(row, source="higgsfield", count=1, status="estimated",
+                                                amount=str(self.price), reason=None))
         return fixture.HiggsfieldTest.respond(self, request)
 
     def post(self, path, body=None):
@@ -95,7 +100,10 @@ class MemberDashboardTest(unittest.TestCase):
         self.assertEqual(self.member.dashboard.records(),[])
 
     def test_quote_creates_no_task_and_does_not_lock_later_input(self):
-        self.assertEqual(self.post('preflight').status_code,200)
+        result = self.post('preflight')
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()['quoted_credits'], '2')
+        self.assertNotIn('can_submit', result.json())
         self.assertEqual(self.member.dashboard.records(),[])
         self.body['prompt']='different boat'
         response=self.post('tasks')

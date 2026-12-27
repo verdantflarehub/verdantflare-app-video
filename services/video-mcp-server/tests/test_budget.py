@@ -12,8 +12,8 @@ def query(tool, **args):
 
 def test_quote_no_submission_or_upload():
     executor = Mock()
-    executor.higgsfield.normalize.return_value = ({"model": "seedance_2_5"}, "digest")
-    executor.higgsfield.quote.return_value = {"credits": 3}
+    executor.higgsfield.budget_spec.return_value = ({"model": "seedance_2_5"}, "digest")
+    executor.higgsfield.quote.side_effect = [dict(unit="credits", amount="3"), None]
     executor.fal.budget.return_value = {"unit": "USD", "amount": "0.25"}
     executor.apimart.budget.return_value = None
     with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}):
@@ -28,10 +28,40 @@ def test_quote_no_submission_or_upload():
         ref = dict(artifact_id="vfa1_01234567-89ab-7def-8123-456789abcdef", purpose="subject")
         media = query("video.create", route="higgsfield", references={"images": [ref]}, **args)
         assert media["status"] == "unknown"
-        executor.higgsfield.quote.assert_called_once()
+        assert executor.higgsfield.quote.call_count == 2
         executor.generate.assert_not_called()
         executor.tasks.create.assert_not_called()
         executor.client.put.assert_not_called()
+
+
+def test_higgsfield_frame_quote_never_resolves_media():
+    import httpx
+    from app.providers.higgsfield import HiggsfieldAdapter
+    executor = Mock()
+    adapter = executor.higgsfield = HiggsfieldAdapter(executor)
+    adapter.client.close()
+    adapter.client = Mock()
+    adapter.enabled, adapter.binding, adapter.organization = True, "team", "org"
+    adapter.members = frozenset()
+    adapter.url, adapter.token = "https://gateway.invalid", "x" * 32
+    model = "minimax_h3"
+    spec = dict(mode="first_last_frame_to_video", resolution="2K", aspect_ratio="16:9",
+                duration_seconds=5, first_frame=True, last_frame=True)
+    row = dict(model_id=model, operation="video.generate", unit="credits")
+    listing = dict(source="higgsfield", models=[row | {k: [v] for k, v in spec.items()}])
+    receipt = dict(row, source="higgsfield", count=1, amount=None, status="unknown", reason="rate_unknown")
+    adapter.client.post.side_effect = [httpx.Response(200, json=x) for x in (listing, receipt)]
+    refs = dict(images=[dict(artifact_id="vfa1_01234567-89ab-7def-8123-456789abcde" + str(i), purpose=purpose)
+                        for i, purpose in enumerate(("first_frame", "last_frame"))])
+    actor = dict(organization_id="org", user_id="user")
+    with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value=actor):
+        result = query("video.create", route="higgsfield", project_id="p", prompt="secret", model=model,
+                       references=refs, aspect_ratio="16:9", duration_seconds=5)
+    assert result["status"] == "unknown" and result["reason"] == "rate_unknown"
+    assert adapter.client.post.call_args.kwargs["json"] == dict(action="quote", operation="video.generate",
+        spec=spec, count=1, model_id=model)
+    executor.grok.source.assert_not_called()
+    adapter.client.put.assert_not_called()
 
 
 def test_apimart_quote_uses_only_rate_inputs():

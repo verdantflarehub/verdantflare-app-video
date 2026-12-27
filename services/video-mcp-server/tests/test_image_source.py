@@ -485,7 +485,10 @@ class ImageImportTest(unittest.TestCase):
                     data = result.structured_content
                     self.assertRegex(data["input_digest"], "^sha256:[a-f0-9]{64}$")
                     self.assertEqual(data["reference_mapping"]["images"], images)
-                    self.assertEqual(data["pricing"]["amount"] if route == "fal" else data["quoted_credits"], 2)
+                    if route == "higgsfield":
+                        self.assertNotIn("quoted_credits", data)
+                    else:
+                        self.assertEqual(data["pricing"]["amount"] if route == "fal" else data["quoted_credits"], 2)
                     self.assertNotIn("art_", result.content[0].text)
         self.assertEqual(len(reads), 1)
 
