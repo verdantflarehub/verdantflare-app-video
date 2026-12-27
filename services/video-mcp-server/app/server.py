@@ -32,6 +32,7 @@ from .dashboard import (Dashboard, _etag_matches, _record_organization_id, _requ
 from .registry import EtcdRegistry
 from .collection import public_collection
 from .tasks import TaskConflict, TaskNotFound, TaskRecord, TaskStore
+from .media_arguments import private_media_field, valid_arguments
 from .delivery import CALLER, normalize as normalize_postprocess, normalize_regenerate_postprocess, authorize
 from .regenerate import ROUTE_QUALITY_PROFILE, is_valid_h3_frame_bucket, resolve_2k_target_geometry, route_quality_profile
 
@@ -187,7 +188,6 @@ class VideoServer(MCPServer):
             return reply
 
     async def call_tool(self, name, arguments, context=None):
-        from .media_arguments import valid_arguments
         bridge = name.startswith("video.tela.") and (CALLER.get() or {}).get("tela_bridge")
         if not bridge and arguments is not None and not valid_arguments(name, arguments):
             reply = _result(budget.invalid("parameters") if name == "video.budget"
@@ -1407,17 +1407,20 @@ def _public_capabilities(value):
         return value
     public = {k: _public_capabilities(v) for k, v in value.items() if not k.endswith("_url")}
     props = public.get("properties")
+    inline = False
     if isinstance(props, dict):
         # The Google adapter builds this object from an authorized frame.
         # It is not a client input, even when advertised by a channel schema.
-        image = props.get("image")
+        # Inspect the original declaration before recursion removes data.
+        image = value["properties"].get("image")
         fields = image.get("properties") if isinstance(image, dict) else None
         inline = isinstance(fields, dict) and "data" in fields and "mime_type" in fields
-        if inline:
-            del props["image"]
-        if isinstance(public.get("required"), list):
-            public["required"] = [k for k in public["required"]
-                                  if not isinstance(k, str) or not (k.endswith("_url") or inline and k == "image")]
+        public["properties"] = {k: v for k, v in props.items()
+                                if not private_media_field(k) and not (inline and k == "image")}
+    # A composition branch can require fields declared in another branch.
+    if isinstance(public.get("required"), list):
+        public["required"] = [k for k in public["required"]
+                              if not isinstance(k, str) or not (private_media_field(k) or inline and k == "image")]
     return public
 
 

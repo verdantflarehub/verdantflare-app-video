@@ -30,6 +30,12 @@ def _fixed(value):
     return isinstance(value, str) and value.startswith("vfa1_") and UUID7.fullmatch(value[5:]) is not None
 
 
+def private_media_field(key: str) -> bool:
+    key = key.lower()
+    return (key.replace("_", "").replace("-", "") in _PRIVATE
+            or key.endswith(("_url", "_uri", "_path", "base64", "_b64", "_bytes")))
+
+
 def valid_arguments(name, args):
     if not isinstance(args, dict):
         return False
@@ -45,11 +51,11 @@ def valid_arguments(name, args):
                 if not isinstance(key, str):
                     return False
                 key = key.lower()
-                compact = key.replace("_", "").replace("-", "")
-                if compact in _PRIVATE or key.endswith(("_url", "_uri", "_path", "base64", "_b64", "_bytes")):
+                if private_media_field(key):
                     return False
                 if child is None:
                     continue
+                compact = key.replace("_", "").replace("-", "")
                 if shot and key == "bindings":
                     if not isinstance(child, dict) or not all(_fixed(v) for v in child.values()):
                         return False
