@@ -141,6 +141,7 @@ MESSAGES.update({
     "invalid_timeline_conditioning": "Timeline audio conditioning payload is invalid.",
     "first_frame_image_required": "First-frame guidance requires at least one image reference.",
     "first_frame_size_mismatch": "The first-frame image dimensions do not match the resolved output canvas.",
+    "first_frame_canvas_mismatch": "The first-frame image dimensions do not match the resolved output canvas.",
     "stale_or_revoked_fencing_token": "The GPU lease fencing token is stale or revoked for this runtime target.",
     "lease_fence_conflict": "The GPU lease fencing token conflicts with an active task on this runtime target.",
     "consumed_fencing_token": "The GPU lease fencing token has already been consumed on this runtime target.",
