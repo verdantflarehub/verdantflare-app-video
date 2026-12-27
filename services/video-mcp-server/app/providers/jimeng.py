@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .budget_catalog import supports_quote
+from .budget_catalog import budget_response, supports_quote
 from ..artifacts import ArtifactNotFound
 from ..channel_errors import ChannelError
 from ..channel_registry import ChannelRegistry, RegistryUnavailable
@@ -324,13 +324,7 @@ class JimengAdapter:
             if reply.status_code in (401, 403):
                 code = "authorization_required" if reply.status_code == 401 else "forbidden"
                 raise ChannelError(code, source="jimeng", http_status=reply.status_code)
-            if reply.status_code != 200:
-                return None
-            try:
-                data = reply.json()
-            except ValueError:
-                return None
-            return data if isinstance(data, dict) and data.get("source") == "jimeng" else None
+            return budget_response(reply, "jimeng", action)
 
         rows = (read("list") or {}).get("models")
         if not supports_quote(rows, model, operation, "credits", spec):

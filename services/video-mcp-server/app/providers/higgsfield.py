@@ -14,7 +14,7 @@ import uuid
 
 import httpx
 
-from .budget_catalog import supports_quote
+from .budget_catalog import budget_response, supports_quote
 from .membership import MembershipAccess
 from ..tasks import TaskConflict
 from ..media_validation import validate_reference_media
@@ -286,13 +286,7 @@ class HiggsfieldAdapter(MembershipAccess):
                 follow_redirects=False, json=dict(action=action, operation="video.generate", **fields))
             if response.status_code in (401, 403):
                 check_response(response, "higgsfield", accepted=False)
-            if response.status_code != 200:
-                return None
-            try:
-                data = response.json()
-            except ValueError:
-                return None
-            return data if isinstance(data, dict) and data.get("source") == "higgsfield" else None
+            return budget_response(response, "higgsfield", action)
 
         rows = (read("list") or {}).get("models")
         if not supports_quote(rows, model, "video.generate", "credits", spec):

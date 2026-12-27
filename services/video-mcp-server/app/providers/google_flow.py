@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .budget_catalog import supports_quote
+from .budget_catalog import budget_response, supports_quote
 from ..execution_fields import reject_pending, submitted
 from ..channel_errors import ChannelError, channel_error
 from ..tasks import TaskConflict
@@ -228,13 +228,7 @@ class GoogleFlowAdapter(MembershipAccess):
             if response.status_code in (401, 403):
                 code = "authorization_required" if response.status_code == 401 else "forbidden"
                 raise ChannelError(code, source=ROUTE, http_status=response.status_code)
-            if response.status_code != 200:
-                return None
-            try:
-                data = response.json()
-            except ValueError:
-                return None
-            return data if isinstance(data, dict) and data.get("source") == ROUTE else None
+            return budget_response(response, "google-flow", action)
 
         catalog = read("list")
         if not catalog or not isinstance(catalog.get("models"), list):
@@ -247,10 +241,7 @@ class GoogleFlowAdapter(MembershipAccess):
             spec["upscale"] = request["upscale"]
         if not supports_quote(catalog["models"], model, operation, "credits", spec):
             return None
-        reply = read("quote", model_id=model, count=1, spec=spec)
-        if not reply or reply.get("status") not in ("estimated", "unknown") or "items" in reply:
-            return None
-        return reply
+        return read("quote", model_id=model, count=1, spec=spec)
 
     def check(self, request, actor):
         if not self.enabled or not self.configured():

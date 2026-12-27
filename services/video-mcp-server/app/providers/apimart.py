@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..channel_errors import ChannelError
-from .budget_catalog import supports_quote
+from .budget_catalog import budget_response, supports_quote
 
 PIX = "pixverse-v7"
 MUSE = "muse-video-2-ext"
@@ -111,9 +111,7 @@ class APIMartAdapter:
             if reply.status_code in (401, 403):
                 code = "authorization_required" if reply.status_code == 401 else "forbidden"
                 raise ChannelError(code, source="apimart", http_status=reply.status_code)
-            if reply.status_code != 200:
-                return None
-            return reply.json()
+            return budget_response(reply, "apimart", data["action"])
 
         catalog = read(dict(action="list", operation="video.generate"))
         rows = catalog.get("models") if isinstance(catalog, dict) else None

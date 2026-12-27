@@ -20,7 +20,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 from PIL import Image, ImageOps
 
-from .budget_catalog import supports_quote
+from .budget_catalog import budget_response, supports_quote
 from ..generation_orders import matches_native
 from ..native_orders import finish_download, has_download, transfer
 from ..tasks import TaskConflict
@@ -174,9 +174,9 @@ class GrokVideoAdapter:
             response = self.executor.client.post(self.channel_url + "/v1/budget",
                 headers={"Authorization": "Bearer " + self.channel_token,
                          "X-Organization-Id": actor["organization_id"], "X-Caller-Id": "video-mcp"},
-                json=data, timeout=3)
+                json=data, timeout=3, follow_redirects=False)
             check_response(response, "grok", accepted=False)
-            return response.json()
+            return budget_response(response, "grok", data["action"])
 
         catalog = read(dict(action="list", operation="video.generate"))
         rows = catalog.get("models") if isinstance(catalog, dict) else None

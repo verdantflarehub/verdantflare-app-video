@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 from PIL import Image
 
-from .budget_catalog import supports_quote
+from .budget_catalog import budget_response, supports_quote
 from ..artifacts import MAX_ARTIFACT_BYTES, ArtifactError, ArtifactNotFound
 from ..generation_orders import matches_native
 from ..native_orders import finish_download, has_download, staged_path, transfer
@@ -340,11 +340,7 @@ class FalAdapter:
             response = self.executor.client.post(self.gateway_url + "/v1/budget", headers=headers,
                 json=dict(action=action, operation=operation, **fields), timeout=3, follow_redirects=False)
             check_response(response, "fal", accepted=False)
-            try:
-                value = response.json()
-            except ValueError:
-                return None
-            return value if isinstance(value, dict) and value.get("source") == "fal" else None
+            return budget_response(response, "fal", action)
 
         rows = (read("list") or {}).get("models")
         if not supports_quote(rows, provider, operation, "USD", spec):

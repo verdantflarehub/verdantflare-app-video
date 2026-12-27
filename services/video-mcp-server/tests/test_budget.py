@@ -130,6 +130,51 @@ def test_free_and_rejections():
         assert query("video.create", project_id="p", prompt="secret") == {"error": {"code": "project_access_denied"}}
 
 
+def test_channel_receipt_failure_is_not_invalid_user_input():
+    import httpx
+    from app.providers.budget_catalog import budget_response
+    from app.providers.google import GoogleVideoAdapter, DEFAULT_MODEL
+    executor = Mock()
+    executor.google = GoogleVideoAdapter(executor)
+    executor.google.channel_url = "https://google.invalid"
+    executor.google.channel_token = "t" * 40
+    executor.google.model = DEFAULT_MODEL
+    executor.google.enabled = True
+    row = dict(model_id=DEFAULT_MODEL, operation="video.generate", unit="USD", resolution=["720p"],
+               duration_seconds=[5], mode=["text_to_video"], reference_count=[0], aspect_ratio=["16:9"])
+    listing = httpx.Response(200, json=dict(source="google", models=[row]))
+    with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}):
+        for before in ([], [listing]):
+            for bad in (httpx.Response(200, content=b"{"), httpx.Response(200, json=[]),
+                        httpx.Response(302, json=dict(source="google", models=[row]))):
+                executor.client.post.reset_mock()
+                executor.client.post.side_effect = [*before, bad]
+                q = query("video.create", route="google", prompt="private", project_id="p")
+                assert q["status"] == "unknown" and q["items"][0]["amount"] is None
+                assert executor.client.post.call_count == len(before) + 1
+                assert executor.client.post.call_args.kwargs["follow_redirects"] is False
+        executor.generate.assert_not_called()
+        price = dict(source="google-flow", operation="video.generate", count=1, model_id="veo-lite",
+                     unit="credits", amount=None, status="partial", reason="rate_unknown",
+                     items=[dict(unit="credits", amount="0.00")])
+        def read():
+            return budget_response(httpx.Response(200, json=price), "google-flow", "quote")
+        executor.google_flow.budget_spec.return_value = dict(model="veo-lite")
+        executor.google_flow.quote.side_effect = lambda *_: read()
+        def flow():
+            return query("video.create", route="google-flow", project_id="p", prompt="private")
+        result = flow()
+        assert result["status"] == "partial"
+        assert result["items"] == [dict(source="google-flow", unit="credits", amount=a) for a in ("0.00", None)]
+        price["items"][0]["unit"] = "USD"
+        assert flow()["status"] == "unknown"
+        price["items"][0].update(unit="credits", source="other")
+        assert flow()["status"] == "unknown"
+        price.pop("items")
+        price.update(status="estimated", reason=None, amount="1", points=0)
+        assert flow()["status"] == "unknown"
+
+
 def test_shared_channel_rates():
     executor = Mock()
     from app.providers.google import GoogleVideoAdapter, DEFAULT_MODEL
@@ -140,6 +185,7 @@ def test_shared_channel_rates():
     executor.google.enabled = True
     executor.google.source = Mock(side_effect=AssertionError("unexpected media access"))
     executor.client.post.return_value.is_error = False
+    executor.client.post.return_value.status_code = 200
     executor.grok.budget_spec.return_value = dict(model="grok-imagine-video")
     executor.grok.budget.return_value = dict(unit="USD", amount=None, reason="rate_unknown",
         source="grok", model_id="grok-imagine-video", operation="video.generate", count=1, status="unknown")
@@ -245,7 +291,7 @@ def test_jimeng_quote_never_exposes_balance_or_source_task():
                          duration_seconds=list(range(4, 31))))
             row = dict(model_id=model, operation=operation, unit="credits")
             catalog = dict(source="jimeng", models=[dict(row, **dims)])
-            quote = dict(row, source="jimeng", count=1, amount=None, reason="rate_unknown", status="unknown", balance=315)
+            quote = dict(row, source="jimeng", count=1, amount=None, reason="rate_unknown", status="unknown")
             adapter.client.post.side_effect = [httpx.Response(200, json=data) for data in (catalog, quote)]
             result = query("video.create", project_id="p", route="jimeng", model=model, prompt="private", **args)
             assert result["reason"] == "rate_unknown" and result["items"][0]["amount"] is None
@@ -256,6 +302,10 @@ def test_jimeng_quote_never_exposes_balance_or_source_task():
             assert set(spec) == set(dims) and all(v in dims[k] for k, v in spec.items())
             assert second.kwargs["json"] == dict(action="quote", model_id=model, operation=operation, count=1, spec=spec)
         assert adapter.client.post.call_count == 4
+        adapter.client.post.side_effect = [httpx.Response(200, json=data) for data in (catalog, dict(quote, balance=315))]
+        malformed = query("video.create", project_id="p", route="jimeng", model=model, prompt="private", **args)
+        assert malformed["status"] == "unknown" and malformed["reason"] == "estimate_unavailable"
+        assert "private" not in str(malformed) and "315" not in str(malformed["items"]) and "balance" not in str(malformed)
         for status, code in [(401, "authorization_required"), (403, "forbidden")]:
             adapter.client.post.reset_mock()
             adapter.client.post.side_effect = [httpx.Response(status, text="private")]
@@ -391,6 +441,7 @@ def test_grok_first_frame_quote_omits_media():
     adapter.source = Mock(side_effect=AssertionError("unexpected media access"))
     adapter._resolve_actor = Mock(return_value={"organization_id": "org"})
     adapter.executor.client.post.return_value.is_error = False
+    adapter.executor.client.post.return_value.status_code = 200
     spec = adapter.budget_spec(project_id="p", model=None, prompt="secret", duration_seconds=5,
                                aspect_ratio=None, references={"images": [
                                    {"artifact_id": "private", "purpose": "first_frame"}]})

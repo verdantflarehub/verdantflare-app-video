@@ -1,6 +1,28 @@
 """Match the exact native quote dimensions before calling a video channel."""
 
 
+def budget_response(response, source, action):
+    """Unusable channel data is an unavailable estimate, not a caller input error."""
+    if response.status_code != 200:
+        return None
+    try:
+        value = response.json()
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(value, dict) or value.get("source") != source:
+        return None
+    if action == "list":
+        return value if value.keys() == {"source", "models"} and isinstance(value["models"], list) else None
+    fields = {"source", "model_id", "operation", "count", "status", "unit", "amount", "reason"}
+    if value.get("status") == "partial":
+        fields.add("items")
+        parts = value.get("items")
+        if not isinstance(parts, list) or not parts or any(
+                not isinstance(part, dict) or part.keys() != {"unit", "amount"} for part in parts):
+            return None
+    return value if action == "quote" and value.keys() == fields else None
+
+
 def supports_quote(rows, model, operation, unit, spec):
     if not isinstance(rows, list):
         return False

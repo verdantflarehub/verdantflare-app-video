@@ -539,9 +539,9 @@ def _estimate(executor, authorize, tool, args, schema):
                         if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict):
                             return result
                         subtotal = decimal_amount(parts[0].get("amount"))
-                        if subtotal is None or parts[0].get("unit") != "USD":
+                        if subtotal is None or parts[0].get("unit") != UNITS[route]:
                             return result
-                        result["items"].insert(0, dict(source=route, unit="USD", amount=subtotal))
+                        result["items"].insert(0, dict(source=route, unit=UNITS[route], amount=subtotal))
                         result["status"] = "partial"
                     result["reason"] = reason
                     return result
