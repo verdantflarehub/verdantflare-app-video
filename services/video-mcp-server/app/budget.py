@@ -170,10 +170,20 @@ def internal_gpu(executor, service):
 
 
 def gpu_quote(result, executor, service, source, stages=None):
-    if internal_gpu(executor, service) and all(internal_gpu(executor, step) for step in stages or ()):
-        result.update(status="free", items=[], reason=None)
+    # A local generator does not establish the provenance of its delivery steps.
+    steps = []
+    unknown = []
+    for name in (service, *(stages or ())):
+        local = internal_gpu(executor, name)
+        steps.append(dict(operation=name, status="free" if local else "unknown"))
+        if not local:
+            unknown.append(dict(source=source if name == service else name, unit=None, amount=None))
+    if stages:
+        result["basis"]["steps"] = steps
+    if unknown:
+        result.update(status="unknown", reason="rate_unknown", items=unknown)
     else:
-        result.update(status="unknown", reason="rate_unknown", items=[dict(source=source, unit=None, amount=None)])
+        result.update(status="free", items=[], reason=None)
     return result
 
 

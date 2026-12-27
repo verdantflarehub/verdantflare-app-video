@@ -87,9 +87,24 @@ def test_route_provenance_includes_postprocessing():
     args = dict(route="h3-singularity", prompt="private", postprocess={"interpolate": {"profile": "rife_2x"}})
     with (patch.object(server, "authorize", return_value={}), patch.object(server, "executor", executor),
           patch.object(operator_forward, "operator_url", return_value="")):
-        assert query("video.create", **args)["status"] == "free"
+        local = query("video.create", **args)
+        assert local["status"] == "free" and local["items"] == []
+        assert local["basis"]["steps"] == [
+            dict(operation="h3-singularity", status="free"), dict(operation="interpolate", status="free")]
         executor.processing["interpolate"].url = "https://outside.invalid"
-        assert query("video.create", **args)["status"] == "unknown"
+        mixed = query("video.create", **args)
+        assert mixed["status"] == "unknown" and mixed["points"] is None
+        assert mixed["items"] == [dict(source="interpolate", unit=None, amount=None)]
+        assert mixed["basis"]["steps"] == [
+            dict(operation="h3-singularity", status="free"), dict(operation="interpolate", status="unknown")]
+        assert "outside.invalid" not in json.dumps(mixed) and "private" not in json.dumps(mixed)
+        executor.runtime_routes.clear()
+        both = query("video.create", **args)
+        assert [item["source"] for item in both["items"]] == ["h3-singularity", "interpolate"]
+        executor.processing["interpolate"].url = "http://video-frame-interpolation:8000"
+        first = query("video.create", **args)
+        assert first["items"] == [dict(source="h3-singularity", unit=None, amount=None)]
+        assert first["basis"]["steps"][-1]["status"] == "free"
         assert query("video.create", **dict(args, postprocess={"other": {}}))["error"]["code"] == "invalid_argument"
         for external in ("google", "muse"):
             assert query("video.create", **dict(args, route=external))["error"]["code"] == "invalid_argument"
