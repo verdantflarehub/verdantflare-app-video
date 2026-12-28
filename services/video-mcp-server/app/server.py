@@ -196,12 +196,14 @@ class VideoServer(MCPServer):
             reply.is_error = True
             return reply
         if isinstance(arguments, dict):
-            for key in budget.LIMITS:
-                if key in arguments:
-                    reply = _result({"error": {"code": "unsupported_parameter", "field": key,
-                                              "message": UPGRADE}})
-                    reply.is_error = True
-                    return reply
+            field = next((key for key in budget.LIMITS if key in arguments), None)
+            if not field and name in {"video.create", "video.generate", "video.preflight"}:
+                field = workflow_control(arguments.get("workflow_params"))
+            if field:
+                reply = _result({"error": {"code": "unsupported_parameter", "field": field,
+                                          "message": UPGRADE}})
+                reply.is_error = True
+                return reply
             if name.startswith("video.h3.latent.upscale."):
                 allowed = ({"source_video_task_id", "project_id", "idempotency_key", "profile_id",
                             "target_width", "target_height", "seed"} if name.endswith(".generate") else {"video_task_id"})
@@ -324,10 +326,7 @@ class VideoServer(MCPServer):
         if isinstance(route, str) and route in H3_ROUTES:
             field = unsupported_h3_option(arguments)
             if field:
-                error = {"code": "unsupported_parameter", "field": field}
-                if field in budget.LIMITS:
-                    error["message"] = UPGRADE
-                reply = _result({"error": error})
+                reply = _result({"error": {"code": "unsupported_parameter", "field": field}})
                 reply.is_error = True
                 return reply
         try:
@@ -479,7 +478,7 @@ IMAGE_GUIDANCE_DESCRIPTION = (
     "(render a matching photoreal first-frame keyframe before motion generation)."
 )
 from . import budget, muse
-from .execution_fields import UPGRADE, unsupported_h3_option
+from .execution_fields import UPGRADE, unsupported_h3_option, workflow_control
 from .image_guides import DESCRIPTION as IMAGE_GUIDES_DESCRIPTION, SCHEMA as IMAGE_GUIDES_SCHEMA
 
 VIDEO_TOOLS_SCHEMA = [

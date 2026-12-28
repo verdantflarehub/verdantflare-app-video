@@ -369,6 +369,31 @@ def test_fal_budget_metadata_is_bound_to_request():
         executor.tasks.create.assert_not_called()
 
 
+def test_workflow_controls_rejected_before_video_channel_or_media_access():
+    from app import reference_inputs
+    executor = Mock(runtime_route="jimeng")
+    with (patch.object(server, "executor", executor),
+          patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(reference_inputs, "bind") as bind):
+        for model, params in (("seedance_2_6", {}), ("kling_4_5_preview_promote", {"source_video_task_id": "original"})):
+            for key in LIMITS:
+                args = dict(project_id="p", model=model, route="jimeng", prompt="private",
+                            duration_seconds=5, aspect_ratio="16:9", references={}, workflow_params={**params, key: None})
+                for tool in ("video.create", "video.generate", "video.preflight"):
+                    result = query(tool, **args)
+                    assert result["error"]["code"] == "unsupported_parameter", (tool, key, result)
+                    assert result["error"]["field"] == key
+                    body = args if tool == "video.preflight" else dict(args, idempotency_key="original")
+                    reply = asyncio.run(server.mcp.call_tool(tool, body))
+                    assert reply.is_error and reply.structured_content["error"]["field"] == key
+                    assert reply.structured_content["error"]["code"] == "unsupported_parameter"
+                    assert "private" not in json.dumps(reply.structured_content)
+        bind.assert_not_called()
+        executor.jimeng.budget.assert_not_called()
+        executor.jimeng.preflight.assert_not_called()
+        executor.generate.assert_not_called()
+
+
 def test_jimeng_quote_never_exposes_balance_or_source_task():
     import httpx
     from app.providers.jimeng import JimengAdapter

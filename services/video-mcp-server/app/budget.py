@@ -11,7 +11,7 @@ from . import muse, muse_budget
 
 from . import operator_forward
 from .channel_errors import ChannelError
-from .execution_fields import LIMITS, UPGRADE, unsupported_h3_option
+from .execution_fields import LIMITS, UPGRADE, unsupported_h3_option, workflow_control
 from .generation_route import H3_LIMITS, H3_ROUTES, MODERN_H3_SERVICES, direct_h3_error, explicit_route_for_model
 
 
@@ -382,6 +382,10 @@ def _estimate(executor, authorize, tool, args, schema):
             actor = authorize(executor.client, project, require_write=tool in GENERATORS | SHOTS | {"video.prepare_first_frame"} or processing)
         except (ValueError, PermissionError, httpx.HTTPError):
             return {"error": {"code": "project_access_denied"}}
+    if tool in GENERATORS or tool == "video.preflight":
+        field = workflow_control(args.get("workflow_params"))
+        if field:
+            return {"error": {"code": "unsupported_parameter", "field": field, "message": UPGRADE}}
     basis = {"count": 1}
     result = dict(tool=tool, estimated_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                   basis=basis, status="free", items=[], reason=None, points=None)
@@ -497,8 +501,6 @@ def _estimate(executor, authorize, tool, args, schema):
     result["items"] = [item]
     if route in H3_ROUTES:
         field = unsupported_h3_option(args)
-        if field in LIMITS:
-            return {"error": {"code": "unsupported_parameter", "field": field, "message": UPGRADE}}
         if field:
             return invalid(field)
     h3_operator = route in {*MODERN_H3_SERVICES, "h3", "local"} and operator_forward.operator_url(

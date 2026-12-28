@@ -280,6 +280,20 @@ class DashboardTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {'VIDEO_MCP_BEARER_TOKEN':''}):
             self.assertEqual(self.client.get('/api/dashboard').status_code, 503)
 
+    def test_reject_workflow_controls_before_binding_references(self):
+        from app.execution_fields import LIMITS
+        with mock.patch("app.dashboard.bind_dashboard_references") as bind:
+            for field in LIMITS:
+                params = {"source_video_task_id": "original", field: "hidden"}
+                data = dict(self.web_payload, route="jimeng", model="kling_4_5_preview_promote", workflow_params=params)
+                response = self.client.post("/api/tasks", json=data, headers=self.headers)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()["error"], "unsupported_parameter")
+                self.assertNotIn("hidden", response.text)
+                with self.assertRaisesRegex(ValueError, "unsupported_parameter"):
+                    self.executor.jimeng.normalize(model=data["model"], workflow_params=params)
+            bind.assert_not_called()
+
     def test_submit_detail_and_background_status(self):
         response = self.client.post('/api/tasks', json=self.web_payload, headers=self.headers)
         self.assertEqual(response.status_code, 200, response.text)

@@ -29,6 +29,7 @@ from .artifacts import ArtifactError, ArtifactNotFound
 from .channel_errors import ChannelError
 from .content_rating import ContentRatingError, ContentRatingStore, include_nsfw_from_headers
 from .delivery import CALLER, authorize as delivery_authorize
+from .execution_fields import workflow_control
 from .executor import ExecutionError
 from .resources import Resources
 from .tasks import TaskConflict, TaskNotFound, TaskRecord, TaskStore, is_generation_order_retained
@@ -2120,6 +2121,9 @@ class Dashboard:
                     value = await run_in_threadpool(_update_rating)
                 else:
                     inputs = Submission.model_validate_json(body)
+                    if workflow_control(inputs.workflow_params):
+                        return _error_response(request, "unsupported_parameter", 400, code="UNSUPPORTED_PARAMETER",
+                                               always_include_code=wujie_json_route)
                     effective_route = (
                         "comfyui"
                         if inputs.route == "local" and isinstance(inputs.model, str) and inputs.model.strip().startswith("comfyui:")

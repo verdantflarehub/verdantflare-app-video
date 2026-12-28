@@ -19,6 +19,7 @@ from ..channel_errors import ChannelError
 from ..channel_registry import ChannelRegistry, RegistryUnavailable
 from ..channel_tokens import get_channel_token
 from ..delivery import authorize
+from ..execution_fields import workflow_control
 from ..tasks import TaskConflict
 
 MODELS: dict[str, tuple[int, int]] = {
@@ -160,6 +161,8 @@ class JimengAdapter:
         references: dict[str, Any] | None = None,
         workflow_params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if workflow_control(workflow_params):
+            raise ValueError("unsupported_parameter")
         if model not in MODELS:
             raise ValueError("unsupported_jimeng_model")
         if model == "kling_4_5_preview_promote":
