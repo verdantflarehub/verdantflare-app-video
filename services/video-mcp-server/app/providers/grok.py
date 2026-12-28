@@ -25,6 +25,7 @@ from ..generation_orders import matches_native
 from ..native_orders import finish_download, has_download, transfer
 from ..tasks import TaskConflict
 from ..execution_fields import reject_pending, submitted
+from .video_call import call_receipt, confirmed
 from ..channel_errors import ChannelError, check_response, channel_error
 from ..artifacts import ArtifactNotFound
 
@@ -282,9 +283,7 @@ class GrokVideoAdapter:
                         "payload": payload,
                         "account_id": state.get("channel_account_id"),
                     }, timeout=60)
-                if not r.is_success:
-                    check_response(r, 'grok', accepted=False if r.status_code in {400,401,403,404,409,422,429} else None)
-                body = r.json()
+                body = call_receipt(r, rec, "grok", submitting=True)
                 call_id = body["call_id"]
                 rec = self.save(rec, runtime_task_id=call_id)
                 if body.get("accepted") is False or body.get("state") in {"rejected", "failed"}:
@@ -401,18 +400,14 @@ class GrokVideoAdapter:
             r = self.executor.client.get(self.channel_url + path, headers=self._channel_headers(rec), timeout=30)
             if r.status_code == 404 and not rec.runtime_task_id:
                 return self.error(rec, "submission_unknown", stage="submission_unknown", delay=60)
-            accepted = self._channel_accepted(rec)
-            check_response(r, 'grok', accepted=accepted)
-            data = r.json()
-            if rec.runtime_task_id and data.get("call_id", rec.runtime_task_id) != rec.runtime_task_id:
-                return self.error(rec, "provider_protocol_error")
-            if not rec.runtime_task_id and isinstance(data.get("call_id"), str):
+            data = call_receipt(r, rec, "grok")
+            if not rec.runtime_task_id:
                 rec = self.save(rec, runtime_task_id=data["call_id"])
             cstate = data.get("state")
             if data.get("accepted") is False or cstate in {"rejected", "failed"}:
-                return self.error(rec, channel_error(data, source='grok', accepted=accepted), terminal=True)
+                return self.error(rec, channel_error(data, source='grok'), terminal=True)
             if cstate == 'acceptance_unknown':
-                return self.error(rec, channel_error(data, source='grok', accepted=accepted), stage='submission_unknown')
+                return self.error(rec, channel_error(data, source='grok'), stage='submission_unknown')
             if cstate in {"acceptance_unknown", "queued", "in_queue", "in_progress"}:
                 state["poll_count"] = int(state.get("poll_count", 0)) + 1
                 delay = min(3, 2 ** min(2, state["poll_count"]))
@@ -430,14 +425,6 @@ class GrokVideoAdapter:
         except (httpx.HTTPError, ValueError, TypeError, KeyError, OSError):
             return self.error(rec, "provider_protocol_error")
 
-    @staticmethod
-    def _channel_accepted(rec):
-        # A channel call ID also exists for unknown submissions. Only a prior
-        # accepted observation (represented by these stages) proves acceptance.
-        return True if rec.runtime_task_id and (rec.runtime_stage in {
-            'remote_pending', 'collecting', 'collect_retry', 'completed'
-        } or (rec.error or {}).get('accepted') is True) else None
-
     def _channel_collect(self, rec, state):
         output = self.output_path(rec)
         try:
@@ -446,7 +433,7 @@ class GrokVideoAdapter:
                 digest, count = hashlib.sha256(), 0
                 with self.executor.client.stream("GET", self.channel_url + "/v1/calls/" + quote(rec.runtime_task_id, safe="") + "/result",
                                                  headers=self._channel_headers(rec), timeout=120) as response:
-                    check_response(response, 'grok', accepted=self._channel_accepted(rec))
+                    check_response(response, 'grok', accepted=confirmed(rec))
                     with pending.open("wb") as f:
                         for chunk in response.iter_bytes():
                             count += len(chunk)

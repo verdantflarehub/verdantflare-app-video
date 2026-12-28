@@ -21,6 +21,7 @@ from ..generation_orders import matches_native
 from ..native_orders import finish_download, has_download, transfer
 from ..artifacts import ArtifactNotFound
 from ..execution_fields import reject_pending, submitted
+from .video_call import call_receipt, confirmed
 from ..channel_errors import ChannelError, check_response, channel_error
 from ..tasks import TaskConflict
 
@@ -352,11 +353,8 @@ class GoogleVideoAdapter:
                 },
                 timeout=60,
             )
-            check_response(r, "google")
-            body = r.json()
+            body = call_receipt(r, rec, "google", submitting=True)
             call_id = body["call_id"]
-            if not isinstance(call_id, str) or not call_id:
-                raise ValueError("invalid_call_id")
             rec = self.save(rec, runtime_task_id=call_id, dispatched_at=datetime.now(UTC).isoformat())
             rec = self.observe(rec, body)
             if body.get("accepted") is False or body.get("state") in {"rejected", "failed"}:
@@ -370,8 +368,8 @@ class GoogleVideoAdapter:
                     error=self.call_error(body, "submission_unknown").public(),
                 )
         except ChannelError as exc:
-            return self.error(rec, exc, terminal=exc.accepted is False or exc.http_status in {400, 401, 403, 404, 409, 422},
-                              stage="submission_unknown" if exc.accepted is not False and (exc.http_status or 500) >= 500 else None)
+            return self.error(rec, exc, terminal=exc.accepted is False,
+                              stage="failed" if exc.accepted is False else "submission_unknown")
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             return self.error(rec, "submission_unknown", stage="submission_unknown")
         return self.save(
@@ -414,13 +412,10 @@ class GoogleVideoAdapter:
                 r = self.executor.client.get(self.channel_url + path, headers=self._headers(rec), timeout=30)
                 if r.status_code == 404 and not rec.runtime_task_id:
                     return self.error(rec, "submission_unknown", stage="submission_unknown", delay=60)
-                check_response(r, "google")
-                data = r.json()
-                if rec.runtime_task_id and data.get("call_id", rec.runtime_task_id) != rec.runtime_task_id:
-                    return self.error(rec, "provider_protocol_error")
+                data = call_receipt(r, rec, "google")
                 rec = self.observe(rec, data)
                 state = dict(rec.provider_state or {})
-                if not rec.runtime_task_id and isinstance(data.get("call_id"), str):
+                if not rec.runtime_task_id:
                     rec = self.save(rec, runtime_task_id=data["call_id"])
                 cstate = data.get("state")
                 if data.get("accepted") is False or cstate in {"rejected", "failed"}:
@@ -456,7 +451,7 @@ class GoogleVideoAdapter:
                     headers=self._headers(rec),
                     timeout=180,
                 ) as response:
-                    check_response(response, "google")
+                    check_response(response, "google", accepted=True)
                     with pending.open("wb") as f:
                         for chunk in response.iter_bytes():
                             count += len(chunk)

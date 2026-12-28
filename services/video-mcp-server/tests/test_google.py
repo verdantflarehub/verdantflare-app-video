@@ -44,23 +44,30 @@ class GoogleVideoTest(unittest.TestCase):
                     'model_id': DEFAULT_MODEL, 'can_submit': True, 'blocked_reason': None,
                     'quote': {'amount': None, 'known_amount': '0.34752', 'unit': 'USD', 'source': 'price_table'}})
             if request.method == 'POST':
+                payload = json.loads(request.content)
+                self.identity = {'task_id': payload['task_id'], 'model_id': payload['model_id']}
+                if self.mode == 'conflict':
+                    return httpx.Response(409, json={'error': 'idempotency_conflict', 'accepted': False})
+                if self.mode == 'unknown':
+                    return httpx.Response(200, json={'schema_version': 1, 'media': 'video', 'operation': 'generate', **self.identity, 'call_id': self.channel_call, 'accepted': None,
+                        'state': 'acceptance_unknown'})
                 if self.mode == 'timeout':
                     raise httpx.ReadTimeout('synthetic timeout', request=request)
                 if self.mode == 'error':
                     return httpx.Response(409, json={'error': 'budget_exceeded', 'accepted': False})
-                return httpx.Response(200, json={'call_id': self.channel_call, 'accepted': True,
+                return httpx.Response(200, json={'schema_version': 1, 'media': 'video', 'operation': 'generate', **self.identity, 'call_id': self.channel_call, 'accepted': True,
                     'state': 'in_progress', 'pricing': {'amount': None, 'known_amount': '0.34752'}})
             if request.url.path.endswith('/result'):
                 return httpx.Response(200, content=b'google-video-test', headers={'content-type': 'video/mp4'})
             if self.mode == 'failed':
-                return httpx.Response(200, json={'call_id': self.channel_call, 'accepted': True, 'state': 'failed',
+                return httpx.Response(200, json={'schema_version': 1, 'media': 'video', 'operation': 'generate', **self.identity, 'call_id': self.channel_call, 'accepted': True, 'state': 'failed',
                     'error': {'code': 'google_invalid_argument', 'source': 'google',
                         'message': 'duration must use a valid video length.', 'retryable': False}})
             if self.mode == 'unknown':
-                return httpx.Response(200, json={'call_id': self.channel_call, 'accepted': None,
+                return httpx.Response(200, json={'schema_version': 1, 'media': 'video', 'operation': 'generate', **self.identity, 'call_id': self.channel_call, 'accepted': None,
                     'state': 'acceptance_unknown', 'error': {'code': 'google_transport_error', 'source': 'google',
                         'message': 'Query the original interaction.', 'retryable': True}})
-            return httpx.Response(200, json={'call_id': self.channel_call, 'accepted': True, 'state': 'completed',
+            return httpx.Response(200, json={'schema_version': 1, 'media': 'video', 'operation': 'generate', **self.identity, 'call_id': self.channel_call, 'accepted': True, 'state': 'completed',
                 'usage': {'total_input_tokens': 100}, 'settlement': {'amount': None, 'unit': 'USD', 'source': 'unknown'}})
         client = httpx.Client(transport=httpx.MockTransport(upstream))
         self.addCleanup(client.close)
@@ -227,12 +234,13 @@ class GoogleVideoTest(unittest.TestCase):
             provider_state={'organization_id': 'org', 'budget_limit': '2'})
         self.assertEqual(self.adapter.generate(idempotency_key='old', **old_inputs).video_task_id, old.video_task_id)
         self.executor.grok.probe = lambda path: dict(duration_ms=4000, width=1280, height=720, frame_rate=24)
+        self.identity = {'task_id': old.video_task_id, 'model_id': request['model']}
         self.assertEqual(self.poll(old).status, 'succeeded')
         self.assertFalse(any(r.method == "POST" and r.url.host != "project" for r in self.requests))
 
     def test_safe_provider_error_and_unknown_status_survive_projection(self):
-        task = self.generate()
         self.mode = 'unknown'
+        task = self.generate()
         unknown = self.poll(task)
         self.assertEqual(unknown.status, 'running')
         self.assertEqual(unknown.runtime_stage, 'submission_unknown')
@@ -245,6 +253,24 @@ class GoogleVideoTest(unittest.TestCase):
         self.assertEqual(failed.error['code'], 'google_invalid_argument')
         self.assertEqual(failed.error['message'], 'duration must use a valid video length.')
         self.assertTrue(failed.error['accepted'])
+
+    def test_conflict_recovers_only_matching_receipts(self):
+        self.mode = 'conflict'
+        task = self.generate()
+        self.assertEqual(task.runtime_stage, 'submission_unknown')
+        self.mode = 'success'
+        for key in ('task_id', 'model_id'):
+            with patch.dict(self.identity, {key: 'other'}):
+                task = self.poll(task)
+                self.assertFalse(task.runtime_task_id)
+                self.assertNotIn('settlement', task.provider_state)
+        self.assertEqual(self.poll(task).status, 'succeeded')
+        self.assertEqual(sum(r.url.path == '/v1/calls' for r in self.requests), 1)
+
+    def test_accepted_call_cannot_return_to_unknown(self):
+        task = self.generate()
+        self.mode = 'unknown'
+        self.assertEqual(self.poll(task).runtime_stage, 'remote_pending')
 
     def test_timeout_does_not_repeat_create_and_http_reject_preserves_reason(self):
         self.mode = 'timeout'

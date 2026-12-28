@@ -211,14 +211,17 @@ class GrokChannelRouteTest(unittest.TestCase):
                 return httpx.Response(200, json={})
             self.assertEqual(r.headers.get('Authorization'), 'Bearer ' + self.token)
             if r.method == 'POST' and r.url.path == '/v1/calls':
+                payload = json.loads(r.content)
+                self.identity = {'schema_version': 1, 'media': 'video', 'operation': 'generate',
+                                 'task_id': payload['task_id'], 'model_id': payload['model_id']}
                 return httpx.Response(200, json={
-                    'call_id': call_id,
+                    **self.identity, 'call_id': call_id,
                     'accepted': True,
                     'state': 'in_progress',
                 })
             if r.method == 'GET' and r.url.path == f'/v1/calls/{call_id}':
                 return httpx.Response(200, json={
-                    'call_id': call_id,
+                    **self.identity, 'call_id': call_id,
                     'accepted': True,
                     'state': 'completed',
                 })
@@ -250,10 +253,13 @@ class GrokChannelRouteTest(unittest.TestCase):
                     if r.url.host == 'project':
                         return httpx.Response(200, json={})
                     if r.method == 'POST':
-                        return httpx.Response(200, json={'call_id': call_id, 'accepted': accepted,
+                        payload = json.loads(r.content)
+                        self.identity = {'schema_version': 1, 'media': 'video', 'operation': 'generate',
+                                         'task_id': payload['task_id'], 'model_id': payload['model_id']}
+                        return httpx.Response(200, json={**self.identity, 'call_id': call_id, 'accepted': accepted,
                             'state': 'in_progress' if accepted else 'acceptance_unknown'})
                     if failure_at == 'result' and not r.url.path.endswith('/result'):
-                        return httpx.Response(200, json={'call_id': call_id, 'accepted': True, 'state': 'completed'})
+                        return httpx.Response(200, json={**self.identity, 'call_id': call_id, 'accepted': True, 'state': 'completed'})
                     return httpx.Response(503, json={'accepted': False, 'error': {
                         'source': 'grok', 'code': 'provider_unavailable',
                         'message': 'Read operation is temporarily unavailable.'}})
@@ -266,7 +272,7 @@ class GrokChannelRouteTest(unittest.TestCase):
                 ex.tasks.update(task, provider_state={**task.provider_state, 'next_poll_at': 0})
                 observed = ex.status(task.video_task_id)
                 self.assertEqual(observed.error['code'], 'provider_unavailable')
-                self.assertIs(observed.error['accepted'], True if accepted else False)
+                self.assertIs(observed.error.get('accepted'), accepted)
                 self.assertEqual(observed.runtime_task_id, call_id)
                 if failure_at == "result":
                     self.assertEqual(observed.runtime_stage, "collection_failed")
@@ -304,14 +310,17 @@ class GoogleChannelRouteTest(unittest.TestCase):
                 return httpx.Response(200, json={})
             self.assertEqual(r.headers.get('Authorization'), 'Bearer ' + self.token)
             if r.method == 'POST' and r.url.path == '/v1/calls':
+                payload = json.loads(r.content)
+                self.identity = {'schema_version': 1, 'media': 'video', 'operation': 'generate',
+                                 'task_id': payload['task_id'], 'model_id': payload['model_id']}
                 return httpx.Response(200, json={
-                    'call_id': call_id,
+                    **self.identity, 'call_id': call_id,
                     'accepted': True,
                     'state': 'in_progress',
                 })
             if r.method == 'GET' and r.url.path == f'/v1/calls/{call_id}':
                 return httpx.Response(200, json={
-                    'call_id': call_id,
+                    **self.identity, 'call_id': call_id,
                     'accepted': True,
                     'state': 'completed',
                 })
