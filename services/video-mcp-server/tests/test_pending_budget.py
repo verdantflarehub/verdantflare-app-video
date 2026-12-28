@@ -79,6 +79,29 @@ def test_pending_approval_controls_are_not_sent(pending):
         assert not result.error["retryable"] and not client.mock_calls
 
 
+def test_pending_workflow_controls_rejected_before_first_dispatch(pending):
+    from app.execution_fields import LIMITS
+
+    provider, tasks, client, task, field = pending
+    request, state = dict(task.request), dict(task.provider_state)
+    (state if field in state else request).pop(field)
+    if task.service == "google-flow":
+        request["budget_limit"] = None
+    for index, key in enumerate(LIMITS):
+        data, adapter = dict(request), dict(state)
+        (data if index % 2 == 0 else adapter)["workflow_params"] = {key: None}
+        queued = tasks.create(project_id="demo", idempotency_key=key, input_digest=key,
+                              request=data, runtime_task_id="", status="queued", authority=task.authority,
+                              runtime_route=task.runtime_route, provider_state=adapter)
+        if task.runtime_stage == "prepared":
+            queued = tasks.update(queued, runtime_stage="prepared")
+        result = provider.status(queued)
+        assert result.status == "failed" and result.error["code"] == "unsupported_parameter"
+        assert result.error["field"] == key and result.error["accepted"] is False
+        assert result.request == data and result.provider_state == adapter
+        assert not client.mock_calls
+
+
 def test_unknown_acceptance_only_queries_original(pending):
     provider, tasks, client, task, _ = pending
     task = tasks.update(task, status="running", runtime_stage="submission_unknown",

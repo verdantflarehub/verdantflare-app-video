@@ -30,11 +30,13 @@ def submitted(record):
 def reject_pending(tasks, record):
     """Only finalize a known unsent order. Never overwrite a concurrent receipt."""
     state = record.provider_state or {}
+    nested = (workflow_control(record.request.get("workflow_params"))
+              or workflow_control(state.get("workflow_params")))
     for field in LIMITS:
-        if field in state or field in record.request:
+        if field in state or field in record.request or field == nested:
             # Old Flow stored a null placeholder even when no limit was given.
             if (record.service == "google-flow" and field == "budget_limit" and
-                    field not in state and record.request[field] is None):
+                    field != nested and field not in state and record.request[field] is None):
                 continue
             with tasks.task_lock(record.video_task_id, purpose="write"):
                 current = tasks.get(record.video_task_id)
