@@ -601,3 +601,49 @@ def test_grok_first_frame_quote_omits_media():
     assert adapter.executor.client.post.call_args.kwargs["json"] == dict(
         action="quote", operation="video.generate", count=1, model_id=adapter.model,
         spec=dict(duration_seconds=5, mode="image_to_video", resolution="720p", reference_count=1))
+
+
+def test_flow_budget_model_absence_requires_valid_catalog_or_explicit_denial():
+    import httpx
+    from app.providers.google_flow import GoogleFlowAdapter
+    executor = Mock()
+    with patch("app.providers.google_flow.httpx.Client") as factory:
+        channel = executor.google_flow = GoogleFlowAdapter(executor)
+    channel.enabled = True
+    channel.organization = "org"
+    channel.url = "https://flow.invalid"
+    channel.token = "x" * 32
+    client = factory.return_value
+    row = dict(operation="video.generate", model_id="veo-lite", unit="credits", aspect_ratio=["16:9"],
+               duration_seconds=[8], reference_count=[0], video_count=[0], upscale=[])
+    target = "veo-fast"
+
+    def check(tool="video.create", model=target):
+        return query(tool, route="google-flow", model=model, project_id="p", prompt="private",
+                     aspect_ratio="16:9", duration_seconds=8, references={})
+
+    binding = patch.object(server, "executor", executor)
+
+    def listing(*rows):
+        return httpx.Response(200, json=dict(source="google-flow", models=rows))
+
+    error = {"error": {"code": "capability_not_supported"}}
+    expected = {"error": dict(error["error"], field="arguments.model")}
+    with binding, patch.object(server, "authorize", return_value=dict(organization_id="org", user_id="user")):
+        for tool in ("video.create", "video.generate"):
+            for model in ("veo-fast", "veo-quality"):
+                client.post.side_effect = [listing(row)]
+                assert check(tool, model) == expected
+        executor.tasks.assert_not_called()
+        for rows in ([], [row, row], [dict(row, unit="USD")], [dict(row, reference_count=[False])]):
+            client.post.side_effect = [listing(*rows)]
+            assert check()["status"] == "unknown"
+        current = listing(dict(row, model_id=target))
+        client.post.side_effect = [current, httpx.Response(422, json=error)]
+        assert check() == expected
+        client.post.side_effect = [current, httpx.Response(422, json=dict(error, extra=True))]
+        assert check()["status"] == "unknown"
+        client.post.side_effect = [httpx.Response(403, json=error)]
+        assert check() == {"error": {"code": "forbidden"}}
+        assert all(c.args == ("https://flow.invalid/v1/budget",) for c in client.post.call_args_list)
+        client.put.assert_not_called()

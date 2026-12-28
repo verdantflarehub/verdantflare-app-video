@@ -576,6 +576,8 @@ def _estimate(executor, authorize, tool, args, schema):
             quote = quote.get("amount")
         item["amount"] = decimal_amount(quote)
     except ChannelError as exc:
+        if route == "google-flow" and exc.code == "capability_not_supported" and exc.http_status == 422:
+            return {"error": {"code": exc.code, "field": "arguments.model"}}
         if route == "google" and exc.code == "model_retired":
             return {"error": {"code": "model_retired", "field": "arguments.model"}}
         if exc.code in {"project_access_denied", "authorization_required", "forbidden"}:

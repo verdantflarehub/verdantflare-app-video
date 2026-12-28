@@ -90,6 +90,29 @@ def validate_account(value):
         raise ValueError("invalid_channel_account_id")
 
 
+def catalog_excludes(rows, operation, model):
+    """Only a complete, unambiguous Flow listing can establish absence."""
+    dimensions = dict(duration_seconds=int, video_count=int, aspect_ratio=str, reference_count=int, upscale=str)
+    seen = set()
+    for row in rows:
+        if (not isinstance(row, dict) or row.get("operation") != operation
+                or row.get("unit") != "credits"):
+            return False
+        name = row.get("model_id")
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:+-]{0,159}", name)
+                or name in seen):
+            return False
+        seen.add(name)
+        for key, kind in dimensions.items():
+            values = row.get(key)
+            if (not isinstance(values, list) or (not values and key != "upscale")
+                    or any(type(v) is not kind for v in values)
+                    or (kind is str and not all(values))
+                    or (kind is int and min(values) < (1 if key == "duration_seconds" else 0))):
+                return False
+    return bool(seen) and model not in seen
+
+
 class GoogleFlowAdapter(MembershipAccess):
     route = ROUTE
 
@@ -250,6 +273,9 @@ class GoogleFlowAdapter(MembershipAccess):
             if response.status_code in (401, 403):
                 code = "authorization_required" if response.status_code == 401 else "forbidden"
                 raise ChannelError(code, source=ROUTE, http_status=response.status_code)
+            if (action == "quote" and response.status_code == 422
+                    and decode_receipt(response) == {"error": {"code": "capability_not_supported"}}):
+                raise ChannelError("capability_not_supported", source=ROUTE, http_status=422)
             return budget_response(response, "google-flow", action)
 
         catalog = read("list")
@@ -261,6 +287,8 @@ class GoogleFlowAdapter(MembershipAccess):
                     video_count=len(request["references"]["videos"]))
         if request.get("upscale"):
             spec["upscale"] = request["upscale"]
+        if catalog_excludes(catalog["models"], operation, model):
+            raise ChannelError("capability_not_supported", source=ROUTE, http_status=422)
         if not supports_quote(catalog["models"], model, operation, "credits", spec):
             return None
         return read("quote", model_id=model, count=1, spec=spec)
