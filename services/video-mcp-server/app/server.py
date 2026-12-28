@@ -209,6 +209,12 @@ class VideoServer(MCPServer):
                     reply = _result({"error": {"code": "unsupported_parameter"}})
                     reply.is_error = True
                     return reply
+            if name in {"video.prepare_first_frame", "video.inspect_result"}:
+                fields = self._tool_manager.get_tool(name).parameters["properties"]
+                if set(arguments) - set(fields):
+                    reply = _result({"error": {"code": "unsupported_parameter"}})
+                    reply.is_error = True
+                    return reply
             if name == "video.result" and set(arguments) - {"video_task_id", "task_id", "execution_proof_only"}:
                 reply = _result({"error": {"code": "unsupported_parameter"}})
                 reply.is_error = True
@@ -1791,6 +1797,32 @@ def artifact_import(project_id: str, source_url: str, filename: str, expected_sh
                     "download_path": artifacts.download_path(record.artifact_id)})
 
 
+@mcp.tool(name="video.prepare_first_frame")
+@tool_errors
+def video_prepare_first_frame(project_id: str, artifact_id: str, source_sha256: str,
+                              route: Literal["h3-singularity"], model: Literal["minimax-h3-ref2va"],
+                              quality_profile: Literal["du-0"], aspect_ratio: str, duration_seconds: StrictInt,
+                              fit: Literal["auto", "center_crop", "pad"] = "auto",
+                              plan_digest: str = "", decision_ref: str = "") -> types.CallToolResult:
+    """Prepare a pinned H3 first frame, never a video. Auto reuses or proportionally resizes.
+    On decision_required review pixel margins, then supply fit, plan_digest and the recorded decision ID.
+    Recheck composition and preflight the returned artifact_id as first_frame before submitting."""
+    from .first_frame import prepare
+    return _result(prepare(executor, _active_ratings(), project_id=project_id, artifact_id=artifact_id,
+                           source_sha256=source_sha256, route=route, model=model, quality_profile=quality_profile,
+                           aspect_ratio=aspect_ratio, duration_seconds=duration_seconds, fit=fit,
+                           plan_digest=plan_digest, decision_ref=decision_ref))
+
+
+@mcp.tool(name="video.inspect_result")
+@tool_errors
+def video_inspect_result(project_id: str, task_id: str, artifact_id: str) -> types.CallToolResult:
+    """Decode one fixed H3 result on demand. Technical evidence only. No generation, listening,
+    attachment, selection or creative approval. Use video.status for polling."""
+    from .result_inspection import inspect
+    return _result(inspect(executor, _is_task_nsfw, project_id, task_id, artifact_id))
+
+
 @mcp.tool(name="video.archive_candidate")
 @tool_errors
 def video_archive_candidate(project_id: str, expected_revision_id: str, operation_id: str, task_id: str,
@@ -2410,7 +2442,8 @@ def video_title_update(video_task_id: str, title: str, expected_title_revision: 
         return types.CallToolResult(isError=True, content=[types.TextContent(type='text', text='title_conflict: read the latest task before editing')])
 
 
-for _name in ('video.archive_candidate', 'video.production_shoot', 'video.shot_preview', 'video.shot_generate',
+for _name in ('video.prepare_first_frame', 'video.inspect_result',
+              'video.archive_candidate', 'video.production_shoot', 'video.shot_preview', 'video.shot_generate',
               'video.generate', 'video.character_swap.preview',
               *(f'video.{service}.{action}' for service in ('depth', 'interpolate', 'regenerate_2k', 'character_swap', 'lipsync')
                 for action in ('generate', 'status', 'result')),

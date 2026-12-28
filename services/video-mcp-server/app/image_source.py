@@ -51,7 +51,7 @@ def import_moss(executor, authorize, **kwargs):
 
 def import_station(executor, authorize, *, project_id, image_task_id, source_content_ref,
                    artifact_id, filename, size, sha256, purpose, idempotency_key, approved_frame=None,
-                   expected_kind="image", max_bytes=MAX_ARTIFACT_BYTES):
+                   expected_kind="image", max_bytes=MAX_ARTIFACT_BYTES, ratings=None, expected_digest=None):
     ref = source_content_ref
     derive = artifact_id is not None and filename is None and size is None and sha256 is None
     mime = None if derive else FORMATS.get(Path(require_filename(filename)).suffix.lower(), "")
@@ -125,6 +125,11 @@ def import_station(executor, authorize, *, project_id, image_task_id, source_con
         if (not isinstance(version, dict) or any(version.get(k) != v for k, v in expected.items())
                 or not isinstance(version.get("source"), dict) or version["source"].get("project_id") != project_id):
             raise ValueError("image_source_mismatch")
+        if expected_digest is not None and sha256 != expected_digest:
+            raise ValueError("image_source_mismatch")
+        if ratings is not None:
+            from .lipsync_fixed import check_ratings
+            check_ratings(ratings, [version])
         recheck()
         store = executor.imports
         record = store.prepare(project_id=project_id, filename=filename, sha256=sha256,

@@ -9,6 +9,12 @@ from .tasks import TaskConflict, TaskNotFound
 
 
 MESSAGES = {
+    "frame_decision_mismatch": "Review this exact frame plan and provide its digest and the creative decision reference.",
+    "frame_canvas_unstable": "Adaptive would resolve a different canvas after preparation. Review an explicit aspect ratio.",
+    "frame_fit_unavailable": "Cannot safely prepare this first frame. Keep the approved original.",
+    "inspection_unavailable": "The verified result cannot be inspected here. Preserve the original task.",
+    "inspection_decode_failed": "The fixed result could not be fully decoded. Check the original before use.",
+    "inspection_mismatch": "The fixed result does not match this original task, project or digest.",
     "candidate_requires_review": "This project already has production records. Check the original shot before attaching a candidate.",
     "candidate_source_mismatch": "The original task, project or media digest does not match the requested candidate.",
     "candidate_digest_mismatch": "The archived file does not match the requested digest.",

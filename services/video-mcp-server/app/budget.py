@@ -382,7 +382,7 @@ def _estimate(executor, authorize, tool, args, schema):
     actor = None
     if project:
         try:
-            actor = authorize(executor.client, project, require_write=tool in GENERATORS | SHOTS or processing)
+            actor = authorize(executor.client, project, require_write=tool in GENERATORS | SHOTS | {"video.prepare_first_frame"} or processing)
         except (ValueError, PermissionError, httpx.HTTPError):
             return {"error": {"code": "project_access_denied"}}
     basis = {"count": 1}

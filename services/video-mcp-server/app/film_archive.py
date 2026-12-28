@@ -10,7 +10,9 @@ from .image_source import _client
 from .imports import UUID7
 
 
-def upload(client, actor, row, path):
+def upload(client, actor, row, path, *, mime="video/mp4"):
+    if mime not in ("video/mp4", "image/png"):
+        raise ValueError("film_upload_mismatch")
     url = os.environ["VIDEO_ARTIFACT_SERVICE_URL"].rstrip("/") + "/v2/artifacts/"
     token = os.environ["VIDEO_ARTIFACT_SERVICE_TOKEN"]
 
@@ -23,7 +25,7 @@ def upload(client, actor, row, path):
         return response.json() if response.content else {}
 
     source = dict(kind="task_output", service_id="video", project_id=row["project"], run_id=row["task"])
-    meta = dict(source=source, sha256=row["sha256"], size=row["size"], mime="video/mp4")
+    meta = dict(source=source, sha256=row["sha256"], size=row["size"], mime=mime)
     prep = body(client.post(url + "generation-originals", headers=headers(),
                             json={"upload": dict(meta, write_id=row["write_id"]), "output_id": dict(row).get("output_id", "0")}))
     if (not isinstance(prep, dict) or prep.get("state") not in ("prepared", "committed")
@@ -38,7 +40,7 @@ def upload(client, actor, row, path):
         local = path()
         with local.open("rb") as stream:
             body(client.put(target + "/content", content=stream,
-                            headers={**headers(), "Content-Type": "video/mp4", "Content-Length": str(row["size"])}))
+                            headers={**headers(), "Content-Type": mime, "Content-Length": str(row["size"])}))
         commit = client.post(target + "/commit", headers=headers())
     version = body(commit)
     expected = dict(meta, organization_id=actor["organization_id"], created_by=actor["user_id"],
