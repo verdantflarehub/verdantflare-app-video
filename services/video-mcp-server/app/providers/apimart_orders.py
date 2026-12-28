@@ -78,9 +78,9 @@ class APIMartOrders:
         if request["model"] == MUSE and request["mode"] == "text_to_video" and request["aspect_ratio"] == "auto":
             request["aspect_ratio"] = "16:9"
         digest = hashlib.sha256(json.dumps(request, sort_keys=True, allow_nan=False).encode()).hexdigest()
-        fixed, resolve = self._inputs(request)
-        with self.tasks.exclusive():
-            old = self.tasks.find_idempotency(project_id, idempotency_key)
+
+        def existing():
+            old = self.tasks.find_idempotency(project_id, idempotency_key, unique=True)
             if old:
                 # Old receipts hashed both limits. Rebuild only from the persisted order.
                 historical = {k: old.request[k] for k in ("price_ceiling", "budget_limit") if k in old.request}
@@ -88,6 +88,18 @@ class APIMartOrders:
                                                      allow_nan=False).encode()).hexdigest()
                 if old.input_digest not in {digest, original} or not old.authority or any(old.authority.get(k) != actor[k] for k in ("user_id", "organization_id")):
                     raise TaskConflict("idempotency_conflict")
+                return old
+
+        # Avoid importing media again on replay. Keep I/O outside the task lock
+        # and recheck the key under the lock in case another caller won the race.
+        if request.get("references"):
+            old = existing()
+            if old:
+                return old
+        fixed, resolve = self._inputs(request)
+        with self.tasks.exclusive():
+            old = existing()
+            if old:
                 return old
             self.executor.require_channel("apimart", request["model"])
             params = adapter.prepare(request, resolve)
@@ -120,6 +132,9 @@ class APIMartOrders:
     def observe(self, record, data):
         if (data.get("task_id") != record.video_task_id or data.get("model") != record.request["model"]
                 or (record.runtime_task_id and record.runtime_task_id != data["call_id"])):
+            raise ValueError("gateway_identity_mismatch")
+        previous = (record.provider_state or {}).get("channel_lifecycle") or {}
+        if previous.get("acceptance") == "accepted" and data["accepted"] != 1:
             raise ValueError("gateway_identity_mismatch")
         status = data["status"]
         generation = {"completed": "completed", "failed": "failed", "rejected": "failed",
@@ -174,7 +189,7 @@ class APIMartOrders:
                     receipt = adapter.exchange(org, record.project_id, "/" + call + "/recover",
                                                {"operation_id": operation})
                 if (receipt["call_id"] != call or receipt["task_id"] != record.video_task_id
-                        or receipt["collection"] != "saved"):
+                        or receipt["model"] != record.request["model"] or receipt["collection"] != "saved"):
                     raise ValueError("original_unavailable")
                 payload = adapter.original(org, record.project_id, receipt)
                 pending = path.with_suffix(".part")

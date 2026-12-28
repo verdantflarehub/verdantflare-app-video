@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..channel_errors import ChannelError
-from .budget_catalog import budget_response, supports_quote
+from .budget_catalog import budget_response, decode_receipt, supports_quote
 
 PIX = "pixverse-v7"
 MUSE = "muse-video-2-ext"
@@ -224,7 +224,7 @@ class APIMartAdapter:
             raise ValueError("apimart_channel_rejected")
         if res.status_code != 200:
             raise ValueError("apimart_response_unknown")
-        result = res.json()
+        result = decode_receipt(res)
         if not isinstance(result, dict) or result.get("model") not in MODELS:
             raise ValueError("gateway_identity_mismatch")
         if path == "/preflight":
@@ -233,6 +233,24 @@ class APIMartAdapter:
             return result
         if not isinstance(result.get("call_id"), str) or str(uuid.UUID(result["call_id"])) != result["call_id"]:
             raise ValueError("gateway_identity_mismatch")
+        required = {"task_id", "status", "accepted", "collection", "estimate_usd", "rate_version", "settlement_usd"}
+        if not required.issubset(result):
+            raise ValueError("apimart_response_unknown")
+        status, accepted = result["status"], result["accepted"]
+        if status == "acceptance_unknown":
+            consistent = accepted is None
+        elif status == "rejected":
+            consistent = type(accepted) in (int, bool) and accepted == 0
+        else:
+            consistent = (status in ("queued", "in_queue", "in_progress", "completed", "failed")
+                          and type(accepted) in (int, bool) and accepted == 1)
+        collections = ("collecting", "saved", "failed") if status == "completed" else ("pending",)
+        if not consistent or result["collection"] not in collections:
+            raise ValueError("apimart_response_unknown")
+        if result["collection"] == "saved" and (
+                type(result.get("size")) is not int or result["size"] <= 0
+                or not isinstance(result.get("sha256"), str) or not re.fullmatch("[0-9a-f]{64}", result["sha256"])):
+            raise ValueError("apimart_response_unknown")
         return result
 
     def submit(self, org, task, request, resolve=None):
@@ -242,7 +260,11 @@ class APIMartAdapter:
         try:
             result = self.exchange(org, project, "", body)
         except httpx.TransportError:
-            result = self.lookup(org, project, task)
+            # A rejected lookup says nothing about acceptance of the earlier POST.
+            try:
+                result = self.lookup(org, project, task)
+            except ValueError as exc:
+                raise ValueError("apimart_response_unknown") from exc
         if result["task_id"] != task or result["model"] != request["model"]:
             raise ValueError("gateway_identity_mismatch")
         return result

@@ -172,3 +172,66 @@ def test_video_order(tmp_path, monkeypatch, model, fail_first):
     executor.client.close()
     executor.higgsfield.client.close()
     executor.grok.download_client.close()
+
+
+def test_lookup_denied_after_timeout_preserves_order(tmp_path, monkeypatch):
+    from app.tasks import TaskConflict
+    from app.providers.apimart import APIMartAdapter
+    from app.providers.apimart_orders import APIMartOrders
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    actor = dict(organization_id="org", user_id="user")
+    monkeypatch.setattr("app.providers.apimart_orders.authorize", lambda *args: actor.copy())
+    executor = SimpleNamespace(tasks=TaskStore(tmp_path), client=None, require_channel=Mock())
+    orders = APIMartOrders(executor)
+    fixed = "vfa1_" + uuid7()
+    def resolve(project, kind, asset):
+        return dict(artifact_id=asset, version="original", url="https://media.invalid/fixed")
+    orders._inputs = Mock(return_value=({}, resolve))
+    args = dict(project_id="project", idempotency_key="once", model=PIX, prompt="sky",
+                references={"images": [dict(artifact_id=fixed)]}, mode="reference",
+                duration_seconds=5, aspect_ratio="16:9", channel_account_id="account")
+    receipt = dict(call_id=str(uuid.uuid4()), model=PIX, status="queued", accepted=1, collection="pending",
+                   estimate_usd="0.25", rate_version="test", settlement_usd=None)
+    calls = []
+    def channel(req):
+        calls.append(req.method)
+        if req.method == "POST":
+            body = json.loads(req.content)
+            assert not {"price_ceiling", "budget_limit"} & body.keys()
+            receipt["task_id"] = body["task_id"]
+            raise httpx.ReadTimeout("lost")
+        if len(calls) == 2:
+            return httpx.Response(403)
+        if len(calls) == 3:
+            return httpx.Response(200, json=dict(receipt, status="failed", accepted=None))
+        if len(calls) == 4:
+            return httpx.Response(200, content=b'{"status":"rejected",' + json.dumps(receipt).encode()[1:])
+        if len(calls) == 5:
+            return httpx.Response(200, json={"model": PIX, "call_id": receipt["call_id"]})
+        if len(calls) == 6:
+            return httpx.Response(200, json=dict(receipt, status="completed", collection="saved"))
+        return httpx.Response(200, json=receipt)
+
+    with httpx.Client(transport=httpx.MockTransport(channel)) as client:
+        executor.apimart = APIMartAdapter(client, orders=orders, env={
+            "APIMART_VIDEO_CHANNEL_URL": "https://channel.invalid", "APIMART_VIDEO_EXECUTION_TOKEN": "x"*40})
+        original = executor.apimart.create(**args)
+        assert original.runtime_stage == "submission_unknown" and original.status == "queued"
+        historical = dict(original.request, price_ceiling="1", budget_limit="1")
+        digest = hashlib.sha256(json.dumps(historical, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        original = executor.tasks.update(original, request=historical, input_digest=digest)
+        orders._inputs.side_effect = AssertionError("must not rebind media")
+        assert executor.apimart.create(**args).video_task_id == original.video_task_id
+        with pytest.raises(TaskConflict):
+            executor.apimart.create(**dict(args, channel_account_id="other"))
+        for _ in range(4):
+            assert orders.status(original).runtime_stage == "submission_unknown"
+        recovered = orders.status(original)
+        assert recovered.runtime_task_id == receipt["call_id"]
+        assert recovered.runtime_stage == "remote_pending"
+        receipt.update(status="rejected", accepted=0)
+        assert orders.status(recovered).runtime_stage == "remote_pending"
+        assert calls == ["POST"] + ["GET"]*7
+        orders._inputs.assert_called_once()

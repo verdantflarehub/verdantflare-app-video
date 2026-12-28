@@ -52,7 +52,9 @@ class APIMartAdapterTests(unittest.TestCase):
                 self.assertEqual(json.loads(req.content)["operation_id"], "task")
                 raise httpx.ReadTimeout("lost")
             self.assertEqual(req.url.path, "/v1/calls/by-idempotency/task")
-            return httpx.Response(200, json={"task_id": "task", "model": PIX, "call_id": CALL})
+            return httpx.Response(200, json=dict(task_id="task", model=PIX, call_id=CALL,
+                status="queued", accepted=1, collection="pending", estimate_usd=None, rate_version="unknown",
+                settlement_usd=None))
         with httpx.Client(transport=httpx.MockTransport(handler)) as client:
             result = APIMartAdapter(client, env=ENV).submit("org", "task", request())
         self.assertEqual(result["call_id"], CALL)
