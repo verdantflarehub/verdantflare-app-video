@@ -297,24 +297,28 @@ def processing_basis(service, args):
     if service in ("depth", "interpolate"):
         from .processing_fixed import parameters
         return parameters(service, args)
-    if service == "lipsync":
-        if args.get("audio_mix_mode", "driver_wav") not in ("driver_wav", "source_audio", "mute"):
-            raise ValueError("audio_mix_mode")
-        steps = args.get("inference_steps", 20)
-        if not 10 <= steps <= 50:
-            raise ValueError("inference_steps")
-        if not 1 <= args.get("guidance_scale", 1.5) <= 3:
-            raise ValueError("guidance_scale")
-        return dict(inference_steps=steps)
+    if service in ("motion_transfer", "character_swap", "lipsync"):
+        seed = args.get("seed", 0)
+        if type(seed) is not int or not 0 <= seed <= 0x7fffffff:
+            raise ValueError("seed")
+    if service in ("lipsync", "character_swap"):
+        from .character_swap import validate_swap_options
+        from .lipsync import validate_lipsync_options
+        try:
+            if service == "lipsync":
+                return dict(inference_steps=validate_lipsync_options(args)["inference_steps"])
+            return dict(resolution_preset=validate_swap_options(args)["resolution_preset"])
+        except ValueError as exc:
+            field = str(exc).removeprefix("invalid_").removeprefix("unsupported_")
+            raise ValueError(field if field in args else "prompt") from None
     if service == "motion_transfer":
+        if args.get("audio_mode", "preserve_source") not in ("preserve_source", "mute"):
+            raise ValueError("audio_mode")
         mode = args.get("environment_mode", "model_default")
         if mode not in ("model_default", "reference_image") or (mode == "reference_image") != bool(args.get("environment_image_artifact_id")):
             raise ValueError("environment_mode")
-    if service == "character_swap" and not args["prompt"].strip():
-        raise ValueError("prompt")
     fields = {
         "regenerate_2k": ("grid_mode", ("budget_1440p", "exact_2x")),
-        "character_swap": ("resolution_preset", ("768p", "480p")),
         "motion_transfer": ("quality_preset", ("standard", "draft")),
     }
     key, choices = fields[service]

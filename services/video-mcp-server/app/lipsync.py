@@ -34,6 +34,11 @@ def validate_lipsync_request(payload: dict) -> dict:
         value = request[key]
         if not isinstance(value, str) or not re.fullmatch(pattern, value):
             raise ValueError(f"invalid_{key}")
+    return validate_lipsync_options(request)
+
+
+def validate_lipsync_options(options: dict) -> dict:
+    request = options.copy()
     steps = request.setdefault("inference_steps", 20)
     if type(steps) is not int or not 10 <= steps <= 50:
         raise ValueError("invalid_inference_steps")

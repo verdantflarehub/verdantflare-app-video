@@ -32,6 +32,11 @@ def validate_swap_request(payload: dict) -> dict:
         value = request[key]
         if not isinstance(value, str) or not re.fullmatch(pattern, value):
             raise ValueError(f"invalid_{key}")
+    return validate_swap_options(request)
+
+
+def validate_swap_options(options: dict) -> dict:
+    request = options.copy()
     prompt = request["prompt"]
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16384:
         raise ValueError("invalid_prompt")

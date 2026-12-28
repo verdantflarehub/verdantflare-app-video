@@ -108,6 +108,37 @@ def test_direct_h3_quote_checks_worker_specs_without_reading_media():
         assert not executor.mock_calls
 
 
+def test_fixed_operator_budget_options():
+    src = "vfa1_01990000-0000-7000-8000-000000000001"
+    ref = "vfa1_01990000-0000-7000-8000-000000000002"
+    inputs = dict(source_artifact_id=src, character_image_artifact_id=ref)
+    executor = Mock()
+    with (patch.object(server, "authorize", return_value={}),
+          patch.object(server, "executor", executor),
+          patch("app.tela_inputs.resolve", side_effect=AssertionError("fetched media")),
+          patch.object(operator_forward, "forward", side_effect=AssertionError("submitted")),
+          patch.object(operator_forward, "operator_url", return_value="https://external.invalid")):
+        for name, args, invalid in (
+            ("motion_transfer", inputs, dict(audio_mode="bad", character_image_artifact_id="bad")),
+            ("character_swap", dict(inputs, prompt="private", lora_strength=1.2),
+             dict(prompt="<Picture 2>", lora_strength=2, seed_mode="random", turbo_variant="bad",
+                  character_lora_version="bad")),
+            ("lipsync", dict(source_video_artifact_id=src, audio_artifact_id=ref),
+             dict(audio_artifact_id="bad", guidance_scale=4, inference_steps=51, audio_mix_mode="bad")),
+        ):
+            for suffix in (("",) if name == "motion_transfer" else ("", ".generate")):
+                tool = "video." + name + suffix
+                result = query(tool, **args, seed=2**31-1)
+                assert result["status"] == "unknown"
+                assert all(s not in json.dumps(result) for s in ("private", "seed", "vfa1_"))
+                for field, value in [*invalid.items(), ("seed", -1), ("seed", 2**31)]:
+                    error = query(tool, **{**args, field: value})["error"]
+                    # The shared media guard rejects malformed references before tool validation.
+                    expected = "parameters" if field.endswith("_artifact_id") else field
+                    assert error == {"code": "invalid_argument", "field": "arguments." + expected}
+        assert not executor.mock_calls
+
+
 def test_invalid_operator_specs():
     with (patch.object(server, "authorize", return_value={}),
           patch.object(operator_forward, "operator_url", return_value="http://operator.invalid")):
