@@ -28,7 +28,16 @@ def project(monkeypatch):
         if req.url.host == "grok.invalid":
             assert req.url.path == "/v1/budget"
             assert req.headers["X-Organization-Id"] == "org"
-            return httpx.Response(200, json={"unit": "USD", "amount": "0.05"})
+            body = json.loads(req.content)
+            spec = dict(duration_seconds=5, resolution="720p", mode="text_to_video",
+                        reference_count=0, aspect_ratio="16:9")
+            identity = dict(operation="video.generate", model_id=executor.grok.model)
+            if body == dict(action="list", operation="video.generate"):
+                model = dict(identity, unit="USD", **{k: [v] for k, v in spec.items()})
+                return httpx.Response(200, json=dict(source="grok", models=[model]))
+            assert body == dict(identity, action="quote", count=1, spec=spec)
+            return httpx.Response(200, json=dict(identity, source="grok", count=1, status="estimated",
+                                                 unit="USD", amount="0.05", reason=None))
         assert req.url.host == "project.invalid" and req.url.port == 8443
         assert req.headers["X-User-Id"] == "user"
         assert req.headers["X-Organization-Id"] == "org"
@@ -38,7 +47,12 @@ def project(monkeypatch):
             return httpx.Response(200, json={})
         assert req.url.path == "/internal/v1/project/budget_access"
         write = args.get("require_write", False)
-        assert args == ({"project_id": "p", "require_write": True} if write else {"project_id": "p"})
+        expected = {"project_id": faults.get("project_id", "p")}
+        if write:
+            expected["require_write"] = True
+        if "revision_id" in faults:
+            expected["revision_id"] = faults["revision_id"]
+        assert args == expected
         faults.setdefault("writes", []).append(write)
         status = faults.get("status", 200)
         quote = dict(tool="project.open", status="free", reason=None, items=[], points=None,
@@ -70,7 +84,7 @@ def test_quote_and_nested_provider_use_only_access_probe(project):
     paths, faults = project
     result = query("video.create", prompt="test", route="grok")
     assert result["items"] == [{"source": "grok", "unit": "USD", "amount": "0.05"}]
-    assert paths == [ACCESS, ACCESS, "/v1/budget"]
+    assert paths == [ACCESS, ACCESS, "/v1/budget", "/v1/budget"]
     assert faults["writes"] == [True, True]
     assert query("video.preflight", prompt="test", route="grok")["status"] == "free"
     assert query("video.status", idempotency_key="test")["status"] == "free"
@@ -101,3 +115,41 @@ def test_no_fallback_to_open_or_provider(project, fault, code):
     result = query("video.create", prompt="test", route="grok")
     assert result["error"]["code"] == code
     assert paths == [ACCESS]
+
+
+def test_fixed_shot_budget_permissions_and_locators(project):
+    from app.artifact_output import uuid7
+
+    paths, faults = project
+    pid, revision, fixed = uuid7(), uuid7(), "vfa1_" + uuid7()
+    task = "vec-20261228075351-0371"
+    faults.update(project_id=pid, revision_id=revision)
+    candidate = dict(project_id=pid, expected_revision_id=revision, task_id=task,
+                     expected_sha256="a" * 64, direction="promo")
+    tool = "video.archive_candidate"
+    for args in (candidate, dict(candidate, operation_id=uuid7())):
+        assert query(tool, **args)["status"] == "free"
+    for code in (403, 404):
+        faults["status"] = code
+        assert query(tool, **candidate)["error"]["code"] == "project_access_denied"
+    assert faults["writes"] == [True] * 4
+    faults.pop("status")
+    faults.pop("revision_id")
+    frame = dict(project_id=pid, artifact_id=fixed, source_sha256="b" * 64, route="h3-singularity",
+                 model="minimax-h3-ref2va", quality_profile="du-0", aspect_ratio="9:16", duration_seconds=8)
+    result = dict(project_id=pid, task_id=task, artifact_id=fixed)
+    for name, args in (("video.prepare_first_frame", frame), ("video.inspect_result", result)):
+        quote = query(name, **args)
+        assert quote["status"] == "free" and fixed not in json.dumps(quote)
+    assert faults["writes"][-2:] == [True, False]
+    for name, args, key in (
+        (tool, candidate, "operation_id"), (tool, candidate, "expected_revision_id"),
+        (tool, candidate, "expected_sha256"), (tool, candidate, "task_id"),
+        ("video.prepare_first_frame", frame, "artifact_id"), ("video.prepare_first_frame", frame, "source_sha256"),
+        ("video.inspect_result", result, "task_id"), ("video.inspect_result", result, "artifact_id"),
+    ):
+        err = query(name, **{**args, key: "bad"})["error"]
+        # Media locators are rejected by the outer privacy check before dispatch.
+        field = "parameters" if key == "artifact_id" else key
+        assert err == {"code": "invalid_argument", "field": "arguments." + field}
+    assert paths == [ACCESS] * 6

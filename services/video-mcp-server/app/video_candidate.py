@@ -10,10 +10,23 @@ from .delivery import project_head
 from .imports import SHA256, UUID7
 
 
+def invalid_candidate(project, revision, task, digest, direction, operation=None):
+    for key, value in (("project_id", project), ("expected_revision_id", revision)):
+        if not UUID7.fullmatch(value):
+            return key
+    if operation is not None and not UUID7.fullmatch(operation):
+        return "operation_id"
+    if not SHA256.fullmatch(digest):
+        return "expected_sha256"
+    if not h3_history._ID.fullmatch(task):
+        return "task_id"
+    if direction not in ("promo", "advertisement", "brand_film", "music_video"):
+        return "direction"
+    return None
+
+
 def collect(executor, project, revision, operation, task, digest, direction, restricted):
-    if (not all(UUID7.fullmatch(v) for v in (project, revision, operation))
-            or not SHA256.fullmatch(digest) or not h3_history._ID.fullmatch(task)
-            or direction not in ("promo", "advertisement", "brand_film", "music_video")):
+    if not operation or invalid_candidate(project, revision, task, digest, direction, operation):
         raise ValueError("invalid_candidate")
     actor, head = project_head(executor.client, project, require_write=True)
     manifest = head["manifest"]

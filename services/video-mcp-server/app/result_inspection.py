@@ -76,9 +76,18 @@ def _probe(path):
         raise ValueError("inspection_decode_failed") from exc
 
 
+def invalid_target(project_id, task_id, artifact_id):
+    if not UUID7.fullmatch(project_id):
+        return "project_id"
+    if not h3_history._ID.fullmatch(task_id):
+        return "task_id"
+    if not artifact_id.startswith("vfa1_") or not UUID7.fullmatch(artifact_id[5:]):
+        return "artifact_id"
+    return None
+
+
 def inspect(executor, restricted, project_id, task_id, artifact_id):
-    if (not UUID7.fullmatch(project_id) or not h3_history._ID.fullmatch(task_id)
-            or not artifact_id.startswith("vfa1_") or not UUID7.fullmatch(artifact_id[5:])):
+    if invalid_target(project_id, task_id, artifact_id):
         raise ValueError("invalid_request")
     actor = delivery.authorize(executor.client, project_id, require_write=False)
     record = h3_history.get(executor.tasks, task_id, read_client=executor.client, processing=True)

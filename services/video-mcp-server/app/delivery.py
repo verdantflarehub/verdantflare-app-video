@@ -130,12 +130,16 @@ def _check_access_response(response, rid, write):
         raise ValueError("invalid project access decision")
 
 
-def authorize(client, project_id, authority=None, *, require_write=True):
+def authorize(client, project_id, authority=None, *, require_write=True, budget_revision=None):
     if not BUDGET_ACCESS.get():
+        if budget_revision is not None:
+            raise ValueError("budget revision outside quote")
         actor, _ = _open_project(client, project_id, authority, require_write=require_write)
         return actor
     try:
         actor, url, headers, args = _project_request(project_id, authority, require_write)
+        if budget_revision is not None:
+            args["revision_id"] = budget_revision
         headers["Accept-Encoding"] = "identity"
         with client.stream("POST", url + "/internal/v1/project/budget_access", headers=headers,
                            json=args, timeout=15, follow_redirects=False) as response:

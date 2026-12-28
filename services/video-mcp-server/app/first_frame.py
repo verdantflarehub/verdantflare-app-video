@@ -62,13 +62,27 @@ def _write(image, target, fit, geometry, path):
             raise ValueError("frame_fit_unavailable")
 
 
+def invalid_frame(project_id, artifact_id, source_sha256, route, model, quality_profile,
+                  aspect_ratio, duration_seconds):
+    if not UUID7.fullmatch(project_id):
+        return "project_id"
+    if not artifact_id.startswith("vfa1_") or not UUID7.fullmatch(artifact_id[5:]):
+        return "artifact_id"
+    if not SHA256.fullmatch(source_sha256):
+        return "source_sha256"
+    if route != "h3-singularity":
+        return "route"
+    if quality_profile != route_quality_profile(route):
+        return "quality_profile"
+    error = direct_h3_error(route, model, "first frame", duration_seconds, aspect_ratio,
+                            {"images": [{"artifact_id": artifact_id}]}, None)
+    return error[0] if error else None
+
+
 def prepare(executor, ratings, *, project_id, artifact_id, source_sha256, route, model,
             quality_profile, aspect_ratio, duration_seconds, fit="auto", plan_digest="", decision_ref=""):
-    if (not UUID7.fullmatch(project_id) or not artifact_id.startswith("vfa1_")
-            or not UUID7.fullmatch(artifact_id[5:]) or not SHA256.fullmatch(source_sha256)
-            or route != "h3-singularity" or quality_profile != route_quality_profile(route)
-            or direct_h3_error(route, model, "first frame", duration_seconds, aspect_ratio,
-                               {"images": [{"artifact_id": artifact_id}]}, None)):
+    if invalid_frame(project_id, artifact_id, source_sha256, route, model, quality_profile,
+                     aspect_ratio, duration_seconds):
         raise ValueError("invalid_request")
     actor = delivery.authorize(executor.client, project_id, require_write=True)
 

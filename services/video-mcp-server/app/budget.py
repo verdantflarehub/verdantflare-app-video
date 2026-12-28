@@ -347,7 +347,8 @@ def _estimate(executor, authorize, tool, args, schema):
         if key in args:
             return {"error": {"code": "unsupported_parameter", "field": key,
                               "message": "Update the client and use video.budget."}}
-    required = [k for k in schema.get("required", []) if k != "idempotency_key"]
+    execution_key = "operation_id" if tool == "video.archive_candidate" else "idempotency_key"
+    required = [k for k in schema.get("required", []) if k != execution_key]
     for key in required:
         if key not in args:
             return invalid(key)
@@ -376,12 +377,32 @@ def _estimate(executor, authorize, tool, args, schema):
     project = args.get("project_id")
     if "project_id" in required and not (project or "").strip():
         return invalid("project_id")
+    access = {}
+    if tool == "video.archive_candidate":
+        from .video_candidate import invalid_candidate
+        field = invalid_candidate(project, args["expected_revision_id"], args["task_id"],
+                                  args["expected_sha256"], args["direction"], args.get("operation_id"))
+        if field:
+            return invalid(field)
+        access["budget_revision"] = args["expected_revision_id"]
+    elif tool == "video.prepare_first_frame":
+        from .first_frame import invalid_frame
+        field = invalid_frame(project, args["artifact_id"], args["source_sha256"], args["route"],
+                              args["model"], args["quality_profile"], args["aspect_ratio"], args["duration_seconds"])
+        if field:
+            return invalid(field)
+    elif tool == "video.inspect_result":
+        from .result_inspection import invalid_target
+        field = invalid_target(project, args["task_id"], args["artifact_id"])
+        if field:
+            return invalid(field)
     service = tool.removesuffix(".generate").removeprefix("video.")
     processing = service in PROCESSING
     actor = None
     if project:
         try:
-            actor = authorize(executor.client, project, require_write=tool in GENERATORS | SHOTS | {"video.prepare_first_frame"} or processing)
+            write = processing or tool in GENERATORS | SHOTS | {"video.prepare_first_frame", "video.archive_candidate"}
+            actor = authorize(executor.client, project, require_write=write, **access)
         except (ValueError, PermissionError, httpx.HTTPError):
             return {"error": {"code": "project_access_denied"}}
     if tool in GENERATORS or tool == "video.preflight":
