@@ -16,6 +16,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 from PIL import Image, ImageOps
 
+from .quote_identity import budget_token
 from .budget_catalog import budget_response, supports_quote
 from ..generation_orders import matches_native
 from ..native_orders import finish_download, has_download, transfer
@@ -214,7 +215,7 @@ class GoogleVideoAdapter:
             return None
         def read(data):
             response = self.executor.client.post(self.channel_url + "/v1/budget",
-                headers={"Authorization": "Bearer " + self.channel_token,
+                headers={"Authorization": "Bearer " + budget_token("google", self.channel_token),
                          "X-Organization-Id": actor["organization_id"], "X-Caller-Id": "video-mcp"},
                 json=data, timeout=3, follow_redirects=False)
             check_response(response, "google", accepted=False)

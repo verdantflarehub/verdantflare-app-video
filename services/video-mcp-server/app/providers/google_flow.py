@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .quote_identity import budget_token
 from .budget_catalog import budget_response, decode_receipt, supports_quote
 from ..execution_fields import reject_pending, submitted
 from ..channel_errors import ChannelError, channel_error
@@ -235,6 +236,8 @@ class GoogleFlowAdapter(MembershipAccess):
         if not self.enabled or not self.configured():
             return None
         headers = self.headers(request["project_id"], self.authorize_member(actor))
+        headers["Authorization"] = "Bearer " + budget_token("google-flow", self.token)
+        headers["X-Caller-Id"] = "video-mcp"
         operation = "video.generate"
 
         def read(action, **fields):
