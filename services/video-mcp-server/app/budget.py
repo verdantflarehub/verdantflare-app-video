@@ -466,6 +466,8 @@ def _estimate(executor, authorize, tool, args, schema):
         for field in ("audio_guidance", "image_guidance", "image_guides"):
             if args.get(field) is not None:
                 return invalid(field)
+        if route == "jimeng" and args.get("quality_profile") is not None:
+            return invalid("quality_profile")
         if args.get("channel_account_id") is not None:
             if route in {"higgsfield", "comfyui"}:
                 return invalid("channel_account_id")

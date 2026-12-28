@@ -47,11 +47,11 @@ def frame_pair(args):
     return [{"purpose": role, "artifact_id": by_role[role]} for role in ROLES if role in by_role]
 
 
-def bind_pair(executor, authorize, args, frames):
+def frame_mode(route, args, frames):
     from .providers.higgsfield import KLING_PREVIEW
     from .providers.jimeng import MODES
 
-    project, route, model = args.get("project_id"), args.get("route") or executor.runtime_route, args.get("model")
+    model = args.get("model")
     supported = (route == "higgsfield" and model in ("minimax_h3", KLING_PREVIEW)
                  or route == "jimeng" and isinstance(model, str) and MODE in MODES.get(model, ()))
     mode = MODE
@@ -64,6 +64,12 @@ def bind_pair(executor, authorize, args, frames):
             supported = mode == "image_to_video" or h3_start(args)
     if not supported:
         raise ValueError("dual_frame_not_supported")
+    return mode
+
+
+def bind_pair(executor, authorize, args, frames):
+    project, route = args.get("project_id"), args.get("route") or executor.runtime_route
+    mode = frame_mode(route, args, frames)
     local = []
     for frame in frames:
         role, fixed = frame["purpose"], frame["artifact_id"]

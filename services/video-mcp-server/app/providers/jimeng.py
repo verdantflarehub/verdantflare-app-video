@@ -293,16 +293,23 @@ class JimengAdapter:
         return actor
 
     def budget(self, actor, args, basis):
-        from ..imports import UUID7
+        from .. import cloud_inputs, reference_inputs
+        from ..frame_inputs import frame_mode, frame_pair
+
         model = args.get("model") or "seedance_2_6"
         refs = args.get("references") or {}
-        for values in refs.values():
-            for ref in values:
-                fixed = ref.get("artifact_id") if isinstance(ref, dict) else None
-                if not isinstance(fixed, str) or not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:]):
-                    raise ValueError("invalid_reference")
+        # Match the public input boundary before local IDs are bound. Two
+        # ordinary images are references, not an implicit first/last pair.
+        frames = frame_pair(args)
+        if frames:
+            mode = frame_mode(self.route, args, frames)
+        else:
+            cloud = cloud_inputs.select(self.executor, dict(args, route=self.route))
+            if cloud:
+                reference_inputs.validate(refs, limits(model))
+            mode = (cloud or args).get("mode")
         normalized = self.normalize(model=model, prompt=args.get("prompt"), duration_seconds=basis["duration_seconds"],
-            aspect_ratio=args.get("aspect_ratio"), mode=args.get("mode"), resolution=args.get("resolution"),
+            aspect_ratio=args.get("aspect_ratio"), mode=mode, resolution=args.get("resolution"),
             references=refs, workflow_params=args.get("workflow_params"))
         basis.update(model=model, operation=normalized["operation"])
         basis.update({k: v for k, v in normalized["parameters"].items() if k != "prompt"})

@@ -394,6 +394,46 @@ def test_workflow_controls_rejected_before_video_channel_or_media_access():
         executor.generate.assert_not_called()
 
 
+def test_jimeng_quote_distinguishes_two_references_from_frame_roles():
+    import httpx
+    from app.providers.jimeng import JimengAdapter
+
+    executor = Mock(runtime_route="jimeng")
+    adapter = executor.jimeng = JimengAdapter(executor)
+    adapter.client.close()
+    adapter.client = Mock()
+    adapter.organization = "org"
+    first = "vfa1_01234567-89ab-7def-8123-456789abcdef"
+    second = "vfa1_01234567-89ab-7def-8123-456789abcdee"
+    args = dict(project_id="p", route="jimeng", model="seedance_2_6", prompt="private",
+                aspect_ratio="16:9", duration_seconds=5)
+    row = dict(model_id=args["model"], operation="video.generate", unit="credits")
+    modes = ["reference_to_video", "first_last_frame_to_video"]
+    catalog = dict(source="jimeng", models=[dict(row, mode=modes, resolution=["720p", "1080p"],
+                                                aspect_ratio=["16:9"], duration_seconds=[5])])
+    quote = dict(row, source="jimeng", count=1, amount=None, reason="rate_unknown", status="unknown")
+    with (patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(adapter, "_resolve_endpoint", return_value=("https://gateway.invalid", "unused")),
+          patch("app.reference_inputs.import_station") as files, patch("app.frame_inputs.import_station") as frames):
+        for tool in ("video.create", "video.generate"):
+            for purposes, mode in [(("subject", "style"), modes[0]), (("last_frame", "first_frame"), modes[1])]:
+                refs = dict(images=[dict(artifact_id=first, purpose=purposes[0]),
+                                    dict(artifact_id=second, purpose=purposes[1])])
+                adapter.client.post.side_effect = [httpx.Response(200, json=data) for data in (catalog, quote)]
+                result = query(tool, **args, references=refs)
+                assert result["basis"]["mode"] == mode and result["reason"] == "rate_unknown"
+                body = adapter.client.post.call_args.kwargs["json"]
+                assert body["spec"]["mode"] == mode and "vfa1_" not in json.dumps(body)
+            adapter.client.post.reset_mock()
+            refs["images"][0]["purpose"] = "first_frame"
+            for extra in (dict(references=refs), dict(references={}, quality_profile="du-0")):
+                assert query(tool, **args, **extra)["error"]["code"] == "invalid_argument"
+            adapter.client.post.assert_not_called()
+        files.assert_not_called()
+        frames.assert_not_called()
+        executor.generate.assert_not_called()
+
+
 def test_jimeng_quote_never_exposes_balance_or_source_task():
     import httpx
     from app.providers.jimeng import JimengAdapter
