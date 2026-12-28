@@ -1,11 +1,8 @@
 """Match the exact native quote dimensions before calling a video channel."""
 
 
-def budget_response(response, source, action):
-    """Unusable channel data is an unavailable estimate, not a caller input error."""
-    if response.status_code != 200:
-        return None
-
+def decode_budget(response):
+    """Reject duplicate fields throughout a catalog or quote, including workflow receipts."""
     def unique(pairs):
         obj = dict(pairs)
         if len(obj) != len(pairs):
@@ -16,7 +13,15 @@ def budget_response(response, source, action):
         value = response.json(object_pairs_hook=unique)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(value, dict) or value.get("source") != source:
+    return value if isinstance(value, dict) else None
+
+
+def budget_response(response, source, action):
+    """Unusable channel data is an unavailable estimate, not a caller input error."""
+    if response.status_code != 200:
+        return None
+    value = decode_budget(response)
+    if value is None or value.get("source") != source:
         return None
     if action == "list":
         return value if value.keys() == {"source", "models"} and isinstance(value["models"], list) else None
