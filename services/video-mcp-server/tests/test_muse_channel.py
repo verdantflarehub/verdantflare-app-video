@@ -81,3 +81,18 @@ def test_ext_requires_explicit_apimart_and_preserves_its_pricing():
         provider.apimart.orders.preflight.return_value = {"estimate_usd": "0.50"}
         assert price(dict(args, route="apimart"))["items"][0]["source"] == "apimart"
         provider.apimart.orders.preflight.assert_called_once()
+
+
+@pytest.mark.parametrize("field", [
+    "budget_limit", "budget_unit", "price_ceiling", "budget_per_call", "total_budget",
+    "points", "platform_points", "budget", "approval", "approved", "approval_id",
+    "quote_id", "budget_approved",
+])
+def test_no_pricing_controls_reach_private_orders(field):
+    orders = Mock(media="video")
+    model = "muse-video-2"
+    parameters = {"route": "muse", "model": model, field: None}
+    with pytest.raises(ValueError, match="unsupported_parameter"):
+        muse.submit_intent(orders, task="t", key="k", account="a", model=model,
+                           operation="generate", parameters=parameters)
+    orders.submit.assert_not_called()
