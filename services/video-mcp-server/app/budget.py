@@ -466,7 +466,7 @@ def _estimate(executor, authorize, tool, args, schema):
     duration = args.get("duration_seconds", 5)
     if type(duration) is not int or duration < 1:
         return invalid("duration_seconds")
-    if not args.get("prompt", "").strip() and route != "jimeng":
+    if not args.get("prompt", "").strip() and route not in {"jimeng", "apimart"}:
         return invalid("prompt")
     refs = args.get("references") or {}
     if not isinstance(refs, dict) or any(not isinstance(values, list) for values in refs.values()):

@@ -72,7 +72,13 @@ class APIMartAdapter:
         model = args.get("model")
         if model not in MODELS:
             return None
-        options = args.get("workflow_params") or {}
+        # Match video_models.wire without resolving files or forwarding names.
+        mode, ratio = args.get("mode"), args.get("aspect_ratio")
+        if not mode or ratio not in RATIOS:
+            raise ValueError("invalid_video_parameters")
+        options = args.get("workflow_params")
+        if options is None:
+            options = {}
         allowed = {"generate_audio"} | ({"source_video_task_id"} if model == MUSE else set())
         if (not isinstance(options, dict) or set(options) - allowed or any(args.get(key) is not None
                 for key in ("quality_profile", "upscale", "audio_guidance", "image_guidance", "seed"))):
@@ -82,10 +88,11 @@ class APIMartAdapter:
         if set(refs) - set(kinds):
             raise ValueError("invalid_references")
         spec = dict(duration_seconds=basis["duration_seconds"], resolution=args.get("resolution") or "720p",
-                    generation_type=args.get("mode") or "text_to_video", audio=options.get("generate_audio", model == MUSE),
+                    generation_type=mode, audio=options.get("generate_audio", model == MUSE),
                     extend="source_video_task_id" in options)
         if spec["extend"]:
             identifier(options["source_video_task_id"])
+        names = set()
         for kind in kinds:
             group = refs.get(kind, [])
             if len(group) > limits(model)[kind]:
@@ -94,8 +101,35 @@ class APIMartAdapter:
                 if not isinstance(ref, dict) or set(ref) - {"artifact_id", "ref_name"}:
                     raise ValueError("invalid_references")
                 identifier(ref.get("artifact_id"))
+                if "ref_name" in ref:
+                    name = ref["ref_name"]
+                    if (model != PIX or mode != "reference" or not isinstance(name, str)
+                            or not re.fullmatch(r"[^@\s]+", name) or name in names):
+                        raise ValueError("invalid_reference_name")
+                    names.add(name)
             spec[kind[:-1] + "_count"] = len(group)
-        if model == MUSE:
+        images, videos = spec["image_count"], spec["video_count"]
+        prompt = args["prompt"]
+        if model == PIX:
+            if mode == "frame":
+                if ratio != "auto":
+                    raise ValueError("invalid_aspect_ratio")
+            elif ratio == "auto" and not (images or videos):
+                raise ValueError("invalid_aspect_ratio")
+            if mode == "reference":
+                for match in re.finditer(r"@([^@\s]+)", prompt):
+                    if match[1] not in names or prompt[match.end():match.end()+1] != " ":
+                        raise ValueError("invalid_reference_name")
+            if not prompt.strip() and not (mode == "frame" or (
+                    mode == "reference" and spec["audio_count"] and not images and not videos)):
+                raise ValueError("prompt_required")
+        else:
+            if not prompt.strip():
+                raise ValueError("prompt_required")
+            if ratio == "auto" and mode == "text_to_video":
+                basis["aspect_ratio"] = "16:9"
+            elif ratio == "auto" and not images:
+                raise ValueError("invalid_aspect_ratio")
             names = dict(zip(("Image", "Video", "Audio", "File"), kinds))
             for label, idx in re.findall(r"@(Image|Video|Audio|File)([0-9]+)", args["prompt"]):
                 if not 1 <= int(idx) <= len(refs.get(names[label], [])):

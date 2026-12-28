@@ -76,9 +76,9 @@ def test_apimart_quote_uses_only_rate_inputs():
         if data["action"] == "list":
             return dict(source="apimart", models=[dict(
                 model_id=m, operation="video.generate", unit="USD", duration_seconds=[5],
-                resolution=["720p"], generation_type=["text_to_video", "reference"],
+                resolution=["720p"], generation_type=["text_to_video", "reference", "frame"],
                 audio=[False, True], extend=[False], image_count=[0, 1], video_count=[0],
-                audio_count=[0], document_count=[0])
+                audio_count=[0, 1], document_count=[0])
                 for m in (PIX, MUSE)])
         return dict(source="apimart", model_id=data["model_id"], operation="video.generate", count=1,
                     unit="USD", status="estimated", reason=None, amount="0.25")
@@ -96,7 +96,20 @@ def test_apimart_quote_uses_only_rate_inputs():
         result = query("video.create", **dict(invalid, mode="reference", references=dict(images=[ref])))
         assert result["status"] == "estimated"
         assert executor.client.post.call_args.kwargs["json"]["spec"]["image_count"] == 1
-        for value in ("private scene", "acct", "vfa1_", "@Image1"):
+        frame = dict(args, mode="frame", prompt="", references={"images": [ref]}, aspect_ratio="auto")
+        audio = dict(args, mode="reference", prompt="", references={"audios": [ref]})
+        named = dict(args, mode="reference", prompt="@hero moves", references={"images": [dict(ref, ref_name="hero")]})
+        for valid in (frame, audio, named):
+            assert query("video.create", **valid)["status"] == "estimated"
+        assert query("video.create", **dict(args, model=MUSE, aspect_ratio="auto"))["basis"]["aspect_ratio"] == "16:9"
+        before = executor.client.post.call_count
+        for bad in (dict(frame, aspect_ratio="16:9"), dict(audio, aspect_ratio="auto"),
+                    dict(named, prompt="@other moves"), dict(named, prompt="@hero"),
+                    dict(named, prompt=""), dict(named, model=MUSE), dict(args, prompt=""),
+                    dict(named, references={"images": [dict(ref, ref_name="hero")]*2})):
+            assert query("video.create", **bad)["error"]["code"] == "invalid_argument"
+        assert executor.client.post.call_count == before
+        for value in ("private scene", "acct", "vfa1_", "@Image1", "hero"):
             assert value not in repr(executor.client.post.call_args_list)
         for status, code in [(401, "authorization_required"), (403, "forbidden")]:
             executor.client.post.reset_mock()
