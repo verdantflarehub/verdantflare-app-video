@@ -519,6 +519,13 @@ test('model view keeps personal Muse and APIMart states separate after a groupin
     groups:[{id:'model:same-model',entries}]};
   view.filters.view = 'models';
   view.set(data);
+  const before = nodes['[data-catalog-results]'].innerHTML.split('<article').slice(1);
+  assert.equal(before.length, 2);
+  assert.match(before[0], /APIMart[\s\S]*data-execution-state="ready"/);
+  assert.match(before[1], /Muse[\s\S]*data-execution-state="disabled"/);
+  assert.doesNotMatch(before[1], /APIMart|data-execution-state="ready"/);
+  assert.match(nodes['[data-catalog-count]'].textContent, /2 渠道 \/ 2 张模型卡 \/ 2 条能力/);
+  assert.equal(data.groups.length, 1);
   view.set({...data,groups:[
     {id:'model:same-model',entries:[entries[0]]},
     {id:'entry:muse:shared',entries:[entries[1]]}
@@ -533,6 +540,12 @@ test('model view keeps personal Muse and APIMart states separate after a groupin
   view.renderResults();
   assert.doesNotMatch(html(), /APIMart|data-execution-state="ready"/);
   assert.match(html(), /data-execution-state="disabled"/);
+  // Channel revocation can arrive before the next grouping snapshot.
+  view.set({...data, channels:[data.channels[0]]});
+  assert.equal(view.filters.channel, 'all');
+  assert.match(html(), /APIMart[\s\S]*data-execution-state="ready"/);
+  assert.doesNotMatch(html(), /Muse|data-execution-state="disabled"/);
+  assert.match(nodes['[data-catalog-count]'].textContent, /1 渠道 \/ 1 张模型卡 \/ 1 条能力/);
 });
 
 test('same snapshot refreshes Muse model status, specifications and removal', () => {

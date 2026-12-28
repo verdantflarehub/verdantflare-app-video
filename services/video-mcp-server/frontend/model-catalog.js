@@ -71,6 +71,15 @@
     if (!match || base.length !== 2 || modeFor(entry) !== mode || base[1] !== modes[mode]) return null;
     return `${channel.id}:${match[1]}:${base[0]}`;
   };
+  // Older snapshots can group the personal channel with a supplier. Preserve
+  // the supplier group and give each personal entry its own status and specs.
+  const separateMuse = groups => groups.flatMap(group => {
+    if (group.entries.length < 2 || !group.entries.some(e => e.channel_id === 'muse')) return [group];
+    const others = group.entries.filter(e => e.channel_id !== 'muse');
+    const personal = group.entries.filter(e => e.channel_id === 'muse')
+      .map(e => ({id:`entry:muse:${e.entry_id}`, entries:[e]}));
+    return others.length ? [{...group, entries:others}, ...personal] : personal;
+  });
   const displayRows = rows => {
     const counts = new Map();
     for (const row of rows) if (row.entries.length === 1) {
@@ -323,6 +332,7 @@
     set(data) {
       if (data.state === 'error') { this.data = null; this.failure(); return; }
       this.root.querySelector('[data-stale]')?.remove?.();
+      data = {...data, groups:separateMuse(data.groups)};
       const channels = [...data.channels].sort((a,b)=>channelRank(a.id)-channelRank(b.id));
       if (this.data && this.data.snapshot_id === data.snapshot_id &&
           JSON.stringify(this.data.channels) === JSON.stringify(channels) &&
