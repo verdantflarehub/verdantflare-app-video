@@ -75,7 +75,15 @@ class TestVideoWujieDashboard(unittest.TestCase):
         headers = {"Authorization":"Bearer video-test", "X-Organization-Id":actor["organization_id"],
                    "X-User-Id":actor["user_id"]}
         other = uuid7()
-        foreign = {**headers, "X-User-Id":other}
+        peer = {**headers, "X-User-Id":other}
+        foreign = {**headers, "X-User-Id":uuid7()}
+        outside = {**headers, "X-Organization-Id":uuid7()}
+
+        def project_open(req):
+            self.assertEqual(req.url.path, "/internal/v1/project/open")
+            self.assertEqual(json.loads(req.content)["project_id"], project)
+            allowed = req.headers["X-User-Id"] in {actor["user_id"], other}
+            return httpx.Response(200 if allowed else 403, json={})
         for service in ("google", "grok", "fal", "apimart"):
             with self.subTest(service=service):
                 ref = dict(store_id=uuid7(),artifact_id=uuid7(),version_id=uuid7())
@@ -90,15 +98,19 @@ class TestVideoWujieDashboard(unittest.TestCase):
                 self.assertFalse(uses_order_film(task.model_copy(update={"provider_state":{}})))
                 version = dict(ref,source=source(task),organization_id=actor["organization_id"],
                                created_by=actor["user_id"],size=7,sha256=media["sha256"],mime="video/mp4")
+                readers = []
                 def metadata(req):
                     self.assertEqual(req.method,"GET")
-                    self.assertEqual(req.headers["X-User-Id"],actor["user_id"])
+                    readers.append(req.headers["X-User-Id"])
+                    self.assertEqual(req.headers["X-Organization-Id"],actor["organization_id"])
                     self.assertEqual(req.url.path,"/v2/artifacts/"+ref["version_id"])
                     return httpx.Response(200,json=version)
                 client = httpx.Client
                 url = "/api/tasks/"+task.video_task_id
                 fixed = "vfa1_"+ref["version_id"]
-                with mock.patch("httpx.Client",side_effect=lambda **kw:client(transport=httpx.MockTransport(metadata))), \
+                with client(transport=httpx.MockTransport(project_open)) as projects, \
+                     mock.patch.object(self.executor, "client", projects), \
+                     mock.patch("httpx.Client",side_effect=lambda **kw:client(transport=httpx.MockTransport(metadata))), \
                      mock.patch.object(self.executor, "result", side_effect=AssertionError):
                     detail = self.client.get(url,headers=headers)
                     self.assertEqual(detail.status_code,200,detail.text)
@@ -108,8 +120,15 @@ class TestVideoWujieDashboard(unittest.TestCase):
                         self.assertNotIn(secret,detail.text)
                     self.assertEqual(self.client.get(url+"/receipt",headers=headers).json()["artifact_id"],fixed)
                     self.assertEqual(self.client.get(url+"/order/original",headers=headers).json()["artifact_id"],fixed)
+                    self.assertEqual(set(readers), {actor["user_id"]})
+                    readers.clear()
+                    self.assertEqual(self.client.get(url,headers=peer).json()["artifact_id"],fixed)
+                    self.assertEqual(set(readers), {other})
+                    readers.clear()
                     for suffix in ("", "/receipt", "/order/original", "/thumbnail", "/video-chunk/0"):
-                        self.assertEqual(self.client.get(url+suffix,headers=foreign).status_code,403)
+                        for denied in (foreign, outside):
+                            self.assertEqual(self.client.get(url+suffix,headers=denied).status_code,403)
+                    self.assertEqual(readers, [])
                     for route in (url+"/video-chunk/0",url+"/content","/api/artifacts/"+local.artifact_id+"/chunk/0"):
                         self.assertEqual(self.client.get(route,headers=headers).status_code,410)
                     from app import server
@@ -130,8 +149,9 @@ class TestVideoWujieDashboard(unittest.TestCase):
                     token = CALLER.set(actor)
                     try:
                         sibling = task.model_copy(update={"authority":dict(actor,user_id=other)})
+                        external = task.model_copy(update={"authority":dict(actor,organization_id=outside["X-Organization-Id"])})
                         for rows in ([task,sibling],[sibling,task]):
-                            self.assertEqual(self.dashboard._filter_authorized_records(rows),[task])
+                            self.assertEqual(self.dashboard._filter_authorized_records([external, *rows]),rows)
                     finally:
                         CALLER.reset(token)
                     version["source"] = dict(version["source"],run_id="different")
