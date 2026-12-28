@@ -85,6 +85,11 @@ MODELS = tuple(MODEL_SPECS)
 ROUTE = "google-flow"
 
 
+def validate_account(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value):
+        raise ValueError("invalid_channel_account_id")
+
+
 class GoogleFlowAdapter(MembershipAccess):
     route = ROUTE
 
@@ -134,8 +139,7 @@ class GoogleFlowAdapter(MembershipAccess):
         if model not in MODEL_SPECS or quality_profile is not None or resolution is not None:
             raise ValueError("unsupported_parameter")
         if channel_account_id is not None:
-            if not isinstance(channel_account_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", channel_account_id):
-                raise ValueError("invalid_channel_account_id")
+            validate_account(channel_account_id)
         spec = MODEL_SPECS[model]
         if upscale is not None:
             if not isinstance(upscale, str) or upscale not in spec.get("upscales", ()):

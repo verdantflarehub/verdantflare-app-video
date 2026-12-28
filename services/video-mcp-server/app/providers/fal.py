@@ -50,6 +50,13 @@ class FalError(RuntimeError):
     pass
 
 
+def normalize_account(value):
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError("invalid_channel_account") from None
+
+
 class FalAdapter:
     """Server-side fal Queue adapter; provider credentials never enter public records."""
 
@@ -499,10 +506,7 @@ class FalAdapter:
         elif resolution is not None:
             raise ValueError("resolution is not supported for fal H3")
         if channel_account_id is not None:
-            try:
-                request['channel_account_id'] = str(uuid.UUID(channel_account_id))
-            except (ValueError, TypeError, AttributeError):
-                raise ValueError('invalid_channel_account') from None
+            request['channel_account_id'] = normalize_account(channel_account_id)
         if self.gateway_url and self.gateway_token:
             from ..delivery import authorize
             actor = authorize(self.executor.client, project_id)

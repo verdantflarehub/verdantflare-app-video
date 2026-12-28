@@ -466,8 +466,18 @@ def _estimate(executor, authorize, tool, args, schema):
         for field in ("audio_guidance", "image_guidance", "image_guides"):
             if args.get(field) is not None:
                 return invalid(field)
-        if route in {"higgsfield", "comfyui"} and args.get("channel_account_id") is not None:
-            return invalid("channel_account_id")
+        if args.get("channel_account_id") is not None:
+            if route in {"higgsfield", "comfyui"}:
+                return invalid("channel_account_id")
+            if route in {"fal", "google-flow", "apimart"}:
+                from .providers import apimart, fal, google_flow
+                validate = {"fal": fal.normalize_account, "google-flow": google_flow.validate_account,
+                            "apimart": apimart.identifier}[route]
+                args = args.copy()
+                try:
+                    validate(args.pop("channel_account_id"))
+                except ValueError:
+                    return invalid("channel_account_id")
         if route not in {"comfyui", "jimeng", "apimart"} and args.get("workflow_params") is not None:
             return invalid("workflow_params")
         if route != "google-flow" and args.get("upscale") is not None:

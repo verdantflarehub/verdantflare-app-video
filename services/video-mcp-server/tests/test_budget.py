@@ -44,6 +44,9 @@ def test_route_specific_fields_fail_before_channel_lookup():
             ("google-flow", "image_guidance", "reference"),
             ("grok", "audio_guidance", "timeline"),
             ("fal", "workflow_params", {}),
+            ("fal", "channel_account_id", "not-a-uuid"),
+            ("google-flow", "channel_account_id", "account:1"),
+            ("apimart", "channel_account_id", "account/1"),
             ("jimeng", "image_guides", guides),
             ("apimart", "image_guides", guides),
             ("higgsfield", "channel_account_id", "private"),
@@ -53,6 +56,26 @@ def test_route_specific_fields_fail_before_channel_lookup():
                 result = query(tool, route=route, **shared, **{field: value})
                 assert result == {"error": {"code": "invalid_argument", "field": "arguments." + field}}, (route, result)
         assert executor.mock_calls == []
+
+
+def test_account_format_checked_locally_and_removed_before_pricing():
+    executor = Mock()
+    executor.google_flow.budget_spec.return_value = {"model": "veo-lite"}
+    with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}):
+        for route, model, account, reader in (
+            ("fal", "minimax-h3-ref2va", "01912345-6789-7abc-8111-123456789abc", executor.fal.budget),
+            ("google-flow", "veo-lite", "private.flow-1", executor.google_flow.budget_spec),
+            ("apimart", "pixverse-v7", "private:1", executor.apimart.budget),
+        ):
+            for tool in ("video.create", "video.generate"):
+                args = dict(route=route, project_id="p", prompt="test", duration_seconds=5,
+                            model=model, aspect_ratio="16:9", references={})
+                baseline = query(tool, **args)
+                result = query(tool, channel_account_id=account, **args)
+                assert "error" not in result and account not in json.dumps(result)
+                assert result["items"] == baseline["items"]
+                assert account not in repr(executor.mock_calls)
+            assert reader.call_count == 4
 
 
 def test_higgsfield_frame_quote_never_resolves_media():
