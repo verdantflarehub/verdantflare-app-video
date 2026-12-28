@@ -8,11 +8,23 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .budget_catalog import budget_response, supports_quote
+from .budget_catalog import budget_response, decode_receipt, supports_quote
 from ..execution_fields import reject_pending, submitted
 from ..channel_errors import ChannelError, channel_error
 from ..tasks import TaskConflict
 from .membership import MembershipAccess
+
+
+def valid_job_state(state, accepted):
+    # A timeout is not a refusal. Only a definite receipt can close the order.
+    if state in ("dispatching", "submission_unknown"):
+        return accepted is None
+    if state in ("pending", "rejected"):
+        return accepted is False
+    if state in ("running", "succeeded"):
+        return accepted is True
+    return state == "failed" and type(accepted) is bool
+
 
 FLOW_MODEL_HELP = "https://support.google.com/flow/answer/16352836?hl=en"
 
@@ -195,13 +207,16 @@ class GoogleFlowAdapter(MembershipAccess):
                 "X-Organization-Id":actor["organization_id"], "X-Project-Id":project, "X-Project-Write":"true"}
 
     def response(self, response):
-        if response.is_error:
+        if not response.is_success:
             try:
                 code = response.json().get("code")
             except (ValueError, AttributeError):
                 code = None
             raise ChannelError(code or "channel_http_error", source=ROUTE, http_status=response.status_code)
-        return response.json()
+        data = decode_receipt(response)
+        if data is None:
+            raise ValueError("invalid_gateway_response")
+        return data
 
     def payload(self, request):
         args = {"prompt":request["prompt"], "duration":request["duration_seconds"], "aspect":request["aspect_ratio"]}
@@ -328,14 +343,18 @@ class GoogleFlowAdapter(MembershipAccess):
                     raise ValueError("gateway_identity_mismatch")
                 accepted = data["accepted"]
                 stage = data["state"]
+                if (data.get("model", record.request["model"]) != record.request["model"]
+                        or data.get("capability", "video") != "video"
+                        or not valid_job_state(stage, accepted)):
+                    raise ValueError("invalid_gateway_state")
                 state = dict(record.provider_state, accepted=accepted, actual_credits=data.get("credits"))
                 if data.get("upscale_status"):
                     state["upscale_status"] = data["upscale_status"]
                     state["upscale_target"] = data.get("upscale_target")
                 if accepted is None:
                     stage = "submission_unknown"
-                elif type(accepted) is not bool or stage not in {"pending","running","failed","succeeded"}:
-                    raise ValueError("invalid_gateway_state")
+                elif stage == "rejected":
+                    stage = "failed"
                 persisted_stage = "collecting" if (stage == "succeeded" and accepted is True) else stage
                 record = tasks.update(record,runtime_task_id=identity,runtime_stage=persisted_stage,provider_state=state,
                                       status="failed" if stage=="failed" else "running",

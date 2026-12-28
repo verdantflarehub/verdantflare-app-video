@@ -221,6 +221,31 @@ class GoogleFlowTests(unittest.TestCase):
         self.assertEqual(self.poll(rec).runtime_stage,"submission_unknown")
         self.assertEqual(self.posts,1)
 
+    def test_ambiguous_flow_receipts_only_recover_original_job(self):
+        self.loss = "submit"
+        rec = self.create()
+        self.assertEqual(self.poll(rec).runtime_stage, "submission_unknown")
+        body = dict(request_id=self.key, call_id="b"*32, accepted=False, state="failed")
+        raw = json.dumps(body).encode()
+        bad = [b'{"request_id":"other",' + raw[1:], b'{"accepted":true,' + raw[1:],
+               json.dumps(dict(body, accepted=None)).encode(),
+               json.dumps(dict(body, capability="image")).encode(),
+               json.dumps(dict(body, model="other")).encode()]
+        original = self.adapter.client.get
+        for status, content in [(200, value) for value in bad] + [(307, raw)]:
+            def respond(url, **kwargs):
+                if "/v1/jobs/" not in url:
+                    return original(url, **kwargs)
+                self.assertTrue(url.endswith("/v1/jobs/" + self.key))
+                return httpx.Response(status, content=content)
+            with patch.object(self.adapter.client, "get", side_effect=respond):
+                current = self.poll(rec)
+                self.assertEqual(current.runtime_stage, "submission_unknown")
+                self.assertFalse(current.runtime_task_id)
+                self.assertEqual(self.reads, 0)
+        self.assertEqual(self.poll(rec).status, "succeeded")
+        self.assertEqual(self.posts, 1)
+
     def test_submit_response_lost_reopens_original_task(self):
         self.loss="submit"
         rec=self.create()

@@ -1,12 +1,12 @@
 """Match the exact native quote dimensions before calling a video channel."""
 
 
-def decode_budget(response):
-    """Reject duplicate fields throughout a catalog or quote, including workflow receipts."""
+def decode_receipt(response):
+    """Reject duplicate fields throughout a channel response, including nested objects."""
     def unique(pairs):
         obj = dict(pairs)
         if len(obj) != len(pairs):
-            raise ValueError("duplicate budget field")
+            raise ValueError("duplicate receipt field")
         return obj
 
     try:
@@ -20,7 +20,7 @@ def budget_response(response, source, action):
     """Unusable channel data is an unavailable estimate, not a caller input error."""
     if response.status_code != 200:
         return None
-    value = decode_budget(response)
+    value = decode_receipt(response)
     if value is None or value.get("source") != source:
         return None
     if action == "list":

@@ -26,7 +26,7 @@ from ..imports import UUID7, SHA256
 from ..channel_errors import ChannelError
 from ..delivery import BUDGET_ACCESS, CALLER, authorize, request_id
 from ..tasks import TaskConflict, TaskRecord
-from .budget_catalog import decode_budget
+from .budget_catalog import decode_receipt
 
 UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
@@ -329,7 +329,7 @@ class ComfyUIVideoAdapter:
                 raise ChannelError(code, source="video", http_status=response.status_code)
             if response.status_code != 200:
                 return []
-            payload = decode_budget(response) if BUDGET_ACCESS.get() else response.json()
+            payload = decode_receipt(response) if BUDGET_ACCESS.get() else response.json()
         except ChannelError:
             raise
         except (httpx.HTTPError, ValueError, TypeError):
@@ -873,7 +873,7 @@ class ComfyUIVideoAdapter:
             timeout=timeout,
         )
         try:
-            body = decode_budget(resp) if tool_name == "measure" else resp.json()
+            body = decode_receipt(resp) if tool_name == "measure" else resp.json()
         except ValueError:
             body = {}
         return resp.status_code, body if isinstance(body, dict) else {}
