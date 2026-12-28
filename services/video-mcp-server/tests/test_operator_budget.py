@@ -42,6 +42,43 @@ def h3_refs():
     return {"images": [dict(artifact_id="vfa1_01234567-89ab-7def-8123-456789abcdef", purpose="subject")]}
 
 
+def test_h3_options_are_not_silently_dropped_before_operator_forwarding():
+    from app import budget, reference_inputs
+    executor = Mock(runtime_route="h3-fasth3")
+    executor._service_for_route.side_effect = lambda route: route
+    args = dict(model="minimax-h3-ref2va", prompt="private", duration_seconds=5,
+                aspect_ratio="16:9", references=h3_refs())
+    options = [(key, {"workflow_params": {key: None}}) for key in budget.LIMITS]
+    options += [(key, {key: value}) for key, value in (
+        ("workflow_params", {}), ("resolution", "720p"), ("channel_account_id", "private"),
+        ("upscale", "1080p"))]
+    with (patch.object(server, "executor", executor),
+          patch.object(server, "authorize", return_value={}) as auth,
+          patch.object(operator_forward, "operator_url", return_value="http://video-engine-cluster-control:8080/mcp"),
+          patch.object(operator_forward, "forward", side_effect=AssertionError("submitted")),
+          patch.object(reference_inputs, "bind", side_effect=AssertionError("bound media"))):
+        for route in ("h3-fasth3", "h3-singularity", "h3", "local", "h3-vdn", "h3-sol", None):
+            request = dict(args, route=route) if route else args
+            for tool in ("video.create", "video.generate", "video.preflight"):
+                if tool == "video.generate" and not route:
+                    continue
+                for key, fields in options:
+                    if tool != "video.preflight":
+                        result = query(tool, **request, **fields)
+                        assert result["error"]["field"] == (key if key in budget.LIMITS else "arguments." + key)
+                        assert result["error"]["code"] == ("unsupported_parameter" if key in budget.LIMITS else "invalid_argument")
+                    body = dict(request, project_id="prj", **fields)
+                    if tool != "video.preflight":
+                        body["idempotency_key"] = "original"
+                    reply = asyncio.run(server.mcp.call_tool(tool, body))
+                    assert reply.is_error and reply.structured_content["error"]["field"] == key
+                    assert reply.structured_content["error"]["code"] == "unsupported_parameter"
+                    assert "private" not in json.dumps(reply.structured_content)
+        auth.side_effect = PermissionError()
+        assert query("video.create", **args, workflow_params={"budget_limit": 1}) == {
+            "error": {"code": "project_access_denied"}}
+
+
 def test_direct_h3_quote_checks_worker_specs_without_reading_media():
     executor = Mock()
     executor.runtime_routes = {"h3-fasth3": {"url": "http://video-minimax-h3-fasth3:8000"},

@@ -6,6 +6,17 @@ LIMITS = ("budget_limit", "budget_unit", "price_ceiling", "budget_per_call", "to
 UPGRADE = "Update the client and use video.budget."
 
 
+def unsupported_h3_option(args):
+    """These options cannot be represented by the H3 operator request."""
+    params = args.get("workflow_params")
+    if isinstance(params, dict):
+        for field in LIMITS:
+            if field in params:
+                return field
+    return next((field for field in ("workflow_params", "upscale", "channel_account_id", "resolution")
+                 if args.get(field) is not None), None)
+
+
 def submitted(record):
     return bool(record.runtime_task_id or record.dispatched_at or
                 record.runtime_stage in {"submitting", "submission_unknown", "remote_pending", "collecting"} or

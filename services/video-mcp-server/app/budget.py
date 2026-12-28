@@ -11,8 +11,8 @@ from . import muse, muse_budget
 
 from . import operator_forward
 from .channel_errors import ChannelError
-from .execution_fields import LIMITS as LIMITS
-from .generation_route import H3_LIMITS, MODERN_H3_SERVICES, direct_h3_error, explicit_route_for_model
+from .execution_fields import LIMITS, UPGRADE, unsupported_h3_option
+from .generation_route import H3_LIMITS, H3_ROUTES, MODERN_H3_SERVICES, direct_h3_error, explicit_route_for_model
 
 
 SCHEMA = {
@@ -191,9 +191,6 @@ def direct_h3_invalid_field(route, args, duration, refs):
     from . import image_guides, singularity
     from .regenerate import ROUTE_QUALITY_PROFILE
 
-    for key in ("resolution", "upscale", "channel_account_id", "workflow_params"):
-        if args.get(key) is not None:
-            return key
     if args.get("mode") is not None and (route not in MODERN_H3_SERVICES or args["mode"] != "reference_to_video"):
         return "mode"
     if args.get("quality_profile") not in (None, ROUTE_QUALITY_PROFILE.get(route, "du-0")):
@@ -458,8 +455,7 @@ def _estimate(executor, authorize, tool, args, schema):
     # Only H3 can include a delivery pipeline in the generation request.
     if args.get("postprocess") is not None and route not in {"h3", "local", "h3-fasth3", "h3-singularity"}:
         return invalid("postprocess")
-    if not personal and route not in UNITS and route not in {"local", "comfyui", "h3", "h3-fasth3", "h3-vdn",
-                                          "h3-sol", "h3-singularity"}:
+    if not personal and route not in UNITS and route != "comfyui" and route not in H3_ROUTES:
         return invalid("route")
     if route in UNITS or route == "comfyui":
         # Match generate() before discarding options to build a channel's pricing spec.
@@ -499,9 +495,15 @@ def _estimate(executor, authorize, tool, args, schema):
         return muse_budget.quote(result, actor, project, args)
     item = dict(source=route, unit=UNITS.get(route), amount=None)
     result["items"] = [item]
+    if route in H3_ROUTES:
+        field = unsupported_h3_option(args)
+        if field in LIMITS:
+            return {"error": {"code": "unsupported_parameter", "field": field, "message": UPGRADE}}
+        if field:
+            return invalid(field)
     h3_operator = route in {*MODERN_H3_SERVICES, "h3", "local"} and operator_forward.operator_url(
         operator_forward.ENGINE_CLUSTER)
-    if route in {*MODERN_H3_SERVICES, "h3", "local", "h3-vdn", "h3-sol"} and not h3_operator:
+    if route in H3_ROUTES and not h3_operator:
         field = direct_h3_invalid_field(route, args, duration, refs)
         if field:
             return invalid(field)

@@ -9,6 +9,7 @@ def explicit_route_for_model(route, model):
 
 
 MODERN_H3_SERVICES = {"h3-fasth3", "h3-singularity"}
+H3_ROUTES = MODERN_H3_SERVICES | {"h3", "local", "h3-sol", "h3-vdn"}
 H3_LIMITS = {"images": 9, "videos": 3, "audios": 3}
 
 

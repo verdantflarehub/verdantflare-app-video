@@ -26,7 +26,7 @@ from . import __version__, titles
 from .content_rating import ContentRatingError, ContentRatingStore, include_nsfw_from_headers
 from .executor import ExecutionError, VideoExecutor
 from .channel_errors import MESSAGES, tool_errors
-from .generation_route import explicit_route_for_model
+from .generation_route import H3_ROUTES, explicit_route_for_model
 from . import h3_history, operator_forward, motion_fixed, sr_fixed, processing_fixed
 from .dashboard import (Dashboard, _etag_matches, _record_organization_id, _require_history_identity,
                         public_admission_reconciliation, public_gpu_queue, public_task)
@@ -320,6 +320,16 @@ class VideoServer(MCPServer):
                 and model.strip().startswith("comfyui:")):
             # Published workflows resolve fixed media directly against their exposed slots.
             return await super().call_tool(name, arguments, context)
+        route = arguments.get("route") or executor.runtime_route
+        if isinstance(route, str) and route in H3_ROUTES:
+            field = unsupported_h3_option(arguments)
+            if field:
+                error = {"code": "unsupported_parameter", "field": field}
+                if field in budget.LIMITS:
+                    error["message"] = UPGRADE
+                reply = _result({"error": error})
+                reply.is_error = True
+                return reply
         try:
             frames = frame_pair(arguments)
             if frames:
@@ -469,7 +479,7 @@ IMAGE_GUIDANCE_DESCRIPTION = (
     "(render a matching photoreal first-frame keyframe before motion generation)."
 )
 from . import budget, muse
-from .execution_fields import UPGRADE
+from .execution_fields import UPGRADE, unsupported_h3_option
 from .image_guides import DESCRIPTION as IMAGE_GUIDES_DESCRIPTION, SCHEMA as IMAGE_GUIDES_SCHEMA
 
 VIDEO_TOOLS_SCHEMA = [
