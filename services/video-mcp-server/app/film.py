@@ -1,4 +1,4 @@
-"""One approved Project shot -> free H3 -> persistent server-side collection."""
+"""One approved Project shot -> H3 operator -> persistent server-side collection."""
 from __future__ import annotations
 
 from contextlib import closing, contextmanager

@@ -1857,8 +1857,10 @@ def video_archive_candidate(project_id: str, expected_revision_id: str, operatio
 def video_production_shoot(project_id: str, attempt: str, input_digest: str, action: str,
                            preflight_digest: str = "") -> types.CallToolResult:
     """Use the current approved project.production_apply attempt (fixed_frame_v1). Preflight does not submit.
-    submit requires its exact preflight_digest and starts one local free H3 shot with automatic
-    project collection. status never starts work. No prompts or alternate models are accepted."""
+    Query video.budget for this tool with action=submit. A free preflight does not price the shot.
+    Report unknown costs and confirm the user's approval covers submission. Submit once with the exact
+    preflight_digest for automatic project collection. Check status on the original attempt without
+    starting work. No prompts or alternate models are accepted."""
     from .film import start
     return _result(start(executor, video_preflight, project_id, attempt, input_digest, action, preflight_digest))
 

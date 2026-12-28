@@ -174,5 +174,8 @@ class FilmTests(unittest.TestCase):
 
     def test_discovery(self):
         entry, = [t for t in server.registry.tools if t["name"]=="video.production_shoot"]
+        self.assertIn("video.budget", entry["description"])
+        self.assertIn("action=submit", entry["description"])
+        self.assertNotIn("free H3", entry["description"])
         self.assertNotIn("prompt", entry["inputSchema"]["properties"])
         self.assertNotIn("model", entry["inputSchema"]["properties"])
