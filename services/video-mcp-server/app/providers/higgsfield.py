@@ -186,8 +186,10 @@ class HiggsfieldAdapter(MembershipAccess):
                 max(map(int, ratio.split(":")))), None)
             if aspect_ratio is None:
                 raise ValueError("unsupported_source_aspect_ratio")
-        aspect_ratio = aspect_ratio or "16:9"
-        if aspect_ratio not in ratios(model):
+        # Only execution can derive the ratio from the first frame's dimensions.
+        if not (metadata_only and frame_purposes and aspect_ratio is None):
+            aspect_ratio = aspect_ratio or "16:9"
+        if aspect_ratio is not None and aspect_ratio not in ratios(model):
             raise ValueError("unsupported_aspect_ratio")
         for frame_info in (source, end_source):
             if frame_info:
@@ -271,6 +273,9 @@ class HiggsfieldAdapter(MembershipAccess):
         return generation
 
     def quote(self, request):
+        if request["aspect_ratio"] is None:
+            # The channel requires an explicit ratio for every quote.
+            return None
         model = request["model"]
         mode = request["mode"]
         spec = {k: request[k] for k in ("mode", "resolution", "aspect_ratio", "duration_seconds")}

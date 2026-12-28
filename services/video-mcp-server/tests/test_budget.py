@@ -108,6 +108,38 @@ def test_higgsfield_frame_quote_never_resolves_media():
     adapter.client.put.assert_not_called()
 
 
+def test_higgsfield_frame_ratio_is_not_guessed_without_media():
+    from app.providers.higgsfield import HiggsfieldAdapter, KLING_PREVIEW
+    executor = Mock()
+    adapter = executor.higgsfield = HiggsfieldAdapter(executor)
+    adapter.client.close()
+    adapter.client = Mock()
+    adapter.enabled, adapter.binding, adapter.organization = True, "team", "org"
+    adapter.members = frozenset({"user"})
+    adapter.url, adapter.token = "https://gateway.invalid", "x" * 32
+    actor = dict(organization_id="org", user_id="user")
+    frames = [dict(artifact_id="vfa1_01234567-89ab-7def-8123-456789abcde" + str(i), purpose=role)
+              for i, role in enumerate(("first_frame", "last_frame"))]
+    with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value=actor):
+        for model in ("minimax_h3", KLING_PREVIEW):
+            for count in (1, 2):
+                args = dict(project_id="p", model=model, prompt="test", duration_seconds=5,
+                            references={"images": frames[:count]})
+                result = query("video.create", route="higgsfield", **args)
+                assert "aspect_ratio" not in result["basis"]
+                assert result["status"] == "unknown" and result["items"][0]["amount"] is None
+                assert result["basis"]["mode"] == ("image_to_video" if count == 1 else "first_last_frame_to_video")
+        adapter.members = frozenset({"other"})
+        assert query("video.create", route="higgsfield", **args)["error"]["code"] == "project_access_denied"
+        adapter.client.post.assert_not_called()
+        executor.grok.source.assert_not_called()
+    executor.grok.source.return_value = (None, {"width": 1080, "height": 1920})
+    request, _ = adapter.normalize(**args, aspect_ratio=None)
+    assert request["aspect_ratio"] == "9:16"
+    text, _ = adapter.budget_spec(**dict(args, references={}, aspect_ratio=None))
+    assert text["aspect_ratio"] == "16:9"
+
+
 def test_apimart_quote_uses_only_rate_inputs():
     executor = Mock()
     from app.providers.apimart import APIMartAdapter, PIX, MUSE
