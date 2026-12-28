@@ -1535,9 +1535,9 @@ class VideoExecutor:
             return record.service
         return self.sol_route if record.service == "h3-sol" else self.runtime_route
 
-    def catalog_view(self) -> dict[str, object]:
+    def catalog_view(self, *, project_id: str | None = None) -> dict[str, object]:
         from .channel_catalog import project
-        return project(self)
+        return project(self, project_id=project_id)
 
     def require_channel(self, route: str, model: str) -> None:
         """New submissions only; callers check their stored idempotency record first."""

@@ -24,6 +24,99 @@ class ChannelCatalogTests(unittest.TestCase):
             google=SimpleNamespace(channel_url='', channel_token=''),
             higgsfield=SimpleNamespace(url='', token=''))
 
+    def test_muse_scoped_catalog_is_fresh_and_read_only(self):
+        from app.delivery import CALLER
+        from app.executor import VideoExecutor
+
+        origin = 'http://muse-channel.verdantflare-app.svc.cluster.local:8000'
+        directory = self.directory('muse', 'Muse Video 2')
+        directory.update(channel_name='Muse')
+        cap = directory['capabilities'][0]
+        cap.update(model_id='muse-video-2', execution_state='enabled')
+        registration = dict(execution_url=origin, dynamic=True, lease_valid=True, capabilities=[dict(cap)])
+        executor = self.executor({'channels': [{'id': 'muse', 'models': [{'id': 'stale'}]}]})
+        actor = dict(organization_id='org', user_id='owner')
+        token = CALLER.set(actor)
+        self.addCleanup(CALLER.reset, token)
+        checks, reads = [], []
+
+        def access(request):
+            import json
+            self.assertEqual(request.url.path, '/internal/v1/project/open')
+            self.assertEqual(request.headers['X-User-Id'], 'owner')
+            self.assertEqual(request.headers['X-Organization-Id'], 'org')
+            self.assertEqual(json.loads(request.content), {'project_id': current})
+            checks.append(current)
+            return httpx.Response(403 if len(checks) == denied_at else 200, json={'project_id': current})
+
+        def channel(request):
+            self.assertEqual(str(request.url), origin + '/v1/capabilities')
+            self.assertEqual(request.headers['Authorization'], 'Bearer ' + 'v' * 32)
+            self.assertEqual(request.headers['X-Caller-Id'], 'video-mcp')
+            self.assertEqual(request.headers['X-User-Id'], 'owner')
+            self.assertEqual(request.headers['X-Organization-Id'], 'org')
+            self.assertEqual(request.headers['X-Project-Id'], current)
+            reads.append(current)
+            return httpx.Response(status, json=directory)
+
+        def read(*args, **kwargs):
+            return read_directory(*args, **kwargs, transport=httpx.MockTransport(channel))
+
+        with httpx.Client(transport=httpx.MockTransport(access)) as executor.client, patch.dict(
+                'os.environ', {'VIDEO_PROJECT_SERVICE_URL':'http://project.invalid',
+                               'VIDEO_PROJECT_SERVICE_TOKEN':'p' * 32,
+                               'MUSE_VIDEO_BUDGET_TOKEN':'b' * 32}), patch(
+                'app.channel_catalog.connections', return_value={}), patch(
+                'app.channel_catalog.get_channel_token', return_value='v' * 32) as credential, patch(
+                'app.channel_catalog.read_directory', side_effect=read), patch(
+                'app.channel_registry.ChannelRegistry.snapshot') as snapshot:
+            for current, reg, denied_at, status, allowed in [
+                    ('first', registration, 0, 200, True),
+                    ('second', registration, 1, 200, False),
+                    ('first', registration, 2, 200, False),
+                    ('second', registration, 0, 403, False),
+                    ('second', dict(registration, capabilities=[]), 0, 200, False),
+                    ('second', None, 0, 200, False),
+                    ('second', dict(registration, lease_valid=False), 0, 200, False),
+                    ('second', dict(registration, execution_url='http://other.svc.cluster.local'), 0, 200, False),
+                    ('second', registration, 0, 200, True)]:
+                snapshot.return_value = {'muse':reg} if reg else {}
+                reads.clear()
+                checks.clear()
+                credential.reset_mock()
+                with self.subTest(project=current, status=status, denied_at=denied_at, allowed=allowed):
+                    view = VideoExecutor.catalog_view(executor, project_id=current)
+                    self.assertNotIn('stale', str(view))
+                    self.assertNotIn('owner', str(view))
+                    if allowed:
+                        self.assertEqual(checks, [current, current])
+                        self.assertEqual(reads, [current])
+                        self.assertFalse(view['execution']['muse']['video.actual']['can_submit'])
+                        self.assertEqual(view['catalog_notices'], [])
+                        self.assertEqual(view['execution']['muse']['video.actual']['state'], 'catalog_only')
+                        self.assertEqual(view['channel_capabilities']['muse']['capabilities'][0]['execution_state'],
+                                         'catalog_only')
+                    else:
+                        self.assertNotIn('Muse Video 2', str(view))
+                        self.assertEqual(view['catalog_notices'][0]['state'], 'website_only')
+                        if denied_at != 2 and status == 200 and (not reg or reg.get('capabilities')):
+                            self.assertEqual(reads, [])
+                            credential.assert_not_called()
+
+            snapshot.return_value = {'muse': dict(registration, capabilities=[dict(cap, execution_state='disabled')])}
+            view = VideoExecutor.catalog_view(executor, project_id=current)
+            self.assertEqual(view['execution']['muse']['video.actual']['state'], 'disabled')
+            snapshot.return_value = {'muse': registration}
+            for change in ({'model_id':'muse-video-2-ext'}, {'operation':'image.generate'}, {'type':'image'}):
+                with self.subTest(change=change), patch.dict(cap, change):
+                    view = VideoExecutor.catalog_view(executor, project_id=current)
+                    self.assertNotIn('Muse Video 2', str(view))
+            reads.clear()
+            credential.return_value = ''
+            view = VideoExecutor.catalog_view(executor, project_id=current)
+            self.assertNotIn('Muse Video 2', str(view))
+            self.assertEqual(reads, [])
+
     def test_muse_historical_registration_is_read_only(self):
         snapshot = {'channels': [{'id': 'muse', 'display_name': 'Muse', 'models': [
             {'id': 'old', 'display_name': 'Old', 'execution_status': 'enabled'},

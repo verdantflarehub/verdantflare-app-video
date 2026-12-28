@@ -62,7 +62,7 @@ def validate_directory(value, channel):
     return result
 
 
-def read_directory(channel, url, token, *, transport=None):
+def read_directory(channel, url, token, *, transport=None, muse_scope=None):
     parsed = urlsplit(url)
     if (not url or len(token) < 32 or parsed.scheme not in {'http', 'https'}
             or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment):
@@ -102,10 +102,15 @@ def read_directory(channel, url, token, *, transport=None):
             })
         return {'schema_version': 1, 'channel_id': channel, 'channel_name': 'Google Flow',
                 'version': '1', 'state': 'available', 'capabilities': capabilities}
+    headers = {'Authorization': 'Bearer ' + token, 'X-Caller-Id': 'video-mcp'}
+    if muse_scope is not None:
+        if channel != 'muse' or url != _MUSE_ORIGIN:
+            raise ValueError('invalid_muse_directory_origin')
+        organization, user, project_id = muse_scope
+        headers.update({'X-Organization-Id': organization, 'X-User-Id': user, 'X-Project-Id': project_id})
     try:
         with httpx.Client(timeout=3, trust_env=False, follow_redirects=False, transport=transport) as client:
-            with client.stream('GET', url.rstrip('/') + '/v1/capabilities',
-                    headers={'Authorization': 'Bearer ' + token, 'X-Caller-Id': 'video-mcp'}) as response:
+            with client.stream('GET', url.rstrip('/') + '/v1/capabilities', headers=headers) as response:
                 raw = bytearray()
                 for chunk in response.iter_bytes():
                     raw.extend(chunk)
@@ -232,7 +237,49 @@ def flow_supplier_profiles(capability):
     return profiles
 
 
-def project(executor):
+_MUSE_ORIGIN = 'http://muse-channel.verdantflare-app.svc.cluster.local:8000'
+
+
+def _project_muse_directory(executor, project_id, registration):
+    """Resolve caller authority on the request thread, outside the shared label cache."""
+    from .artifacts import PROJECT_ID_PATTERN
+    from .delivery import authorize
+    from .executor import ExecutionError
+
+    if (not isinstance(project_id, str) or not PROJECT_ID_PATTERN.fullmatch(project_id)
+            or not registration or registration.get('lease_valid') is not True
+            or registration.get('execution_url') != _MUSE_ORIGIN):
+        return None
+    try:
+        actor = authorize(executor.client, project_id, require_write=False)
+        scope = (actor['organization_id'], actor['user_id'], project_id)
+        token = get_channel_token('muse')
+        if not token:
+            return None
+        directory = read_directory('muse', _MUSE_ORIGIN, token, muse_scope=scope)
+        if directory.get('state') != 'available':
+            return None
+        declarations = registration.get('capabilities') or []
+        for entry in directory['capabilities']:
+            matches = [item for item in declarations if isinstance(item, dict)
+                       and item.get('capability_id') == entry['capability_id']]
+            if (len(matches) != 1 or entry['model_id'] != 'muse-video-2'
+                    or entry['operation'] != 'video.generate'
+                    or any(matches[0].get(key, entry[key]) != entry[key] for key in ('model_id', 'operation', 'type'))):
+                return None
+            if matches[0].get('execution_state') == 'disabled':
+                entry['execution_state'] = 'disabled'
+            elif entry['execution_state'] != 'disabled':
+                entry['execution_state'] = 'catalog_only'
+        # A project may be revoked while the channel is answering.
+        if authorize(executor.client, project_id, require_write=False) != actor:
+            return None
+        return directory
+    except (PermissionError, ExecutionError, ValueError, httpx.HTTPError):
+        return None
+
+
+def project(executor, *, project_id=None):
     from .catalog import group_entries
     catalog = executor.catalog.snapshot()
     installed = connections(executor)
@@ -242,7 +289,14 @@ def project(executor):
         registry_error = None
     except (RegistryUnavailable, httpx.HTTPError, ValueError, TypeError, KeyError, OverflowError):
         registrations, registry_error = {}, 'channel_registry_unavailable'
+    if project_id is not None:
+        # Never fall back to personal models from a previous project or a
+        # generic connection if the scoped read fails.
+        installed.pop('muse', None)
+        catalog = {**catalog, 'channels': [c for c in catalog.get('channels', []) if c['id'] != 'muse']}
     for channel, reg in registrations.items():
+        if project_id is not None and channel == 'muse':
+            continue
         exec_url = reg.get('execution_url', '')
         if not exec_url:
             continue
@@ -253,6 +307,10 @@ def project(executor):
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = {channel: pool.submit(read_directory, channel, *connection) for channel, connection in installed.items()}
         directories = {channel: future.result() for channel, future in futures.items()}
+    if project_id is not None:
+        personal = _project_muse_directory(executor, project_id, registrations.get('muse'))
+        if personal is not None:
+            directories['muse'] = personal
     supported = supported_models(executor)
     facts = adapter_facts(executor)
     previous = {channel['id']: channel for channel in catalog.get('channels', [])}
