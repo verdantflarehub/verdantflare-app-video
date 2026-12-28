@@ -69,8 +69,7 @@ func checksum(path string) (string, error) {
 }
 func (r Renderer) stage(dir, project, id, field, kind, digest string) (bool, error) {
 	client := engine.HTTPClient{ArtifactRoot: r.Artifacts}
-	actual, e := client.VerifyInputDigest(project, id, kind)
-	if e != nil || actual != digest {
+	if err := client.VerifyAdmittedTelaInput(project, id, kind, digest); err != nil {
 		return false, errors.New("input changed")
 	}
 	base := filepath.Join(r.Artifacts, "artifacts", id)
@@ -108,7 +107,7 @@ func (r Renderer) stage(dir, project, id, field, kind, digest string) (bool, err
 	h := sha256.New()
 	_, e = io.Copy(io.MultiWriter(out, h), io.LimitReader(src, 1<<30+1))
 	closeErr := out.Close()
-	if e != nil || closeErr != nil || fmt.Sprintf("%x", h.Sum(nil)) != actual {
+	if e != nil || closeErr != nil || fmt.Sprintf("%x", h.Sum(nil)) != digest {
 		return false, errors.New("failed to stage input")
 	}
 	return ext == ".png", nil

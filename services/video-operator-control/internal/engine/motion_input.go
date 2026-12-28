@@ -39,6 +39,18 @@ func (c *HTTPClient) VerifyTelaCache(project, id, kind string) (string, error) {
 	return c.verifyDigest(project, id, kind, fixedInput)
 }
 
+// VerifyAdmittedTelaInput rechecks a pinned worker input, never admitting a new one.
+func (c *HTTPClient) VerifyAdmittedTelaInput(project, id, kind, expected string) error {
+	actual, err := c.verifyDigest(project, id, kind, admittedTelaInput)
+	if err != nil {
+		return err
+	}
+	if actual != expected {
+		return errors.New("input changed")
+	}
+	return nil
+}
+
 func (c *HTTPClient) verifyDigest(project, id, kind string, scope inputScope) (string, error) {
 	missing := errors.New("NOT_FOUND: input artifact unavailable in this project")
 	invalid := errors.New("INVALID_ARGUMENT: inconsistent input artifact")
