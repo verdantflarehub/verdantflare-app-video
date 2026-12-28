@@ -192,8 +192,10 @@ class GoogleVideoAdapter:
         if (set(refs) - {"images", "videos", "audios"} or refs.get("videos") or refs.get("audios")
                 or len(images) > 1 or args.get("quality_profile") is not None):
             raise ValueError("unsupported_references")
-        if images and (not isinstance(images[0], dict) or images[0].get("purpose") not in ("reference", "first_frame")
-                       or not images[0].get("artifact_id")):
+        if len(args["prompt"]) > 16000:
+            raise ValueError("invalid_prompt")
+        if images and (not isinstance(images[0], dict) or set(images[0]) != {"artifact_id", "purpose"}
+                       or images[0]["purpose"] not in ("reference", "first_frame") or not images[0]["artifact_id"]):
             raise ValueError("first_frame_reference_required")
         mode = "image_to_video" if images else "text_to_video"
         model = args.get("model") or self.model

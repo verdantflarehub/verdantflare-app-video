@@ -564,7 +564,9 @@ def _estimate(executor, authorize, tool, args, schema):
         return {"error": {"code": "project_access_denied"}}
     except (httpx.HTTPError, OSError):
         pass
-    except ValueError:
+    except ValueError as exc:
+        if route == "apimart" and str(exc) == "document_resolution_unavailable":
+            return {"error": {"code": "document_resolution_unavailable", "field": "arguments.references.documents"}}
         return invalid("parameters")
     if item["amount"] is not None:
         result.update(status="estimated", reason=None)

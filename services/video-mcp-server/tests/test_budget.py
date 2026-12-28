@@ -103,7 +103,11 @@ def test_apimart_quote_uses_only_rate_inputs():
             assert query("video.create", **valid)["status"] == "estimated"
         assert query("video.create", **dict(args, model=MUSE, aspect_ratio="auto"))["basis"]["aspect_ratio"] == "16:9"
         before = executor.client.post.call_count
-        for bad in (dict(frame, aspect_ratio="16:9"), dict(audio, aspect_ratio="auto"),
+        pdf = dict(args, model=MUSE, mode="reference", references={"documents": [ref]})
+        assert query("video.create", **pdf)["error"] == {
+            "code": "document_resolution_unavailable", "field": "arguments.references.documents"}
+        for bad in (dict(pdf, references={"images": [ref]*10, "audios": [ref]}),
+                    dict(frame, aspect_ratio="16:9"), dict(audio, aspect_ratio="auto"),
                     dict(named, prompt="@other moves"), dict(named, prompt="@hero"),
                     dict(named, prompt=""), dict(named, model=MUSE), dict(args, prompt=""),
                     dict(named, references={"images": [dict(ref, ref_name="hero")]*2})):
@@ -244,6 +248,11 @@ def test_shared_channel_rates():
         assert result["status"] == "unknown" and result["reason"] == "price_table_expired"
         assert result["items"][0]["amount"] is None
         refs = {"images": [{"purpose": "first_frame", "artifact_id": "vfa1_01990000-0000-7000-8000-000000000001"}]}
+        before = executor.client.post.call_count
+        extra = {"images": [dict(refs["images"][0], ref_name="ignored")]}
+        for invalid in (dict(args, references=extra), dict(args, prompt="x"*16001)):
+            assert query("video.create", route="google", **invalid)["error"]["code"] == "invalid_argument"
+        assert executor.client.post.call_count == before
         result = query("video.create", route="google", references=refs, **args)
         assert result["reason"] == "price_table_expired", result
         assert executor.client.post.call_args.kwargs["json"]["spec"] == dict(

@@ -29,6 +29,34 @@ def limits(model):
                 duration_seconds={"videos": {"maximum": 120}})
 
 
+def validate_references(model, mode, refs):
+    """Shared local input limits. No lookup, download or signed URL."""
+    from ..imports import UUID7
+
+    if model not in MODELS or not isinstance(refs, dict):
+        raise ValueError("invalid_references")
+    cap = limits(model)
+    total = 0
+    for kind, items in refs.items():
+        if (kind not in ("images", "videos", "audios", "documents")
+                or not isinstance(items, list) or len(items) > cap[kind]):
+            raise ValueError("invalid_references")
+        total += len(items)
+        if kind == "documents" and items:
+            raise ValueError("document_resolution_unavailable")
+        for item in items:
+            if not isinstance(item, dict) or set(item) - {"artifact_id", "ref_name"}:
+                raise ValueError("invalid_reference")
+            asset = item.get("artifact_id")
+            if not isinstance(asset, str) or not asset.startswith("vfa1_") or not UUID7.fullmatch(asset[5:]):
+                raise ValueError("invalid_reference")
+            if "ref_name" in item and (model != PIX or mode != "reference"
+                                       or not isinstance(item["ref_name"], str) or not item["ref_name"].strip()):
+                raise ValueError("invalid_reference")
+    if total > cap["total"]:
+        raise ValueError("invalid_references")
+
+
 def identifier(value):
     if not isinstance(value, str) or not ID.fullmatch(value):
         raise ValueError("invalid_identity")
@@ -85,8 +113,7 @@ class APIMartAdapter:
             raise ValueError("unsupported_parameter")
         refs = args.get("references") or {}
         kinds = ("images", "videos", "audios", "documents")
-        if set(refs) - set(kinds):
-            raise ValueError("invalid_references")
+        validate_references(model, mode, refs)
         spec = dict(duration_seconds=basis["duration_seconds"], resolution=args.get("resolution") or "720p",
                     generation_type=mode, audio=options.get("generate_audio", model == MUSE),
                     extend="source_video_task_id" in options)
@@ -95,16 +122,10 @@ class APIMartAdapter:
         names = set()
         for kind in kinds:
             group = refs.get(kind, [])
-            if len(group) > limits(model)[kind]:
-                raise ValueError("invalid_references")
             for ref in group:
-                if not isinstance(ref, dict) or set(ref) - {"artifact_id", "ref_name"}:
-                    raise ValueError("invalid_references")
-                identifier(ref.get("artifact_id"))
                 if "ref_name" in ref:
                     name = ref["ref_name"]
-                    if (model != PIX or mode != "reference" or not isinstance(name, str)
-                            or not re.fullmatch(r"[^@\s]+", name) or name in names):
+                    if not re.fullmatch(r"[^@\s]+", name) or name in names:
                         raise ValueError("invalid_reference_name")
                     names.add(name)
             spec[kind[:-1] + "_count"] = len(group)

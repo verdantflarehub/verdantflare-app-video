@@ -47,33 +47,10 @@ def metadata(path, kind):
 
 def bind_inputs(executor, authorize, request):
     from ..image_source import import_station
-    from ..imports import UUID7
-    from .apimart import MODELS, PIX, limits
+    from .apimart import validate_references
 
-    model, project, refs = request["model"], request["project_id"], request["references"]
-    if model not in MODELS or not isinstance(refs, dict):
-        raise ValueError("invalid_references")
-    cap = limits(model)
-    total = 0
-    for kind, items in refs.items():
-        if (kind not in ("images", "videos", "audios", "documents")
-                or not isinstance(items, list) or len(items) > cap[kind]):
-            raise ValueError("invalid_references")
-        total += len(items)
-        if kind == "documents" and items:
-            raise ValueError("document_resolution_unavailable")
-        for item in items:
-            if not isinstance(item, dict) or set(item) - {"artifact_id", "ref_name"}:
-                raise ValueError("invalid_reference")
-            asset = item.get("artifact_id")
-            if not isinstance(asset, str) or not asset.startswith("vfa1_") or not UUID7.fullmatch(asset[5:]):
-                raise ValueError("invalid_reference")
-            if "ref_name" in item and (model != PIX or request.get("mode") != "reference"
-                                       or not isinstance(item["ref_name"], str) or not item["ref_name"].strip()):
-                raise ValueError("invalid_reference")
-    if total > cap["total"]:
-        raise ValueError("invalid_references")
-
+    project, refs = request["project_id"], request["references"]
+    validate_references(request["model"], request.get("mode"), refs)
     bound = {}
     for kind, items in refs.items():
         for item in items:

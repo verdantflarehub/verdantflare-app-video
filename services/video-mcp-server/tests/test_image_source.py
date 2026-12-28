@@ -427,7 +427,7 @@ class ImageImportTest(unittest.TestCase):
             self.assertNotIn("resolve", self.calls)
             quote = call("preflight")
             self.assertFalse(quote.is_error, quote.content)
-            self.assertEqual(quote.structured_content["estimate_usd"], "1")
+            self.assertEqual(quote.structured_content, {"model": PIX, "reserved": False})
             task = call("create", idempotency_key="named")
             self.assertFalse(task.is_error, task.content)
             retry = call("generate", idempotency_key="named")
@@ -438,6 +438,7 @@ class ImageImportTest(unittest.TestCase):
             single = call("preflight", model=MUSE, mode="image_to_video",
                           references=dict(images=[dict(artifact_id=fixed)]))
             self.assertFalse(single.is_error, single.content)
+            self.assertEqual(single.structured_content, {"model": MUSE, "reserved": False})
             s3.head_object.return_value["VersionId"] = "null"
             refused = call("preflight")
             self.assertTrue(refused.is_error)
