@@ -1,4 +1,4 @@
-"""SeedVR2 binds an authorized fixed input. Only the runtime sees the cache ID."""
+"""Super-resolution binds an authorized fixed input. Only the runtime sees the cache ID."""
 import sqlite3
 import subprocess
 
@@ -10,15 +10,36 @@ from .processing_fixed import inspect_source
 from .tela_inputs import resolve
 
 
-def _bind(executor, project, fixed, target):
+def _prepare(executor, fixed, options):
+    options = dict(options)
+    refs = options.pop("reference_artifact_ids", None)
+    first = options.pop("first_frame_artifact_id", None)
+    if options.get("seed") is None:
+        options.pop("seed", None)
+    if options.get("backend") != "video-refvsr":
+        if refs is not None or first is not None or options.get("prompt"):
+            raise ValueError("unsupported_sr_reference")
+        options.pop("prompt", None)
+    refs = [] if refs is None else refs
+    if type(refs) is not list or len(refs) > 4 or any(not isinstance(x, str) for x in refs):
+        raise ValueError("invalid_sr_references")
+    inputs = {"source": fixed}
+    for i, ref in enumerate(refs, 1):
+        inputs["reference" if i == 1 else f"reference_{i}"] = ref
+    if first is not None:
+        inputs["first"] = first
+    return inputs, executor.processing["sr"].validate_parameters(options)
+
+
+def _bind(executor, project, inputs, target):
     project = require_project_id(project)
     actor = authorize(executor.client, project)
     from .server import _active_ratings
     versions = []
-    native = resolve(executor.artifacts, actor, project, {"source": fixed}, resolved_versions=versions)["source"]
+    native = resolve(executor.artifacts, actor, project, inputs, resolved_versions=versions)
     check_ratings(_active_ratings(), versions)
     store = executor.artifacts
-    source = inspect_source(store.content_path(store.get(native, project)), "sr", target)
+    source = inspect_source(store.content_path(store.get(native["source"], project)), "sr", target)
     if authorize(executor.client, project) != actor:
         raise PermissionError("project_access_denied")
     return native, actor, source
@@ -26,24 +47,24 @@ def _bind(executor, project, fixed, target):
 
 def preflight(executor, args):
     if set(args) - {"project_id", "route", "operation", "mode", "source_artifact_id", "target_width",
-                    "target_height", "quality_mode", "backend", "seed"} or any(
+                    "target_height", "quality_mode", "backend", "seed", "reference_artifact_ids", "first_frame_artifact_id", "prompt"} or any(
             args[k] != "sr" for k in ("route", "operation", "mode") if k in args):
         raise ValueError("invalid_sr_request")
-    options = {k: args[k] for k in ("target_width", "target_height", "quality_mode", "backend", "seed") if k in args}
-    target = executor.processing["sr"].validate_parameters(options)
+    options = {k: v for k, v in args.items() if k not in {"project_id", "source_artifact_id", "mode", "operation", "route"}}
     project, fixed = args["project_id"], args["source_artifact_id"]
     if not isinstance(project, str) or not isinstance(fixed, str):
         raise ValueError("invalid_sr_request")
-    _, _, source = _bind(executor, project, fixed, target)
+    inputs, target = _prepare(executor, fixed, options)
+    _, _, source = _bind(executor, project, inputs, target)
     return dict(route="sr", project_id=project, source_artifact_id=fixed, source_media=source,
                 parameters=target, gpu_verified=False)
 
 
 def generate(executor, project, key, fixed, **options):
-    target = executor.processing["sr"].validate_parameters(options)
-    native, actor, _ = _bind(executor, project, fixed, target)
+    inputs, target = _prepare(executor, fixed, options)
+    native, actor, _ = _bind(executor, project, inputs, target)
     return executor.processing["sr"].generate(project_id=project, idempotency_key=key,
-        source_artifact_id=native, _sr_binding=(fixed, actor), **target)
+        source_artifact_id=native["source"], _sr_binding=(inputs, actor, native), **target)
 
 
 def recheck_source(executor, record):
@@ -54,11 +75,17 @@ def recheck_source(executor, record):
     if not record.authority or actor != record.authority or state.get("archive_on_result") is not True:
         raise PermissionError("project_access_denied")
     versions = []
+    images = record.request.get("guides", {})
+    admitted = {role: item["artifact_id"] for role, item in images.items()}
+    admitted["source"] = record.request["source_artifact_id"]
     resolve(executor.artifacts, actor, record.project_id, state["fixed_inputs"],
-            admitted={"source": record.request["source_artifact_id"]}, resolved_versions=versions)
+            admitted=admitted, resolved_versions=versions)
     check_ratings(_active_ratings(), versions)
-    if (len(versions) != 1 or versions[0]["sha256"] != record.request.get("source_sha256")
-            or versions[0]["sha256"] != state.get("source_sha256")):
+    digests = {role: item["sha256"] for role, item in images.items()}
+    digests["source"] = state["source_sha256"]
+    by_id = dict(zip(dict.fromkeys(state["fixed_inputs"].values()), versions, strict=True))
+    if (state["source_sha256"] != record.request.get("source_sha256") or any(
+            by_id[fixed]["sha256"] != digests[role] for role, fixed in state["fixed_inputs"].items())):
         raise ValueError("film_source_mismatch")
 
 

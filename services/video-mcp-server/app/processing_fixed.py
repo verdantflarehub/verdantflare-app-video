@@ -58,6 +58,11 @@ def inspect_source(path, route, params):
     if route == "interpolate" and Fraction(params["target_fps_num"], params["target_fps_den"]) != 2 * rate:
         raise ValueError("invalid_target_frame_rate")
     if route == "sr":
+        if params.get("backend") == "video-refvsr" and (
+                (width, height) != (720, 1280) or abs(rate - 24) > Fraction(1, 4)
+                or str(video.get("nb_frames")) not in {"49", "121"}
+                or any(s.get("codec_name") != "aac" for s in streams if s["codec_type"] == "audio")):
+            raise ValueError("invalid_refvsr_media")
         tw, th = params["target_width"], params["target_height"]
         if tw < width or th < height or tw * height != th * width:
             raise ValueError("invalid_target_geometry")

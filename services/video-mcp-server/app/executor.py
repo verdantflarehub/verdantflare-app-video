@@ -1046,7 +1046,8 @@ class VideoExecutor:
                         raise ExecutionError("gpu_admission_reconciliation_required")
                     dec = recovered or self.scheduler.acquire(record.video_task_id, service, **options)
                 else:
-                    dec = self.scheduler.acquire(record.video_task_id, service, **options)
+                    profile = "video-refvsr" if service == "sr" and record.request.get("backend") == "video-refvsr" else service
+                    dec = self.scheduler.acquire(record.video_task_id, profile, **options)
         except SchedulerError as exc:
             raise ExecutionError(f"GPU scheduler acquire failed ({exc.code})") from exc
 
@@ -2492,6 +2493,12 @@ class VideoExecutor:
                                             expected_version=int(lease_doc.get("version") or 0),
                                         )
                                         if isinstance(hb_doc, dict) and hb_doc.get("lease_id") == lease_doc.get("lease_id"):
+                                            if (rec.service == "sr" and rec.request.get("backend") == "video-refvsr"
+                                                    and is_lease_granted(hb_doc) and hb_doc.get("fencing_token") == lease_doc.get("fencing_token")):
+                                                url, headers = self._resolve_service_runtime_target("sr", rec)
+                                                self.client.post(f"{url}/internal/renew/{rec.video_task_id}", headers=headers,
+                                                    json={k: hb_doc[k] for k in ("lease_id", "fencing_token", "expires_at")},
+                                                    timeout=5).raise_for_status()
                                             with self.tasks.task_lock(rec.video_task_id, purpose="write"):
                                                 fresh = self.tasks.get(rec.video_task_id)
                                                 fresh_ps = dict(fresh.provider_state or {})

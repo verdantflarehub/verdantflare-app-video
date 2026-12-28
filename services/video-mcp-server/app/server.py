@@ -792,11 +792,14 @@ def video_depth_preview(video_task_id: str) -> types.CallToolResult:
 @tool_errors
 def video_sr_generate(project_id: str, idempotency_key: str, source_artifact_id: str,
                       target_width: int, target_height: int, quality_mode: str = "standard",
-                      backend: str = "seedvr2", seed: int = 666) -> types.CallToolResult:
-    """Restore one fixed vfa1_ MP4 with SeedVR2. Reuse the same project and idempotency key on retry."""
+                      backend: str = "seedvr2", seed: int | None = None,
+             reference_artifact_ids: list[str] | None = None,
+             first_frame_artifact_id: str | None = None, prompt: str = "") -> types.CallToolResult:
+    """Restore one fixed MP4 with SeedVR2 or video-refvsr (up to four fixed image IDs and an optional opening frame). Reuse the same project and idempotency key on retry."""
     record = sr_fixed.generate(executor, project_id, idempotency_key, source_artifact_id,
         target_width=target_width, target_height=target_height,
-        quality_mode=quality_mode, backend=backend, seed=seed)
+        quality_mode=quality_mode, backend=backend, seed=seed,
+        reference_artifact_ids=reference_artifact_ids, first_frame_artifact_id=first_frame_artifact_id, prompt=prompt)
     return _result(_task_summary(dict(executor.processing["sr"].public_status(record), task_id=record.video_task_id)))
 
 
@@ -820,7 +823,7 @@ def video_interpolate_generate(project_id: str, idempotency_key: str, source_art
 @mcp.tool(name="video.sr.status")
 @tool_errors
 def video_sr_status(video_task_id: str) -> types.CallToolResult:
-    """Read the current SeedVR2 task status without transferring files."""
+    """Read the current super-resolution task status without transferring files."""
     sr_fixed.checked_task(executor, video_task_id, _is_task_nsfw)
     adapter = executor.processing["sr"]
     record = adapter.status(video_task_id)
@@ -1536,12 +1539,13 @@ def video_preflight(project_id: str, prompt: str = "",
                     outfit_image_artifact_id: str | None = None,
                     target_width: StrictInt | None = None, target_height: StrictInt | None = None,
                     quality_mode: str | None = None, backend: str | None = None,
+                    reference_artifact_ids: list[str] | None = None, first_frame_artifact_id: str | None = None,
                     target_fps_num: StrictInt | None = None, target_fps_den: StrictInt | None = None,
                     output_format: str | None = None) -> types.CallToolResult:
     """Validate media, parameters and channel admission. Use video.budget for cost estimates.
 
     Use fixed vfa1_ IDs in references.images. A first_frame can stand alone. Add last_frame only for an end frame.
-    For SeedVR2 use route=sr, source_artifact_id and target_width/target_height. GPU admission is separate.
+    For SeedVR2 or video-refvsr use route=sr, source_artifact_id and target_width/target_height. GPU admission is separate.
     For depth use route=depth and MP4 output. For route=interpolate supply the doubled target_fps_num/target_fps_den.
     """
     if "motion_transfer" in (operation, route, mode):
@@ -2339,12 +2343,14 @@ def video_depth(source_artifact_id: str, project_id: str, idempotency_key: str =
 @tool_errors
 def video_sr(source_artifact_id: str, target_width: int, target_height: int,
              project_id: str, idempotency_key: str = "",
-             quality_mode: str = "standard", backend: str = "seedvr2", seed: int = 666) -> types.CallToolResult:
-    """Submit a fixed vfa1_ MP4 to SeedVR2. Supply a stable idempotency key for safe retries."""
+             quality_mode: str = "standard", backend: str = "seedvr2", seed: int | None = None,
+             reference_artifact_ids: list[str] | None = None,
+             first_frame_artifact_id: str | None = None, prompt: str = "") -> types.CallToolResult:
+    """Restore a fixed MP4. Use backend video-refvsr for 720x1280 to 1440x2560, up to four fixed reference images and an optional first frame. Supply a stable idempotency key for safe retries."""
     import uuid
     actual_idem = idempotency_key or f"idem_{uuid.uuid4().hex[:12]}"
     return video_sr_generate(project_id, actual_idem, source_artifact_id, target_width, target_height,
-                             quality_mode, backend, seed)
+                             quality_mode, backend, seed, reference_artifact_ids, first_frame_artifact_id, prompt)
 
 
 @mcp.tool(name="video.interpolate")

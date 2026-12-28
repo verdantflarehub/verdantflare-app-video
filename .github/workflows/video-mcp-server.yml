@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 env:
   SERVICE: video-mcp-server
-  VERSION: 0.18.39
+  VERSION: 0.18.40
 jobs:
   build:
     if: github.ref == 'refs/heads/release'
@@ -76,6 +76,8 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: services/${{ env.SERVICE }}
+          build-contexts: |
+            srsource=services/video-super-resolution/video_sr
           push: true
           platforms: linux/amd64
           provenance: false
@@ -87,6 +89,8 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: services/${{ env.SERVICE }}
+          build-contexts: |
+            srsource=services/video-super-resolution/video_sr
           target: dashboard-dist
           push: false
           platforms: linux/amd64

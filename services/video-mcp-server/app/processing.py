@@ -158,7 +158,13 @@ class ProcessingExecutor:
     def client(self, value) -> None:
         self._client_override = value
 
-    def _runtime_target(self, record: TaskRecord | None = None) -> tuple[str, dict[str, str], str]:
+    def _runtime_target(self, record: TaskRecord | None = None, *, refvsr=False) -> tuple[str, dict[str, str], str]:
+        if self.service == 'sr' and (refvsr or (record and record.request.get('backend') == 'video-refvsr')):
+            url = os.getenv('VIDEO_REFVSR_RUNTIME_URL', '').strip().rstrip('/')
+            token = os.getenv('VIDEO_REFVSR_RUNTIME_TOKEN', '').strip()
+            if not url or not token or (record and record.runtime_endpoint != url):
+                raise ExecutionError('runtime_not_ready')
+            return url, {'Authorization': f'Bearer {token}'}, '473f0d9-12253298-af560946'
         if self.service not in {'character_swap', 'regenerate_2k', 'lipsync'}:
             endpoint = (record.runtime_endpoint if record and record.runtime_endpoint else self.url).rstrip('/')
             version = (record.runtime_version if record and record.runtime_version else self.runtime_version)
@@ -436,6 +442,9 @@ class ProcessingExecutor:
                 values['postprocess'] = postprocess
             return values
 
+        if self.service == 'sr' and supplied.get('backend') == 'video-refvsr':
+            from .refvsr import parameters
+            return parameters(supplied)
         defaults = (
             {'backend': 'seedvr2', 'quality_mode': 'standard', 'seed': 666}
             if self.service == 'sr'
@@ -475,7 +484,7 @@ class ProcessingExecutor:
         idempotency_key: str,
         source_artifact_id: str,
         _inherited_lease: dict | None = None,
-        _sr_binding: tuple[str, dict] | None = None,
+        _sr_binding: tuple[dict, dict, dict] | None = None,
         **parameters,
     ) -> TaskRecord:
         with self._lock:
@@ -499,12 +508,22 @@ class ProcessingExecutor:
             postprocess = validated.get('postprocess')
             authority = None
             sr_state = {}
+            refvsr = self.service == 'sr' and validated.get('backend') == 'video-refvsr'
+            if refvsr and (_sr_binding is None or not self.executor.scheduler.enabled or _inherited_lease):
+                raise ExecutionError('refvsr_requires_fixed_inputs_and_scheduler')
             if _sr_binding is not None:
                 if self.service != 'sr' or source.operation != 'tela.station_input':
                     raise ValueError('invalid_sr_source')
-                fixed, authority = _sr_binding
-                sr_state = dict(fixed_inputs={'source': fixed}, source_sha256=source.sha256,
+                fixed, authority, native = _sr_binding
+                if refvsr:
+                    validated['guides'] = {
+                        role: dict(artifact_id=aid, sha256=self.artifacts.get(aid, project_id).sha256)
+                        for role, aid in native.items() if role != 'source'
+                    }
+                sr_state = dict(fixed_inputs=fixed, source_sha256=source.sha256,
                                 archive_on_result=True, archive_stage='sr')
+                if refvsr:
+                    sr_state.update({role + '_sha256': item['sha256'] for role, item in validated['guides'].items()})
             inspected = None
             if self.service == 'character_swap':
                 request = swap_request
@@ -566,7 +585,7 @@ class ProcessingExecutor:
                         cap = self.executor.delivery.capability()
                         if not cap['configured'] or cap['readiness'] != 'ready':
                             raise ExecutionError('interpolation backend is not ready')
-                    runtime_url, _, runtime_version = self._runtime_target()
+                    runtime_url, _, runtime_version = self._runtime_target(refvsr=True) if refvsr else self._runtime_target()
                     record = self.tasks.create(
                         project_id=project_id,
                         idempotency_key=idempotency_key,
@@ -664,6 +683,9 @@ class ProcessingExecutor:
         acquired = False
         grant_headers: dict[str, str] = {}
         try:
+            refvsr = self.service == 'sr' and record.request.get('backend') == 'video-refvsr'
+            if refvsr and not self.executor.scheduler.enabled:
+                raise ExecutionError('scheduler_required')
             if self.service == 'sr' and (record.provider_state or {}).get('fixed_inputs'):
                 from .sr_fixed import recheck_source
                 try:
@@ -1330,6 +1352,9 @@ class ProcessingExecutor:
                     'crf': 16,
                     'tiles': 2,
                 }
+            elif self.service == 'sr' and record.request.get('backend') == 'video-refvsr':
+                from .refvsr import verify_result
+                media.update(verify_result(record.request, data))
             else:
                 if model['backend'] != self.backend or not re.fullmatch(r'[0-9a-f]{40}', model['code_revision']):
                     raise ValueError('model mismatch')

@@ -332,6 +332,8 @@ def _shot_result(executor, task, record, restricted, *, jimeng=False, stage="gen
         from .tela_inputs import resolve
         versions = []
         admitted = {"source": record.request["source_artifact_id"]}
+        if stage in ("sr", "sr_preview") and record.request.get("backend") == "video-refvsr":
+            admitted.update({role: guide["artifact_id"] for role, guide in record.request["guides"].items()})
         if stage == "lipsync":
             admitted["audio"] = record.request["audio_artifact_id"]
         resolve(store, actor, project, state["fixed_inputs"], restore=False, resolved_versions=versions,

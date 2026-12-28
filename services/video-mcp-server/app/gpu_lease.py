@@ -34,6 +34,7 @@ SCHEDULER_CONSUMER_SPECS: dict[str, dict[str, object]] = {
     "regenerate_2k": {"consumer_kind": "video.regenerate_2k", "stage_id": "regenerate_2k", "reclaim_mode": "epoch_unload"},
     "h3-latent-upscale": {"consumer_kind": "video.regenerate_2k", "stage_id": "regenerate_2k", "reclaim_mode": "epoch_unload"},
     "interpolate": {"consumer_kind": "rife", "stage_id": "postprocess_rife", "reclaim_mode": "warm_idle_settled"},
+    "video-refvsr": {"consumer_kind": "video.refvsr", "stage_id": "refvsr-validation", "reclaim_mode": "warm_idle_settled"},
     "sr": {"consumer_kind": "sr", "stage_id": "sr", "reclaim_mode": "warm_idle_settled"},
     "depth": {"consumer_kind": "depth", "stage_id": "depth", "reclaim_mode": "warm_idle_settled"},
     "world_reconstruct": {"consumer_kind": "world_reconstruct", "stage_id": "world_reconstruct", "reclaim_mode": "epoch_unload"},
@@ -727,6 +728,12 @@ class SchedulerLeaseClient:
             "stage_id": resolved_stage,
             "ttl_seconds": self.ttl_seconds,
         }
+        if service == "video-refvsr":
+            if (not bind_identity or len(ident.get("visible_gpu_uuids") or []) != 1
+                    or not all(self._is_concrete_identity_value(ident.get(k)) for k in ("pod_uid", "container_id", "boot_id"))):
+                raise ValueError("refvsr_requires_one_visible_gpu")
+            body.update(card_count=1, peak_budget_mib=29696, startup_free_min_mib=28672,
+                        priority_class="exclusive_batch")
         if k8s_slots_required > 0:
             body["k8s_slots_required"] = int(k8s_slots_required)
         if bind_identity:
