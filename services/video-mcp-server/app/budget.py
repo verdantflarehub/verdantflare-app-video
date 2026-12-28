@@ -562,6 +562,8 @@ def _estimate(executor, authorize, tool, args, schema):
             quote = quote.get("amount")
         item["amount"] = decimal_amount(quote)
     except ChannelError as exc:
+        if route == "google" and exc.code == "model_retired":
+            return {"error": {"code": "model_retired", "field": "arguments.model"}}
         if exc.code in {"project_access_denied", "authorization_required", "forbidden"}:
             return {"error": {"code": exc.code}}
         if exc.http_status in (401, 403):

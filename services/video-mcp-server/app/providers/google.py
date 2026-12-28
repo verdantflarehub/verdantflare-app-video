@@ -201,6 +201,8 @@ class GoogleVideoAdapter:
             raise ValueError("first_frame_reference_required")
         mode = "image_to_video" if images else "text_to_video"
         model = args.get("model") or self.model
+        if model in RETIRED_MODELS:
+            raise ChannelError("model_retired", source="google", accepted=False)
         if (model != DEFAULT_MODEL or args.get("mode") not in (None, mode)
                 or args.get("resolution") not in (None, "720p")
                 or args.get("aspect_ratio") not in (None, *RATIOS)

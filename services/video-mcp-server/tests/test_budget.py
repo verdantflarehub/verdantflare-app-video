@@ -218,6 +218,30 @@ def test_channel_receipt_failure_is_not_invalid_user_input():
         assert flow()["status"] == "unknown"
 
 
+def test_google_retired_budget_is_specific_and_never_dispatched():
+    from app.providers.google import GoogleVideoAdapter
+    executor = Mock()
+    executor.google = GoogleVideoAdapter(executor)
+    executor.google.enabled = True
+    executor.google.channel_url = "https://google.invalid"
+    executor.google.channel_token = "t" * 40
+    args = dict(project_id="p", prompt="private", duration_seconds=5,
+                route="google", aspect_ratio="16:9", references={})
+    with patch.object(server, "executor", executor), patch.object(
+        server, "authorize", return_value={"organization_id": "org"}
+    ) as authorize:
+        for model in ("veo-3.1-lite-generate-preview", "veo-3.1-fast-generate-preview",
+                      "veo-3.1-generate-preview"):
+            for tool in ("video.create", "video.generate"):
+                assert query(tool, model=model, **args) == {
+                    "error": {"code": "model_retired", "field": "arguments.model"}}
+        assert query("video.create", model="not-a-model", **args)["error"]["code"] == "invalid_argument"
+        authorize.side_effect = PermissionError()
+        assert query("video.create", model=model, **args) == {"error": {"code": "project_access_denied"}}
+    assert not executor.client.mock_calls
+    assert not executor.tasks.mock_calls
+
+
 def test_shared_channel_rates():
     executor = Mock()
     from app.providers.google import GoogleVideoAdapter, DEFAULT_MODEL
