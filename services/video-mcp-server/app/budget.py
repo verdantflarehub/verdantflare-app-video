@@ -42,8 +42,6 @@ def decimal_amount(value):
 
 def price(executor, actor, route, args, basis):
     # Some provider preflights stage reference files. Do not enter those paths.
-    if (basis["reference_count"] and route not in {"google", "google-flow", "fal", "jimeng", "grok", "apimart", "higgsfield"}) or args.get("image_guides") or args.get("postprocess"):
-        return None
     params = {k: args.get(k) for k in ("project_id", "prompt", "model", "aspect_ratio", "resolution",
                                       "mode", "quality_profile")}
     params.update(duration_seconds=basis["duration_seconds"], references={})
@@ -463,6 +461,17 @@ def _estimate(executor, authorize, tool, args, schema):
     if not personal and route not in UNITS and route not in {"local", "comfyui", "h3", "h3-fasth3", "h3-vdn",
                                           "h3-sol", "h3-singularity"}:
         return invalid("route")
+    if route in UNITS or route == "comfyui":
+        # Match generate() before discarding options to build a channel's pricing spec.
+        for field in ("audio_guidance", "image_guidance", "image_guides"):
+            if args.get(field) is not None:
+                return invalid(field)
+        if route in {"higgsfield", "comfyui"} and args.get("channel_account_id") is not None:
+            return invalid("channel_account_id")
+        if route not in {"comfyui", "jimeng", "apimart"} and args.get("workflow_params") is not None:
+            return invalid("workflow_params")
+        if route != "google-flow" and args.get("upscale") is not None:
+            return invalid("upscale")
     duration = args.get("duration_seconds", 5)
     if type(duration) is not int or duration < 1:
         return invalid("duration_seconds")
@@ -514,8 +523,6 @@ def _estimate(executor, authorize, tool, args, schema):
         return gpu_quote(result, executor, route, route)
     try:
         if route == "comfyui":
-            if args.get("image_guides") or args.get("postprocess"):
-                return result
             workflow, quote = executor.comfyui.quote(args)
             return workflow_quote(result, workflow, quote)
         quote = price(executor, actor, route, args, basis)

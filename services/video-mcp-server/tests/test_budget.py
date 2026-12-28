@@ -34,6 +34,27 @@ def test_quote_no_submission_or_upload():
         executor.client.put.assert_not_called()
 
 
+def test_route_specific_fields_fail_before_channel_lookup():
+    executor = Mock()
+    shared = dict(project_id="p", prompt="private", duration_seconds=5, model="test", aspect_ratio="16:9", references={})
+    guides = [{"image_index": 0, "frame_index": 0}]
+    with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}):
+        for route, field, value in (
+            ("google", "upscale", "1080p"),
+            ("google-flow", "image_guidance", "reference"),
+            ("grok", "audio_guidance", "timeline"),
+            ("fal", "workflow_params", {}),
+            ("jimeng", "image_guides", guides),
+            ("apimart", "image_guides", guides),
+            ("higgsfield", "channel_account_id", "private"),
+            ("comfyui", "channel_account_id", "private"),
+        ):
+            for tool in ("video.create", "video.generate"):
+                result = query(tool, route=route, **shared, **{field: value})
+                assert result == {"error": {"code": "invalid_argument", "field": "arguments." + field}}, (route, result)
+        assert executor.mock_calls == []
+
+
 def test_higgsfield_frame_quote_never_resolves_media():
     import httpx
     from app.providers.higgsfield import HiggsfieldAdapter
