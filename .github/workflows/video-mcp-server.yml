@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 env:
   SERVICE: video-mcp-server
-  VERSION: 0.18.40
+  VERSION: 0.18.41
 jobs:
   build:
     if: github.ref == 'refs/heads/release'
