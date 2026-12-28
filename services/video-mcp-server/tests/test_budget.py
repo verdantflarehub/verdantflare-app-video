@@ -634,8 +634,10 @@ def test_flow_budget_model_absence_requires_valid_catalog_or_explicit_denial():
             for model in ("veo-fast", "veo-quality"):
                 client.post.side_effect = [listing(row)]
                 assert check(tool, model) == expected
-        executor.tasks.assert_not_called()
-        for rows in ([], [row, row], [dict(row, unit="USD")], [dict(row, reference_count=[False])]):
+        assert not executor.tasks.mock_calls
+        for rows in ([], [row, row], [dict(row, unit="USD")], [dict(row, reference_count=[False])],
+                     [dict(row, extra=True)], [dict(row, aspect_ratio=["16:9", "16:9"])],
+                     [dict(row, upscale=[" "])]):
             client.post.side_effect = [listing(*rows)]
             assert check()["status"] == "unknown"
         current = listing(dict(row, model_id=target))
