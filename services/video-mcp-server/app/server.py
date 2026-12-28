@@ -429,7 +429,13 @@ def _project_auth_enabled() -> bool:
 def _check_task_access(record: TaskRecord, *, write: bool = False) -> None:
     # A known task number is not a capability. This also covers native H3,
     # which has no channel adapter to perform the normal permission check.
-    if _project_auth_enabled():
+    if muse.owns_task(record):
+        if _project_auth_enabled():
+            _require_history_identity()
+        actor = authorize(executor.client, record.project_id, require_write=write)
+        if not muse.matches_owner(record, actor):
+            raise TaskNotFound("submission_not_found")
+    elif _project_auth_enabled():
         _require_history_identity()
         actor = authorize(executor.client, record.project_id, require_write=write)
         org = _record_organization_id(record)
@@ -1370,6 +1376,7 @@ def _forward_h3_generation(alias: str, *, model: str | None = None, route: str |
         return None
     from .delivery import normalize as normalize_postprocess
     authorize(executor.client, project_id)
+    muse.check_generation_key(_active_tasks(), project_id, idempotency_key)
     chain = normalize_postprocess(postprocess, service)
     if audio_guidance is not None:
         raise ValueError("capability_not_supported")
@@ -2020,6 +2027,10 @@ def video_cancel(video_task_id: str = "", task_id: str = "") -> types.CallToolRe
     _check_task_access(existing, write=True)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
+    if muse.owns_task(existing):
+        reply = _result(muse.unavailable())
+        reply.is_error = True
+        return reply
     if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal", "apimart"}:
         from .native_orders import check_actor
         check_actor(executor, existing, write=True)
@@ -2069,6 +2080,14 @@ def _history_images(task, payload, mapping):
     return {"reference_mapping": images} if images else {}
 
 
+def _muse_phase(value):
+    return value if value in (
+        "muse_queued", "muse_acceptance_unknown", "muse_running", "muse_collecting",
+        "muse_collection_failed", "muse_awaiting_collection", "muse_awaiting_import",
+        "muse_failed", "muse_cancelled", "muse_registered",
+    ) else None
+
+
 @mcp.tool(name="video.status")
 @tool_errors
 def video_status(video_task_id: str = "", task_id: str = "", project_id: str | None = None,
@@ -2084,7 +2103,7 @@ def video_status(video_task_id: str = "", task_id: str = "", project_id: str | N
         except (OSError, ValueError) as exc:
             # An unreadable or ambiguous ledger cannot prove absence.
             raise RuntimeError("submission_lookup_unavailable") from exc
-        remote = operator_forward.lookup_h3(project_id, key)
+        remote = None if local and muse.owns_task(local) else operator_forward.lookup_h3(project_id, key)
         if remote and local is None:
             return _result(remote)
         if (not local or not local.authority or local.project_id != project_id
@@ -2095,7 +2114,8 @@ def video_status(video_task_id: str = "", task_id: str = "", project_id: str | N
             # Both sources matched. Neither ID can safely resume this submission.
             raise RuntimeError("submission_lookup_unavailable")
         return _result({"task_id": local.video_task_id, "video_task_id": local.video_task_id,
-                        "project_id": project_id, "idempotency_key": key, "status": local.status})
+                        "project_id": project_id, "idempotency_key": key, "status": local.status,
+                        **({"stage": _muse_phase(local.runtime_stage)} if muse.owns_task(local) else {})})
     if video_task_id and task_id and video_task_id != task_id:
         raise ValueError("invalid_request")
     tid = video_task_id or task_id
@@ -2110,6 +2130,9 @@ def video_status(video_task_id: str = "", task_id: str = "", project_id: str | N
     _check_task_access(existing)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
+    if muse.owns_task(existing):
+        return _result(dict(task_id=tid, video_task_id=tid, project_id=existing.project_id,
+                            status=existing.status, service="muse", stage=_muse_phase(existing.runtime_stage)))
     if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal", "apimart"}:
         from .native_orders import check_actor
         check_actor(executor, existing, write=False)
@@ -2181,6 +2204,20 @@ def video_result(video_task_id: str = "", task_id: str = "", execution_proof_onl
     _check_task_access(existing)
     if _is_task_nsfw(existing):
         raise TaskNotFound(f"NOT_FOUND: {tid}")
+    if muse.owns_task(existing):
+        if not execution_proof_only and existing.runtime_stage == "muse_registered":
+            try:
+                result = muse.registered_result(existing)
+            except (KeyError, ValueError, OSError, httpx.HTTPError):
+                raise TaskNotFound("output_not_found") from None
+            latest = t_store.get(tid)
+            _check_task_access(latest)
+            if latest != existing or _is_task_nsfw(latest):
+                raise TaskNotFound("output_not_found")
+            return _result(result)
+        reply = _result(muse.unavailable())
+        reply.is_error = True
+        return reply
     if getattr(existing, "order_id", None) and existing.service in {"google", "grok", "fal", "apimart"}:
         from .native_orders import check_actor
         check_actor(executor, existing, write=False)

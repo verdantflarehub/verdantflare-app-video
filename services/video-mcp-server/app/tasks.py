@@ -19,6 +19,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from . import muse
+
 TASK_ID_PATTERN = re.compile(r"video_task_[0-9a-f]{32}")
 
 
@@ -81,6 +83,8 @@ def is_generation_order_retained(record: TaskRecord, *, allow_cleanup_unknown: b
     stuck/timed-out queued/running orders without stored/staged originals or
     completed remote generation may also be deleted cleanly.
     """
+    if muse.owns_task(record):
+        return True  # The original task binds its idempotency key to the private ledger.
     if not (record.order_id or (record.service == "higgsfield" and record.runtime_task_id)):
         return False
     if record.status == "succeeded":
@@ -254,7 +258,7 @@ class TaskStore:
         now = datetime.now(UTC).isoformat()
         if request.get("service") in {"depth", "sr", "interpolate", "regenerate_2k", "character_swap", "lipsync", "h3-latent-upscale"}:
             service = str(request["service"])
-        elif request.get("route") in {"fal", "grok", "google", "higgsfield", "google-flow", "apimart", "jimeng"}:
+        elif request.get("route") in {"fal", "grok", "google", "higgsfield", "google-flow", "apimart", "jimeng", "muse"}:
             service = str(request["route"])
         elif request.get("service") == "h3-sol":
             service = "h3-sol"
@@ -326,6 +330,24 @@ class TaskStore:
             timing.update(generation_completed_at=generation_end,
                           generation_time_source=(record.provider_state or {}).get("generation_time_source") if generation_end else None)
         return record.model_copy(update={"timing": timing})
+
+    def sync_muse_history(self, task_id, project):
+        """Apply a private receipt projection to the locked original only."""
+        with self.task_lock(task_id, purpose="write"):
+            record = self.get(task_id)
+            if record.service != "muse":
+                raise TaskNotFound(task_id)
+            change = project(record)
+            if change:
+                fields = {}
+                if len(change) == 3:
+                    outputs = change[2]
+                    main = outputs[0]
+                    ref = main["content_ref"]
+                    state = dict(record.provider_state or {}, content_ref=ref, muse_outputs=outputs)
+                    fields = dict(artifact_id="vfa1_" + ref["version_id"], provider_state=state,
+                                  media=dict(main["info"], sha256=main["sha256"], mime="video/mp4"))
+                self._update_current(record, status=change[0], runtime_stage=change[1], **fields)
 
     def update(self, record: TaskRecord, **values: object) -> TaskRecord:
         with self.task_lock(record.video_task_id, purpose="write"):

@@ -33,7 +33,7 @@ from .executor import ExecutionError
 from .resources import Resources
 from .tasks import TaskConflict, TaskNotFound, TaskRecord, TaskStore, is_generation_order_retained
 from .collection import public_collection
-from . import __version__, h3_history, tela_history, titles
+from . import __version__, h3_history, muse, tela_history, titles
 from .project_labels import project_options
 from .native_orders import (NATIVE_CHANNELS, check_actor, film_receipt, order_adapter,
                             private_execution_cache, private_order_output, station_shot, uses_order_film)
@@ -313,6 +313,8 @@ def _is_cleanup_unknown_record(
     timeout_seconds: float | None = None,
 ) -> bool:
     if record.status in {"succeeded", "failed", "cancelled"}:
+        return False
+    if muse.owns_task(record):
         return False
     if record.runtime_stage in _CLEANUP_UNKNOWN_STAGES:
         return True
@@ -731,6 +733,13 @@ class Dashboard:
         rec_org = _record_organization_id(record)
         if caller_org and rec_org and caller_org != rec_org:
             raise PermissionError("organization_mismatch")
+        if muse.owns_task(record):
+            if not muse.matches_owner(record, caller):
+                raise PermissionError("submission_not_found")
+            actor = delivery_authorize(self.executor.client, record.project_id, require_write=require_write)
+            if not muse.matches_owner(record, actor):
+                raise PermissionError("submission_not_found")
+            return
         if record.service in {"higgsfield", "google-flow"}:
             self.member_adapter(record).authorize_record(record, require_write=require_write)
             return
@@ -789,7 +798,14 @@ class Dashboard:
             rec_org = _record_organization_id(record)
             if caller_org and rec_org and caller_org != rec_org:
                 continue
-            if record.service in {"higgsfield", "google-flow"}:
+            if muse.owns_task(record):
+                # Verify every owner before grouping the project permission check.
+                if not muse.matches_owner(record, caller):
+                    continue
+                key = ("muse_owner", record.project_id, caller_org, caller_user)
+                auth_groups.setdefault(key, record)
+                record_keys.append((record, key))
+            elif record.service in {"higgsfield", "google-flow"}:
                 org_id = (record.authority or {}).get("organization_id") if isinstance(record.authority, dict) else rec_org or None
                 key = (record.service, record.project_id, org_id)
                 auth_groups.setdefault(key, record)
@@ -971,7 +987,7 @@ class Dashboard:
 
         probe_targets: list[str] = []
         for record in self.records():
-            if record.status not in {"queued", "running"}:
+            if muse.owns_task(record) or record.status not in {"queued", "running"}:
                 continue
             channel_pending = record.service == 'fal' and self.executor.fal._channel_record(record)
             if not (record.runtime_task_id or channel_pending or record.service in {"depth", "sr", "interpolate", "regenerate_2k", "world_reconstruct", "h3-fasth3", "h3-singularity", "grok", "google", "google-flow", "higgsfield", "comfyui", "jimeng", "apimart"}):
@@ -1012,6 +1028,8 @@ class Dashboard:
 
     def recover_incomplete_submissions(self):
         for record in self.records():
+            if muse.owns_task(record):
+                continue  # Only the private ledger can decide submission state.
             if record.service == 'fal' and self.executor.fal._channel_record(record):
                 continue  # The channel ledger resolves unknown acceptance by the original operation key.
             pstate = record.provider_state or {}

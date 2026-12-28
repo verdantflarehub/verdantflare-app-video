@@ -21,6 +21,8 @@ from urllib.parse import unquote, urlsplit
 
 import httpx
 
+from . import muse
+
 from .artifacts import MAX_ARTIFACT_BYTES, ArtifactRecord, ArtifactStore, require_filename, require_project_id
 from .channel_errors import MESSAGES
 from .generation_route import H3_LIMITS, MODERN_H3_SERVICES, direct_h3_error, explicit_route_for_model
@@ -1896,12 +1898,11 @@ class VideoExecutor:
             project_id = require_project_id(project_id)
             if not idempotency_key.strip() or len(idempotency_key) > 128:
                 raise ValueError("idempotency_key is invalid")
-            from . import muse
             if muse.selected(route, model):
                 raise ValueError("channel_unavailable")
             explicit_route = explicit_route_for_model(route, model)
             explicit_qp = quality_profile
-            existing_hint = self.tasks.find_idempotency(project_id, idempotency_key) if explicit_route is None else None
+            existing_hint = muse.check_generation_key(self.tasks, project_id, idempotency_key)
             route = explicit_route if explicit_route is not None else (self._record_route(existing_hint) if existing_hint is not None else self.runtime_route)
             service = self._service_for_route(route)
             if route == "apimart":
@@ -2607,6 +2608,8 @@ class VideoExecutor:
             return self._cancel_locked(self.tasks.get(record.video_task_id), timeout_error)
 
     def _cancel_locked(self, record, timeout_error):
+        if muse.owns_task(record):
+            raise ExecutionError("channel_unavailable")
         if record.status in TERMINAL_TASK_STATUS:
             return record
         if record.service in {"higgsfield", "google-flow", "grok", "google", "fal", "apimart"}:
@@ -2847,6 +2850,8 @@ class VideoExecutor:
     @task_serialized
     def status(self, video_task_id: str, *, defer_collect: bool = False) -> TaskRecord:
         record = self.tasks.get(video_task_id)
+        if muse.owns_task(record):
+            return record
         if record.service == "comfyui":
             return self.comfyui.status(record)
         if record.service == "apimart":
@@ -3179,6 +3184,8 @@ class VideoExecutor:
 
     def _result(self, video_task_id: str) -> TaskRecord:
         record = self.tasks.get(video_task_id)
+        if muse.owns_task(record):
+            raise ExecutionError("channel_unavailable")
         if record.service == "comfyui":
             return self.comfyui.result(record)
         if record.service == "apimart":
