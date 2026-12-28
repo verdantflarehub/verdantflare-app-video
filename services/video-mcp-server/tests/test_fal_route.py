@@ -10,9 +10,17 @@ from unittest import mock
 import httpx
 
 from app.artifacts import ArtifactStore
+from app.channel_errors import ChannelError
 from app.executor import VideoExecutor
 from app.providers.fal import FalAdapter, FalError
 from app.tasks import TaskStore
+
+
+def receipt(request, call_id, state='queued', **extra):
+    body = json.loads(request.content)
+    return {'schema_version': 1, 'task_id': body['task_id'], 'model_id': body['model_id'],
+            'account_id': body.get('account_id'), 'operation': 'generate', 'media': 'video',
+            'call_id': call_id, 'state': state, 'accepted': True, **extra}
 
 
 class FalRouteTest(unittest.TestCase):
@@ -211,11 +219,11 @@ class FalRouteTest(unittest.TestCase):
                 self.assertEqual(json.loads(request.content)["model_id"], "minimax/h3/reference-to-video")
                 self.assertNotIn('budget_limit', json.loads(request.content))
                 self.assertEqual(request.headers['X-Caller-Id'], 'video-mcp')
-                return httpx.Response(200, json={"call_id": gateway_id, "state": "queued", "accepted": True})
+                return httpx.Response(200, json=receipt(request, gateway_id))
             if request.url.path.endswith("/result"):
-                return httpx.Response(200, json={"video_url": "https://v3.fal.media/files/result.mp4"})
+                return httpx.Response(200, json=receipt(calls[0], gateway_id, "completed", video_url="https://v3.fal.media/files/result.mp4"))
             if request.url.host == "video-fal-gateway":
-                return httpx.Response(200, json={"state": "completed", "failed": False, "accepted": True,
+                return httpx.Response(200, json={**receipt(calls[0], gateway_id, "completed"),
                                                 "metrics": {"inference_time": 9.5}})
             return httpx.Response(200, content=b"video-bytes", headers={"content-type": "video/mp4"})
 
@@ -249,8 +257,7 @@ class FalRouteTest(unittest.TestCase):
                 self.assertTrue(body["payload"]["image_urls"][0].startswith("data:image/png;base64,"))
                 self.assertIn("@Image1", body["payload"]["prompt"])
                 self.assertNotIn("reference_image_urls", body["payload"])
-                return httpx.Response(200, json={"call_id": "11111111-1111-4111-8111-111111111111",
-                                                 "state": "queued", "accepted": True})
+                return httpx.Response(200, json=receipt(request, "11111111-1111-4111-8111-111111111111"))
             return httpx.Response(200, json={"state": "completed", "accepted": True})
         with httpx.Client(transport=httpx.MockTransport(handler)) as client:
             executor = VideoExecutor(self.artifacts, self.tasks, client)
@@ -346,9 +353,9 @@ class FalRouteTest(unittest.TestCase):
             if '/by-idempotency/' in request.url.path:
                 if not recovered:
                     return httpx.Response(404, json={'error': 'call_not_found'})
-                return httpx.Response(200, json={'call_id': channel_id, 'state': 'queued', 'accepted': True})
+                return httpx.Response(200, json=receipt(requests[0], channel_id))
             self.assertEqual(request.url.path, '/v1/calls/' + channel_id)
-            return httpx.Response(200, json={'call_id': channel_id, 'state': 'completed', 'accepted': True})
+            return httpx.Response(200, json=receipt(requests[0], channel_id, "completed"))
         with httpx.Client(transport=httpx.MockTransport(handler)) as client:
             executor = VideoExecutor(self.artifacts, self.tasks, client)
             record = executor.generate(**self.inputs(idempotency_key='lost-response'))
@@ -364,6 +371,37 @@ class FalRouteTest(unittest.TestCase):
             self.assertEqual(executor.status(record.video_task_id).status, 'succeeded')
             self.assertEqual(executor.generate(**self.inputs(idempotency_key='lost-response')).video_task_id, record.video_task_id)
             self.assertEqual(sum(r.method == 'POST' for r in requests), 1)
+
+    def test_channel_conflict_and_foreign_results_never_replace_original(self):
+        calls = []
+        call_id = '22222222-2222-4222-8222-222222222222'
+
+        def handler(request):
+            calls.append(request)
+            if request.method == 'POST':
+                return httpx.Response(409, json={'error': 'idempotency_conflict'})
+            return httpx.Response(200, json=receipt(calls[0], call_id, **changes))
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            executor = VideoExecutor(self.artifacts, self.tasks, client)
+            task = executor.generate(**self.inputs(idempotency_key='channel-conflict'))
+            self.assertEqual(task.runtime_stage, 'submission_unknown')
+            changes = {'model_id': 'other'}
+            with self.assertRaises(ChannelError):
+                executor.fal.status(task)
+            self.assertFalse(self.tasks.get(task.video_task_id).runtime_task_id)
+            changes = {}
+            found = executor.fal.status(task)
+            self.assertEqual(found.runtime_task_id, call_id)
+            changes = {'state': 'rejected', 'accepted': False}
+            with self.assertRaises(ChannelError) as caught:
+                executor.fal.status(found)
+            self.assertTrue(caught.exception.accepted)
+            changes = {'state': 'completed', 'task_id': 'other', 'video_url': 'https://v3.fal.media/files/result.mp4'}
+            with self.assertRaises(FalError):
+                executor.fal._download_original(found)
+            self.assertEqual(sum(r.method == 'POST' for r in calls), 1)
+            self.assertEqual(len(calls), 5)
 
     def test_legacy_gateway_task_uses_original_query_path(self):
         requests = []
@@ -386,7 +424,7 @@ class FalRouteTest(unittest.TestCase):
                 record = VideoExecutor(self.artifacts, self.tasks, client).generate(**self.inputs(idempotency_key='direct-disabled'))
                 self.assertEqual(record.error['code'], 'provider_auth_not_configured')
         with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200,
-                         json={'call_id': 'new-call', 'state': 'queued', 'accepted': True}))) as client:
+                         json=receipt(request, "11111111-1111-4111-8111-111111111111")))) as client:
             executor = VideoExecutor(self.artifacts, self.tasks, client)
             executor.generate(**self.inputs(idempotency_key='budget'))
             from app.tasks import TaskConflict
@@ -450,7 +488,7 @@ class FalRouteTest(unittest.TestCase):
 
         def handler(request):
             submitted.update(json.loads(request.content)['payload'])
-            return httpx.Response(200, json={"call_id": "fal-multimodal-001", "state": "queued", "accepted": True})
+            return httpx.Response(200, json=receipt(request, "11111111-1111-4111-8111-111111111111"))
 
         client = httpx.Client(transport=httpx.MockTransport(handler))
         executor = VideoExecutor(self.artifacts, self.tasks, client)
@@ -468,7 +506,7 @@ class FalRouteTest(unittest.TestCase):
                     references=references,
                 )
             )
-        self.assertEqual(record.runtime_task_id, "fal-multimodal-001")
+        self.assertEqual(record.runtime_task_id, "11111111-1111-4111-8111-111111111111")
         self.assertEqual(len(submitted["reference_image_urls"]), 1)
         self.assertEqual(len(submitted["reference_video_urls"]), 1)
         self.assertEqual(len(submitted["reference_audio_urls"]), 1)

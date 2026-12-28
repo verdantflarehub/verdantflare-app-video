@@ -23,6 +23,7 @@ from .budget_catalog import budget_response, supports_quote
 from ..artifacts import MAX_ARTIFACT_BYTES, ArtifactError, ArtifactNotFound
 from ..generation_orders import matches_native
 from ..native_orders import finish_download, has_download, staged_path, transfer
+from .video_call import call_receipt, confirmed
 from ..channel_errors import ChannelError, channel_error, check_response
 from ..tasks import TaskConflict, TaskRecord
 
@@ -214,17 +215,6 @@ class FalAdapter:
                     429: 'provider_rate_limited'}.get(status, fallback)
             error = ChannelError(code, source='fal', http_status=status, accepted=accepted)
         return error.public()
-
-    @staticmethod
-    def _response_body(response):
-        try:
-            if len(response.content) <= 65536:
-                value = response.json()
-                if isinstance(value, dict):
-                    return value
-        except (ValueError, TypeError):
-            pass
-        return {}
 
     @staticmethod
     def _data_uri(media_type: str, payload: bytes, maximum: int) -> str:
@@ -666,51 +656,42 @@ class FalAdapter:
                     "submission_unconfirmed", "fal submission could not be confirmed; do not resubmit automatically"
                 ),
             )
-        if not response.is_success:
-            data = self._response_body(response)
-            accepted = False if response.status_code in {400, 401, 402, 403, 404, 409, 422, 429} else None
-            error = self._channel_error(data, status=response.status_code, accepted=accepted, fallback='submission_unknown')
-            if error.get('accepted') is not False:
-                return self.executor.tasks.update(record, status='queued', runtime_stage='submission_unknown', error=error)
-            return self.executor.tasks.update(record, status='failed', runtime_stage='remote_rejected', error=error)
-        data = self._response_body(response)
         try:
-            request_id = data["call_id" if self._channel_record(record) else "id" if self._gateway_record(record) else "request_id"]
-            if not isinstance(request_id, str) or not FAL_REQUEST_ID_PATTERN.fullmatch(request_id):
-                raise ValueError
+            data = self._call_receipt(response, record, submitting=True)
+        except ChannelError as exc:
+            rejected = exc.accepted is False
+            error = exc.public() if exc.code != 'channel_http_error' else self._channel_error(
+                {}, status=response.status_code, accepted=exc.accepted, fallback='submission_unknown')
+            return self.executor.tasks.update(record, status='failed' if rejected else 'queued',
+                runtime_stage='remote_rejected' if rejected else 'submission_unknown', error=error)
         except (ValueError, KeyError, TypeError):
-            if self._channel_record(record):
-                return self.executor.tasks.update(record, status='queued', runtime_stage='submission_unknown',
-                    error=self._safe_error('submission_unconfirmed', 'channel acceptance is unknown; query the original operation'))
-            return self.executor.tasks.update(
-                record,
-                status="failed",
-                error=self._safe_error(
-                    "submission_unconfirmed", "fal submission could not be confirmed; do not resubmit automatically"
-                ),
-            )
-        gateway_state = data.get("state") if self._gateway_record(record) else "queued"
-        if self._channel_record(record):
-            accepted = data.get('accepted')
-            if accepted is False:
-                return self.executor.tasks.update(record, runtime_task_id=request_id, status='failed',
-                    error=self._channel_error(data, accepted=False, fallback='provider_rejected'))
-            if accepted is not True:
-                gateway_state = 'acceptance_unknown'
-        if gateway_state in {"submission_unconfirmed", "acceptance_unknown"}:
+            code = 'provider_auth_failed' if response.status_code in {401, 403} else 'submission_unconfirmed'
+            return self.executor.tasks.update(record, status='queued', runtime_stage='submission_unknown',
+                error=self._safe_error(code, 'query the original channel operation; do not resubmit'))
+        request_id = data["call_id"]
+        accepted = data["accepted"]
+        gateway_state = data["state"]
+        if accepted is False:
+            return self.executor.tasks.update(record, runtime_task_id=request_id, status='failed',
+                error=self._channel_error(data, accepted=False, fallback='provider_rejected'))
+        if gateway_state == "acceptance_unknown":
             return self.executor.tasks.update(record, runtime_task_id=request_id,
                 runtime_stage="submission_unknown", status="queued",
                 error=self._channel_error(data, fallback='submission_unknown'))
         if gateway_state in {'failed', 'rejected'} or data.get('failed'):
             return self.executor.tasks.update(record, runtime_task_id=request_id, status='failed',
                 error=self._channel_error(data, accepted=accepted))
-        if gateway_state not in {'queued', 'in_queue', 'in_progress', 'completed'}:
-            return self.executor.tasks.update(record, runtime_task_id=request_id, status='queued', runtime_stage='submission_unknown',
-                error=self._channel_error(data, fallback='submission_unknown'))
         return self.executor.tasks.update(record, runtime_task_id=request_id,
             runtime_stage="completed" if gateway_state == "completed" else "remote_pending",
             status='succeeded' if gateway_state == 'completed' else 'running' if gateway_state == 'in_progress' else 'queued',
             dispatched_at=datetime.now(UTC).isoformat())
+
+    def _call_receipt(self, response, record, *, submitting=False):
+        model = record.request["model"]
+        provider_model = (FAL_LIP_MODEL_ID if model == FAL_LIP_PUBLIC_MODEL else
+                          FAL_SD2_MODEL_ID if model == FAL_SD2_PUBLIC_MODEL else self.model_id)
+        return call_receipt(response, record, 'fal', submitting=submitting, model_id=provider_model,
+                            account=record.request.get('channel_account_id'))
 
     def bound(self, record):
         return (record.provider_state or {}).get("endpoint_profile_id") == self.profile
@@ -729,19 +710,19 @@ class FalAdapter:
                 if response.status_code == 404 and self._channel_record(record) and not record.runtime_task_id:
                     return self.executor.tasks.update(record, status='queued', runtime_stage='submission_unknown',
                         error=self._safe_error('submission_unconfirmed', 'original operation is not yet recoverable; do not resubmit'))
-                check_response(response, 'fal', accepted=True if record.runtime_task_id else None)
-                data = response.json()
-                if record.runtime_task_id and data.get("call_id", record.runtime_task_id) != record.runtime_task_id:
-                    raise ValueError("invalid_call_id")
-                if self._channel_record(record) and not record.runtime_task_id:
-                    call_id = data['call_id']
-                    if not isinstance(call_id, str) or not FAL_REQUEST_ID_PATTERN.fullmatch(call_id):
-                        raise ValueError('invalid_call_id')
-                    record = self.executor.tasks.update(record, runtime_task_id=call_id)
+                if self._channel_record(record):
+                    data = self._call_receipt(response, record)
+                    if not record.runtime_task_id:
+                        record = self.executor.tasks.update(record, runtime_task_id=data['call_id'])
+                else:
+                    check_response(response, 'fal', accepted=True)
+                    data = response.json()
+                    if data.get("call_id", record.runtime_task_id) != record.runtime_task_id:
+                        raise ValueError("invalid_call_id")
             except ChannelError:
                 raise
             except (httpx.HTTPError, ValueError, KeyError, TypeError):
-                raise ChannelError('provider_unavailable', source='fal', accepted=True if record.runtime_task_id else None) from None
+                raise ChannelError('provider_unavailable', source='fal', accepted=confirmed(record) if self._channel_record(record) else True) from None
             state = data.get("state")
             if self._channel_record(record):
                 if data.get('accepted') is False:
@@ -980,7 +961,13 @@ class FalAdapter:
                 check_response(response, 'fal', accepted=True)
             raise FalError(self._response_error(response)["code"])
         try:
-            video_url = response.json()["video_url"] if self._gateway_record(record) else response.json()["video"]["url"]
+            if self._channel_record(record):
+                data = self._call_receipt(response, record)
+                if data["state"] != "completed":
+                    raise ValueError("result_not_ready")
+                video_url = data["video_url"]
+            else:
+                video_url = response.json()["video_url"] if self._gateway_record(record) else response.json()["video"]["url"]
             if not isinstance(video_url, str):
                 raise ValueError
         except (ValueError, KeyError, TypeError) as error:
