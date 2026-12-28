@@ -37,11 +37,11 @@ class MemberDashboard:
         if not isinstance(attempt, str) or not 1 <= len(attempt) <= 128:
             raise ValueError('invalid_attempt')
 
-    def record(self, task):
+    def record(self, task, *, require_write=True):
         record = self.executor.tasks.get(task)
         if record.service != 'higgsfield':
             raise TaskNotFound('not_found')
-        self.adapter.authorize_record(record)
+        self.adapter.authorize_record(record, require_write=require_write)
         return record
 
     def bind_asset(self, project, fixed, kind):
@@ -109,7 +109,7 @@ class MemberDashboard:
         return self.dashboard._public_task(record, self.executor.tasks)
 
     def dispatch(self, action, request, body):
-        self.adapter.authorize_member()
+        caller = self.adapter.authorize_member()
         query = request.query_params
         if action == 'capabilities':
             values = [value for value in self.executor.capabilities()['routes'] if value['route'] == 'higgsfield']
@@ -188,22 +188,25 @@ class MemberDashboard:
                 if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
                     continue
                 try:
-                    self.adapter.authorize_record(record)
+                    self.adapter.authorize_record(record, require_write=False)
                 except PermissionError:
                     continue
                 items.append({
                     **self.dashboard._public_task(record, tasks_store),
                     'task_id': record.video_task_id,
-                    **tasks_store.record_ui_fields(record, ratings_store, can_write=True),
+                    **tasks_store.record_ui_fields(record, ratings_store, can_write=(
+                        (record.authority or {}).get("user_id") == caller["user_id"])),
                 })
             return {'tasks':items}
         parts = action.split('/')
         if len(parts) in {2,3} and parts[0] == 'tasks':
-            record = self.record(parts[1])
+            record = self.record(parts[1], require_write=len(parts) == 3 and parts[2] not in {'receipt', 'thumbnail'})
             if not include_nsfw and tasks_store.is_record_nsfw(record, ratings_store):
                 raise TaskNotFound('not_found')
             if len(parts) == 2:
                 value = self.dashboard.detail(record.video_task_id, request)
+                if (record.authority or {}).get("user_id") != caller["user_id"]:
+                    return value
                 value['billing'] = {'quoted_credits':(record.provider_state or {}).get('quoted_credits'),
                                     'provider_charge':None, 'reconciliation_status':'unreconciled'}
                 return value

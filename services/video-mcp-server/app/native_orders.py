@@ -74,10 +74,13 @@ def transfer(tasks, record, measured, *, mismatch=False):
                             if mismatch else None), runtime_stage="original_only" if mismatch else "completed")
 
 
-def check_actor(executor, record, *, write=False):
+def check_actor(executor, record, *, write=False, dashboard_read=False):
     from .delivery import authorize
     actor = authorize(executor.client, record.project_id, require_write=write)
-    if not record.authority or any(actor.get(k) != record.authority.get(k) for k in ("organization_id", "user_id")):
+    shared = (dashboard_read and not write and record.service in NATIVE_CHANNELS
+              and record.status == "succeeded" and uses_order_film(record))
+    if (not record.authority or actor.get("organization_id") != record.authority.get("organization_id")
+            or (not shared and actor.get("user_id") != record.authority.get("user_id"))):
         raise PermissionError("order_scope_mismatch")
     return actor
 
@@ -139,10 +142,10 @@ class NativeOrderAccess(MembershipAccess):
         self.executor = executor
         self.route = route
 
-    def authorize_record(self, record):
+    def authorize_record(self, record, *, require_write=True):
         if record.service != self.route:
             raise PermissionError("order_scope_mismatch")
-        return check_actor(self.executor, record)
+        return check_actor(self.executor, record, dashboard_read=not require_write)
 
     def public_result(self, record):
         state = record.provider_state

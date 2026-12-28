@@ -64,8 +64,9 @@ class DashboardFirstLoadPerfTests(unittest.TestCase):
 
         call_count = 0
 
-        def fake_auth(record):
+        def fake_auth(record, *, require_write):
             nonlocal call_count
+            self.assertFalse(require_write)
             call_count += 1
             return {"organization_id": "org-1", "user_id": "u-1"}
 

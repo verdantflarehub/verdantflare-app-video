@@ -41,8 +41,12 @@ class MembershipAccess:
         check_response(response, self.route, accepted=False)
         return response.json()
 
-    def authorize_record(self, record):
-        actor = self.authorize(record.project_id)
+    def authorize_record(self, record, *, require_write=True):
+        if require_write:
+            actor = self.authorize(record.project_id)
+        else:
+            actor = self.authorize_member()
+            self.project_request("open", {"project_id": record.project_id}, actor)
         if not record.authority or actor["organization_id"] != record.authority.get("organization_id"):
             raise PermissionError(f"{self.route}_task_access_denied")
         return actor
@@ -66,7 +70,7 @@ class MembershipAccess:
     def verified_version(self, record, *, original=False):
         """Verify the Station receipt as the current caller, independent of any local copy."""
         from ..artifact_output import source, uuid7
-        actor = self.authorize_record(record)
+        actor = self.authorize_record(record, require_write=original)
         if original:
             if (record.service != self.route or not record.order_id or
                     (record.media or {}).get("integrity") != "passed" or

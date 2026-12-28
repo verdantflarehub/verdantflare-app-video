@@ -451,7 +451,15 @@ def public_admission_reconciliation(record):
     return {k: raw[k] for k in allowed if k in raw}
 
 
+def _peer_order(record: TaskRecord) -> bool:
+    caller = CALLER.get() or {}
+    return bool(caller.get("user_id") and record.authority and uses_order_film(record)
+                and record.authority.get("user_id") != caller["user_id"])
+
+
 def _shared_result(record: TaskRecord | None) -> bool:
+    if record and _peer_order(record):
+        return True
     if record and record.service == "tela":
         return True
     return bool(record and record.video_task_id.startswith("vec-") and record.authority
@@ -526,7 +534,7 @@ def public_task(record, store=None, ratings_store=None, catalog=None, *, naming=
             swap_fields[key] = record.request.get(key, default)
         swap_fields["resolution"] = record.request.get("resolution") or swap_fields["resolution_preset"]
     nested_params = record.request.get("parameters") if isinstance(record.request.get("parameters"), dict) else {}
-    return {**naming, "video_task_id": record.video_task_id, "project_id": record.project_id,
+    result = {**naming, "video_task_id": record.video_task_id, "project_id": record.project_id,
             "idempotency_key": record.idempotency_key, "service": record.service, "route": record.runtime_route or record.request.get("route"),
             "model": model, "presentation": task_presentation(record, catalog),
             "mode": record.request.get("mode") or nested_params.get("mode"),
@@ -548,6 +556,11 @@ def public_task(record, store=None, ratings_store=None, catalog=None, *, naming=
             "input_digest": record.input_digest, "execution_instance_id": record.execution_instance_id, "association_source": "runtime" if record.execution_instance_id else None, "runtime_stage": record.runtime_stage,
             "dispatched_at": record.dispatched_at, "timing": record.timing, "runtime_metrics": record.runtime_metrics,
             **swap_fields, **ui_fields}
+    if _peer_order(record):
+        for key in ("idempotency_key", "input_digest", "delivery", "error", "collection",
+                    "admission_reconciliation", "execution_instance_id", "runtime_metrics"):
+            result.pop(key, None)
+    return result
 
 
 def _is_valid_jpeg(path: Path) -> bool:
@@ -719,7 +732,7 @@ class Dashboard:
         if caller_org and rec_org and caller_org != rec_org:
             raise PermissionError("organization_mismatch")
         if record.service in {"higgsfield", "google-flow"}:
-            self.member_adapter(record).authorize_record(record)
+            self.member_adapter(record).authorize_record(record, require_write=require_write)
             return
         if record.service == "comfyui":
             if CALLER.get() is not None and (caller_org or os.getenv("VIDEO_PROJECT_SERVICE_URL", "").strip()):
@@ -731,7 +744,7 @@ class Dashboard:
             delivery_authorize(self.executor.client, record.project_id, require_write=False)
             return
         if uses_order_film(record) and not record.video_task_id.startswith(("vec-", "tela-")):
-            check_actor(self.executor, record, write=require_write)
+            check_actor(self.executor, record, write=require_write, dashboard_read=not require_write)
             if record.service == "fal":
                 self.executor.fal.authorize_record(record)
             return
@@ -787,10 +800,11 @@ class Dashboard:
                 record_keys.append((record, key))
             elif record.service != "comfyui" and uses_order_film(record) and not record.video_task_id.startswith(("vec-", "tela-")):
                 owner = record.authority or {}
-                if not caller_user or caller_user != owner.get("user_id") or caller_org != owner.get("organization_id"):
+                if not caller_user or caller_org != owner.get("organization_id"):
                     continue
                 fal_scope = (self.executor.fal._gateway_record(record), record.request.get("organization_id")) if record.service == "fal" else None
-                key = ("order_film", record.service, record.project_id, caller_org, caller_user, fal_scope)
+                key = ("order_film", record.service, record.project_id, caller_org,
+                       caller_user == owner.get("user_id"), record.status, fal_scope)
                 auth_groups.setdefault(key, record)
                 record_keys.append((record, key))
             elif record.service == "fal":
@@ -1135,6 +1149,8 @@ class Dashboard:
             for r in page_records
         ]
         for item, record in zip(page_rows, page_records):
+            if _peer_order(record):
+                continue
             if record.order_id in order_rows:
                 order = order_rows[record.order_id]
                 item["order_summary"] = {k: order[k] for k in ("readable_count", "output_count", "mismatch_count", "recovery_count")}
@@ -1275,7 +1291,7 @@ class Dashboard:
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         self._authorize_record_for_caller(record, require_write=False)
         value = self._public_task(record, tasks_store)
-        order_payload = self._order_payload(record)
+        order_payload = None if _peer_order(record) else self._order_payload(record)
         if order_payload is not None:
             value["order"] = order_payload
         value["task_id"] = record.video_task_id
@@ -1283,6 +1299,18 @@ class Dashboard:
             value.update(tasks_store.record_ui_fields(record, ratings_store, can_write=True))
         value["runtime_version"] = record.runtime_version or self.executor.runtime_version
         value["references"] = []
+        if uses_order_film(record) and record.status == "succeeded":
+            try:
+                film = self._checked_film(record, ratings_store, include_nsfw)
+            except ShotPending:
+                value.update(order_film=False, archive_pending=True)
+            else:
+                value.update(artifact_id=film["artifact_id"], runtime_route=record.service,
+                             media=dict(value.get("media") or {}, size=film["size"], sha256=film["sha256"]))
+                if not _peer_order(record):
+                    value["quoted_credits"] = (record.provider_state or {}).get("quoted_credits")
+        if _peer_order(record):
+            return value
         references = record.request.get("references") or {}
         if record.service == "lipsync" and not h3_history.processing_result(record):
             references = {
@@ -1318,15 +1346,6 @@ class Dashboard:
                     value["references"].append({"kind": kind, "purpose": purpose, **artifact.model_dump()})
                 except (ArtifactError, ValueError):
                     value["references"].append({"kind": kind, "purpose": purpose, "unavailable": True})
-        if uses_order_film(record) and record.status == "succeeded":
-            try:
-                film = self._checked_film(record, ratings_store, include_nsfw)
-            except ShotPending:
-                value.update(order_film=False, archive_pending=True)
-            else:
-                value.update(artifact_id=film["artifact_id"], runtime_route=record.service,
-                             media=dict(value.get("media") or {}, size=film["size"], sha256=film["sha256"]),
-                             quoted_credits=(record.provider_state or {}).get("quoted_credits"))
         artifact_id = (record.delivery or {}).get("final_artifact_id") or record.artifact_id
         if artifact_id and not uses_order_film(record):
             value["artifact"] = artifacts_store.get(artifact_id, record.project_id).model_dump()
