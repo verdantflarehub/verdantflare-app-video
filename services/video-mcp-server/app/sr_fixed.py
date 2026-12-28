@@ -31,6 +31,23 @@ def _prepare(executor, fixed, options):
     return inputs, executor.processing["sr"].validate_parameters(options)
 
 
+def budget_basis(executor, args):
+    """Normalize the selected SR backend without binding or reading media."""
+    from .imports import UUID7
+    options = {k: v for k, v in args.items() if k not in {"project_id", "idempotency_key", "source_artifact_id"}}
+    try:
+        inputs, target = _prepare(executor, args["source_artifact_id"], options)
+    except ValueError:
+        raise ValueError("parameters") from None
+    for role, fixed in inputs.items():
+        if not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:]):
+            field = {"source": "source_artifact_id", "first": "first_frame_artifact_id"}.get(role)
+            raise ValueError(field or "reference_artifact_ids")
+    basis = {key: target[key] for key in ("backend", "target_width", "target_height", "quality_mode")}
+    basis.update(reference_count=len(args.get("reference_artifact_ids") or []), first_frame="first" in inputs)
+    return basis
+
+
 def _bind(executor, project, inputs, target):
     project = require_project_id(project)
     actor = authorize(executor.client, project)

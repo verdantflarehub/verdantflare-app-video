@@ -194,3 +194,38 @@ def test_route_provenance_includes_postprocessing():
             assert query("video.create", **dict(args, route=external))["error"]["code"] == "invalid_argument"
         executor.google.budget.assert_not_called()
         executor.generate.assert_not_called()
+
+
+def test_sr_quotes_use_the_selected_backend_without_binding_media(monkeypatch):
+    from app import sr_fixed
+
+    fixed = "vfa1_01990000-0000-7000-8000-000000000001"
+    standard = dict(source_artifact_id=fixed, target_width=720, target_height=1280)
+    ref = dict(standard, backend="video-refvsr", target_width=1440, target_height=2560,
+               reference_artifact_ids=[fixed] * 4, first_frame_artifact_id=fixed, prompt="private")
+    local = "http://video-refvsr.verdantflare-app.svc.cluster.local:8000"
+    worker = server.executor.processing["sr"]
+    with (patch.object(server, "authorize", return_value={}) as auth,
+          patch.object(sr_fixed, "_bind", side_effect=AssertionError("media read")),
+          patch.object(worker, "generate", side_effect=AssertionError("submitted"))):
+        for tool in ("video.sr", "video.sr.generate"):
+            monkeypatch.setattr(worker, "url", "http://video-super-resolution:8000")
+            for url in ("", "http://video-super-resolution:8000", "https://external.invalid"):
+                monkeypatch.setenv("VIDEO_REFVSR_RUNTIME_URL", url)
+                q = query(tool, **ref)
+                assert q["status"] == "unknown" and q["points"] is None
+                assert q["items"] == [dict(source="video-refvsr", amount=None, unit=None)]
+                assert "private" not in json.dumps(q) and fixed not in json.dumps(q)
+                assert query(tool, **standard)["status"] == "free"
+            monkeypatch.setattr(worker, "url", "https://external.invalid")
+            monkeypatch.setenv("VIDEO_REFVSR_RUNTIME_URL", local)
+            q = query(tool, **ref)
+            assert q["status"] == "free" and q["items"] == []
+            assert q["basis"] == dict(count=1, backend="video-refvsr", target_width=1440, target_height=2560,
+                                      quality_mode="standard", reference_count=4, first_frame=True)
+            assert query(tool, **standard)["status"] == "unknown"
+            for bad in (dict(ref, target_height=1280), dict(ref, reference_artifact_ids=[fixed] * 5),
+                        dict(ref, first_frame_artifact_id="bad"), dict(standard, prompt="private"),
+                        dict(standard, target_width=721), dict(standard, backend="other")):
+                assert query(tool, **bad)["error"]["code"] == "invalid_argument"
+            auth.assert_called_with(server.executor.client, "prj", require_write=True)

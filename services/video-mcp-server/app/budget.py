@@ -151,6 +151,8 @@ def internal_gpu(executor, service, *, operator_only=False):
             origin = executor.runtime_url
         else:
             return False
+    elif service == "video-refvsr":
+        name, origin = service, os.environ.get("VIDEO_REFVSR_RUNTIME_URL", "").strip().rstrip("/")
     elif service == "depth":
         name, origin = "video-depth-anything", executor.depth.url
     else:
@@ -304,7 +306,7 @@ def processing_basis(service, args):
         if not 1 <= args.get("guidance_scale", 1.5) <= 3:
             raise ValueError("guidance_scale")
         return dict(inference_steps=steps)
-    if service in ("sr", "h3.latent.upscale"):
+    if service == "h3.latent.upscale":
         dims = {k: args[k] for k in ("target_width", "target_height") if args.get(k) is not None}
         if any(v <= 0 for v in dims.values()):
             raise ValueError("dimensions")
@@ -431,7 +433,13 @@ def _estimate(executor, authorize, tool, args, schema):
                     return {"error": {"code": "unsupported_parameter", "field": key,
                                       "message": "Update the client and use video.budget."}}
         try:
-            basis.update(processing_basis(service, args))
+            if service == "sr":
+                from .sr_fixed import budget_basis
+                basis.update(budget_basis(executor, args))
+                if basis["backend"] == "video-refvsr":
+                    return gpu_quote(result, executor, "video-refvsr", "video-refvsr")
+            else:
+                basis.update(processing_basis(service, args))
         except ValueError as exc:
             return invalid(str(exc))
         owner = operator_forward.OPERATOR_FOR_SERVICE.get(service)
