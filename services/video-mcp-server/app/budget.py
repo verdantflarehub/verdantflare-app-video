@@ -306,11 +306,6 @@ def processing_basis(service, args):
         if not 1 <= args.get("guidance_scale", 1.5) <= 3:
             raise ValueError("guidance_scale")
         return dict(inference_steps=steps)
-    if service == "h3.latent.upscale":
-        dims = {k: args[k] for k in ("target_width", "target_height") if args.get(k) is not None}
-        if any(v <= 0 for v in dims.values()):
-            raise ValueError("dimensions")
-        return dims
     if service == "motion_transfer":
         mode = args.get("environment_mode", "model_default")
         if mode not in ("model_default", "reference_image") or (mode == "reference_image") != bool(args.get("environment_image_artifact_id")):
@@ -399,7 +394,7 @@ def _estimate(executor, authorize, tool, args, schema):
     service = tool.removesuffix(".generate").removeprefix("video.")
     processing = service in PROCESSING
     actor = None
-    if project:
+    if project and service != "h3.latent.upscale":
         try:
             write = processing or tool in GENERATORS | SHOTS | {"video.prepare_first_frame", "video.archive_candidate"}
             actor = authorize(executor.client, project, require_write=write, **access)
@@ -454,7 +449,10 @@ def _estimate(executor, authorize, tool, args, schema):
                     return {"error": {"code": "unsupported_parameter", "field": key,
                                       "message": "Update the client and use video.budget."}}
         try:
-            if service == "sr":
+            if service == "h3.latent.upscale":
+                from .h3_latent import quote_dimensions
+                basis.update(quote_dimensions(executor.tasks, executor.client, authorize, args))
+            elif service == "sr":
                 from .sr_fixed import budget_basis
                 basis.update(budget_basis(executor, args))
                 if basis["backend"] == "video-refvsr":

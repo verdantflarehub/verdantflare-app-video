@@ -185,6 +185,20 @@ class ContentRatingStore:
                 ).fetchone()
             return self._row_to_dict(row)
 
+    def hidden_readonly(self, task_id: str, versions: list[str]) -> bool:
+        """Check version ratings and the latest task rating without bootstrapping the store."""
+        from contextlib import closing
+        uri = self.db_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            placeholders = ",".join("?" for _ in versions)
+            row = conn.execute(
+                f"SELECT 1 FROM content_ratings WHERE version_id IN ({placeholders}) AND rating='nsfw' "
+                "UNION ALL SELECT 1 FROM (SELECT rating FROM content_ratings WHERE task_id=? "
+                "ORDER BY rated_at DESC LIMIT 1) WHERE rating='nsfw' LIMIT 1",
+                (*versions, task_id),
+            ).fetchone()
+            return row is not None
+
     def is_nsfw(self, version_id: str | None = None, *, task_id: str | None = None) -> bool:
         rec = self.get(version_id, task_id=task_id)
         return rec.get("rating") == "nsfw"

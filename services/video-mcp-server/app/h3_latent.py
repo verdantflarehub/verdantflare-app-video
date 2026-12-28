@@ -33,6 +33,69 @@ def _station_ready():
         raise ExecutionError("archive_unavailable") from exc
 
 
+class InvalidParameter(ValueError):
+    def __init__(self, field, message):
+        super().__init__(message)
+        self.field = field
+
+
+def latent_parameters(profile_id=None, target_width=None, target_height=None, seed=None):
+    parameters = {}
+    if (target_width is None) != (target_height is None):
+        raise InvalidParameter('target_height' if target_width is not None else 'target_width', 'provide both target dimensions')
+    for key, value in [('target_width', target_width), ('target_height', target_height)]:
+        if value is not None:
+            if type(value) is not int or not 32 <= value <= 2048 or value % 32:
+                raise InvalidParameter(key, 'invalid target dimensions')
+            parameters[key] = value
+    if seed is not None:
+        if type(seed) is not int or not 0 <= seed <= 4294967295:
+            raise InvalidParameter('seed', 'invalid seed')
+        parameters['seed'] = seed
+    if profile_id is not None:
+        if not isinstance(profile_id, str) or not re.fullmatch('[a-z0-9][a-z0-9_.-]{0,95}', profile_id):
+            raise InvalidParameter('profile_id', 'invalid profile')
+        parameters['profile_id'] = profile_id
+    return parameters
+
+
+def quote_dimensions(tasks, client, authorize, args):
+    from .dashboard import _record_organization_id
+    from .delivery import BudgetAccessError
+    from .tasks import TASK_ID_PATTERN, TaskNotFound
+
+    task = args["source_video_task_id"]
+    if not TASK_ID_PATTERN.fullmatch(task):
+        raise ValueError("source_video_task_id")
+    try:
+        params = latent_parameters(args.get("profile_id"), args.get("target_width"),
+                                   args.get("target_height"), args.get("seed"))
+    except InvalidParameter as exc:
+        raise ValueError(exc.field) from None
+    key = args.get("idempotency_key")
+    if key and (not key.strip() or len(key) > 128):
+        raise ValueError("idempotency_key")
+
+    # No polling, runtime registration or database initialization during a quote.
+    try:
+        source = tasks.get(task)
+        project = source.project_id
+        if (source.video_task_id != task or not project.strip()
+                or args.get("project_id") not in (None, project)):
+            raise PermissionError
+        actor = authorize(client, project, require_write=True)
+        org = _record_organization_id(source)
+        if ((org and org != actor.get("organization_id")) or source.status != "succeeded"
+                or source.service not in ("h3-vdn", "h3-singularity")):
+            raise PermissionError
+        ratings = ContentRatingStore(tasks.db_path)
+        if ratings.hidden_readonly(task, tasks.task_version_ids(source)):
+            raise PermissionError
+    except (TaskNotFound, OSError, ValueError, sqlite3.Error, httpx.HTTPError):
+        raise BudgetAccessError("project_unavailable") from None
+    return {k: v for k, v in params.items() if k in ("target_width", "target_height")}
+
+
 class H3LatentExecutor:
     service = 'h3-latent-upscale'
 
@@ -137,22 +200,7 @@ class H3LatentExecutor:
             raise ExecutionError('source_not_found')
         actor = authorize(self.executor.client, source.project_id)
         source = self._source(source_video_task_id, source.project_id, actor)
-        parameters = {}
-        if (target_width is None) != (target_height is None):
-            raise ValueError('provide both target dimensions')
-        for key, value in [('target_width', target_width), ('target_height', target_height)]:
-            if value is not None:
-                if type(value) is not int or not 32 <= value <= 2048 or value % 32:
-                    raise ValueError('invalid target dimensions')
-                parameters[key] = value
-        if seed is not None:
-            if type(seed) is not int or not 0 <= seed <= 4294967295:
-                raise ValueError('invalid seed')
-            parameters['seed'] = seed
-        if profile_id is not None:
-            if not isinstance(profile_id, str) or not re.fullmatch('[a-z0-9][a-z0-9_.-]{0,95}', profile_id):
-                raise ValueError('invalid profile')
-            parameters['profile_id'] = profile_id
+        parameters = latent_parameters(profile_id, target_width, target_height, seed)
         request = {'service': self.service, 'source_video_task_id': source.video_task_id,
                    'project_id': source.project_id, **parameters}
         digest = 'sha256:' + hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()

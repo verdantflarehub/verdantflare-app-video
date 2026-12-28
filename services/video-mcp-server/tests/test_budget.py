@@ -721,3 +721,68 @@ def test_flow_budget_model_absence_requires_valid_catalog_or_explicit_denial():
         assert check() == {"error": {"code": "forbidden"}}
         assert all(c.args == ("https://flow.invalid/v1/budget",) for c in client.post.call_args_list)
         client.put.assert_not_called()
+
+
+def test_latent_invalid_before_source_lookup():
+    executor = Mock()
+    tool = "video.h3.latent.upscale.generate"
+    with patch.object(server, "executor", executor), patch.object(server, "authorize") as auth:
+        for field, data in (
+            ("source_video_task_id", {"source_video_task_id": ""}),
+            ("target_height", {"target_width": 31}),
+            ("target_width", {"target_width": 33, "target_height": 32}),
+            ("target_height", {"target_width": 32, "target_height": 2080}),
+            ("seed", {"seed": -1}), ("seed", {"seed": 2**32}),
+            ("profile_id", {"profile_id": "../private"}),
+            ("idempotency_key", {"idempotency_key": " "}),
+        ):
+            result = query(tool, **{"source_video_task_id": "video_task_" + "0"*32, **data})
+            assert result["error"]["field"] == "arguments." + field
+        auth.assert_not_called()
+        assert not executor.mock_calls
+
+
+def test_latent_source_readonly(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from app.tasks import TaskStore
+    from app.content_rating import ContentRatingStore
+
+    tasks = TaskStore(tmp_path)
+    source = tasks.create(project_id="project-a", idempotency_key="source", input_digest="source",
+                          request={"organization_id": "org"}, runtime_task_id="vdn_" + "b"*32, status="succeeded")
+    source = tasks.update(source, service="h3-vdn")
+    worker = Mock(url="http://video-h3-latent-upscaler:8000")
+    executor = Mock(tasks=tasks, processing={"h3-latent-upscale": worker})
+    tid = source.video_task_id
+
+    def quote(**kwargs):
+        return query("video.h3.latent.upscale.generate", source_video_task_id=tid, **kwargs)
+
+    denied = {"error": {"code": "project_unavailable"}}
+    with patch.object(server, "executor", executor), patch.object(server, "authorize") as auth:
+        auth.return_value = {"organization_id": "org"}
+        assert quote(project_id="other") == denied
+        auth.assert_not_called()
+        assert quote() == denied
+        ContentRatingStore(tasks.db_path).ensure_ready()
+        with patch.object(ContentRatingStore, "ensure_ready", side_effect=AssertionError):
+            auth.reset_mock()
+            result = quote(target_width=32, target_height=2048, seed=2**32-1, profile_id="private")
+            auth.assert_called_once_with(executor.client, "project-a", require_write=True)
+            assert result["status"] == "free" and result["basis"]["target_height"] == 2048
+            assert all(k not in json.dumps(result) for k in (tid, "private", "seed", "project-a"))
+            worker.url = "https://external.invalid"
+            assert quote()["status"] == "unknown"
+            auth.return_value = {"organization_id": "other"}
+            assert quote() == denied
+            auth.return_value = {"organization_id": "org"}
+            auth.side_effect = PermissionError
+            assert quote() == denied
+            auth.side_effect = None
+            with closing(sqlite3.connect(tasks.db_path)) as db, db:
+                db.execute("INSERT INTO content_ratings (version_id,task_id,project_id,content_ref_json,"
+                           "rating,source,reasons_json,rated_by,rated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                           ("v", tid, "project-a", "{}", "nsfw", "human", "[]", "owner", "now"))
+            assert quote() == denied
+        assert not executor.mock_calls and not worker.mock_calls
