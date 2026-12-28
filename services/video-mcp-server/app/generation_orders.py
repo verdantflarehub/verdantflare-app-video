@@ -1,6 +1,7 @@
 """Video generation orders. A Higgsfield request has one immutable output slot."""
 from datetime import UTC, datetime
 from fractions import Fraction
+import math
 import re
 import uuid
 
@@ -8,6 +9,7 @@ import httpx
 
 from .channel_errors import ChannelError
 from .tasks import TaskConflict
+from .providers.budget_catalog import decode_receipt
 
 
 def event(kind, **facts):
@@ -117,22 +119,35 @@ def failed(tasks, record):
         error={"code": "collection_failed", "message": "collection_failed"})
 
 
-def observe(tasks, record, data):
+def higgsfield_observation(record, data):
+    """Validate the original receipt before persisting identity, event and quote together."""
     remote = data.get("remote_id")
     if record.runtime_task_id and remote != record.runtime_task_id:
         raise ValueError("gateway_identity_mismatch")
-    facts = data.get("lifecycle")
-    if not isinstance(facts, dict):
-        return record
     state = dict(record.provider_state or {})
+    # The gateway freezes this quote before submission. Later reads may omit it.
+    quote = data.get("quoted_credits")
+    if quote is not None:
+        if (type(quote) not in (int, float) or quote < 0
+                or (type(quote) is float and not math.isfinite(quote))
+                or (state.get("quoted_credits") is not None and state["quoted_credits"] != quote)):
+            raise ValueError("gateway_quote_mismatch")
+        state["quoted_credits"] = quote
+    facts = data.get("lifecycle")
+    if facts is not None and not isinstance(facts, dict):
+        raise ValueError("invalid_gateway_lifecycle")
+    facts = facts or {}
+    acceptance = "accepted" if remote else "rejected" if data.get("stage") == "not_accepted" else "unknown"
+    if facts.get("acceptance", acceptance) != acceptance:
+        raise ValueError("gateway_identity_mismatch")
     allowed = ("acceptance", "generation", "collection", "integrity", "validation", "cancellation",
                "charged_credits", "refunded_credits")
     facts = {k: facts[k] for k in allowed if k in facts}
-    if state.get("channel_lifecycle") == facts:
-        return record
-    state.update(channel_lifecycle=facts, quoted_credits=data.get("quoted_credits"))
-    return tasks.update(record, provider_state=state,
-                        order_events=[*record.order_events, event("channel", **facts)])
+    events = record.order_events
+    if facts and state.get("channel_lifecycle") != facts:
+        state["channel_lifecycle"] = facts
+        events = [*events, event("channel", **facts)]
+    return state, events
 
 
 def matches_native(record, media):
@@ -272,17 +287,17 @@ def action(adapter, task_id, kind, operation):
             response = adapter.client.post(adapter.url + "/v1/jobs/" + task_id + "/recover",
                 json={"operation_id": operation}, headers=scope_headers(adapter, record))
             response.raise_for_status()
-            data = response.json()
+            data = decode_receipt(response)
             if (not isinstance(data, dict) or data.get("request_id") != task_id or data.get("binding_id") != adapter.binding
                     or data.get("remote_id") != record.runtime_task_id
                     or data["lifecycle"]["generation"] != "completed"):
                 raise ValueError("gateway_identity_mismatch")
-            if not record.order_id:
-                record = tasks.update(record, order_id="video_order_" + uuid.uuid4().hex)
-            record = observe(tasks, record, data)
+            state, events = higgsfield_observation(record, data)
             media = data["media"]
             if (not isinstance(media, dict) or media.get("integrity") != "passed" or media.get("validation") not in {"passed", "mismatch"}):
                 raise ValueError("original_not_ready")
+            record = tasks.update(record, order_id=record.order_id or "video_order_" + uuid.uuid4().hex,
+                                  provider_state=state, order_events=events)
             from .providers.higgsfield_artifact import collect
             return snapshot(collect(adapter, record, media))
         except (ChannelError, httpx.HTTPError, OSError, ValueError, KeyError, TypeError):

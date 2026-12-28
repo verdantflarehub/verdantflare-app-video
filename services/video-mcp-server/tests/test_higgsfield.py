@@ -229,6 +229,58 @@ class HiggsfieldTest(unittest.TestCase):
         self.assertEqual([r.method for r in calls], ["POST", "GET"])
         self.assertEqual(calls[-1].url.path, "/v1/jobs/" + original.video_task_id)
 
+    def test_higgsfield_poll_preserves_original_quote_and_remote_id(self):
+        record = self.poll(self.create())
+        adapter = self.executor.higgsfield
+        calls = []
+        reply = dict(request_id=record.video_task_id, binding_id="team", remote_id=REMOTE,
+                     status="running", stage="remote_pending", lifecycle={"acceptance": "accepted"})
+
+        def respond(req):
+            if req.url.host == "project.internal":
+                return self.respond(req)
+            calls.append((req.method, req.url.path))
+            return httpx.Response(200, content=body)
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client, patch.object(adapter, "client", client):
+            for change in ({}, {"quoted_credits": None}):
+                body = json.dumps(dict(reply, **change))
+                record = self.poll(record)
+                self.assertEqual(record.provider_state["quoted_credits"], 2)
+                self.assertIsNone(record.error)
+            for body in [json.dumps(dict(reply, quoted_credits=value)) for value in (False, -1, 3, "2")] + [
+                json.dumps(reply)[:-1] + ',"quoted_credits":9,"quoted_credits":2}',
+                json.dumps(dict(reply, lifecycle={"acceptance": "rejected"})),
+                json.dumps(dict(reply, status="failed", stage="not_accepted")),
+                json.dumps(dict(reply, remote_id=42)),
+                json.dumps(dict(reply, stage="completed", status="completed", media={})),
+            ]:
+                before = record.order_events
+                record = self.poll(record)
+                self.assertEqual(record.error["code"], "higgsfield_recovery_pending")
+                self.assertEqual(record.runtime_task_id, REMOTE)
+                self.assertEqual(record.provider_state["quoted_credits"], 2)
+                self.assertEqual(record.order_events, before)
+        self.assertEqual(calls, [("GET", "/v1/jobs/" + record.video_task_id)] * 11)
+
+    def test_higgsfield_unknown_submission_needs_remote_id_for_completion(self):
+        self.gateway_stage = "submission_unknown"
+        record = self.poll(self.create())
+        adapter = self.executor.higgsfield
+        def respond(req):
+            if req.url.host == "project.internal":
+                return self.respond(req)
+            self.assertEqual(req.method, "GET")
+            return httpx.Response(200, json=dict(request_id=record.video_task_id, binding_id="team",
+                status="completed", stage="completed", remote_id=None, media={"size": 1}))
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client, patch.object(adapter, "client", client), \
+                patch.object(adapter, "collect_media") as collect:
+            record = self.poll(record)
+            collect.assert_not_called()
+        self.assertEqual(record.runtime_stage, "submission_unknown")
+        self.assertEqual(record.provider_state["quoted_credits"], 2)
+        self.assertFalse(record.runtime_task_id)
+
     def test_status_error_cannot_revoke_known_provider_acceptance(self):
         record = self.poll(self.create())
         self.assertEqual(record.runtime_task_id, REMOTE)
@@ -294,7 +346,8 @@ class HiggsfieldTest(unittest.TestCase):
                      duration_ms=2000, frame_rate=24)
         adapter = self.executor.higgsfield
         tasks = self.executor.tasks
-        record = tasks.update(record, status="failed", runtime_stage="media_rejected")
+        record = tasks.update(record, status="failed", runtime_stage="media_rejected",
+                              provider_state={**(record.provider_state or {}), "quoted_credits": 0})
         if legacy:
             # Prior releases persisted neither an order identifier nor its events.
             path = tasks.root / (record.video_task_id + ".json")
@@ -340,6 +393,7 @@ class HiggsfieldTest(unittest.TestCase):
             expected_order = record.order_id
             for _ in range(2):
                 result = action(adapter, record.video_task_id, "recover", "a" * 32)
+                self.assertEqual(result["quoted_credits"], 0)
                 self.assertEqual(result["delivery"], "original_only")
                 self.assertEqual(result["collection"], "stored")
                 if legacy and expected_order is None:

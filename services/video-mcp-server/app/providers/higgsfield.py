@@ -14,7 +14,7 @@ import uuid
 
 import httpx
 
-from .budget_catalog import budget_response, supports_quote
+from .budget_catalog import budget_response, decode_receipt, supports_quote
 from .membership import MembershipAccess
 from ..tasks import TaskConflict
 from ..media_validation import validate_reference_media
@@ -369,23 +369,35 @@ class HiggsfieldAdapter(MembershipAccess):
             else:
                 response = self.client.get(self.url + "/v1/jobs/" + record.video_task_id, headers=self.headers())
             check_response(response, "higgsfield", accepted=True if record.runtime_task_id else None)
-            data = response.json()
-            if data.get("request_id") != record.video_task_id or data.get("binding_id") != self.binding:
+            data = decode_receipt(response)
+            if not data or data.get("request_id") != record.video_task_id or data.get("binding_id") != self.binding:
                 raise ValueError("gateway_identity_mismatch")
-            from ..generation_orders import observe
+            from ..generation_orders import higgsfield_observation
             latest = self.executor.tasks.get(record.video_task_id)
             identity = data.get("remote_id")
-            if identity and str(uuid.UUID(identity)) != identity:
+            stage, status = data.get("stage"), data.get("status")
+            if not isinstance(stage, str) or not stage or status not in ("running", "completed", "failed"):
+                raise ValueError("invalid_gateway_status")
+            if identity is None:
+                if (stage, status) not in (("submission_unknown", "running"), ("submitting", "running"),
+                                            ("not_accepted", "failed")):
+                    raise ValueError("gateway_identity_mismatch")
+            elif (not isinstance(identity, str) or str(uuid.UUID(identity)) != identity
+                  or stage in ("submission_unknown", "submitting", "not_accepted")):
                 raise ValueError("gateway_identity_mismatch")
-            latest = observe(self.executor.tasks, latest, data)
-            state = dict(latest.provider_state or {})
+            state, events = higgsfield_observation(latest, data)
+            if status == "completed" or stage == "original_only":
+                if not isinstance(data.get("media"), dict) or not data["media"]:
+                    raise ValueError("missing_gateway_media")
+                if status == "completed" and stage != "completed":
+                    raise ValueError("invalid_gateway_status")
             if (identity and data.get("stage") == "original_only"
-                    and data.get("lifecycle", {}).get("generation") == "completed"
+                    and (data.get("lifecycle") or {}).get("generation") == "completed"
                     and data["media"].get("integrity") == "passed"
                     and data["media"].get("validation") == "mismatch"):
                 data = {**data, "status": "completed"}
             cooldown = 0 if data["status"] == "completed" else self._poll_cooldown(latest)
-            state.update(next_poll_at=(0 if cooldown == 0 else time.time() + cooldown), quoted_credits=data.get("quoted_credits"))
+            state.update(next_poll_at=(0 if cooldown == 0 else time.time() + cooldown))
             if data["status"] == "completed" and not state.get("generation_completed_at"):
                 # This is the gateway's durable completed-result observation,
                 # not the later Artifact commit or an invented provider timestamp.
@@ -395,12 +407,12 @@ class HiggsfieldAdapter(MembershipAccess):
             if data["status"] == "completed":
                 state["produced_media"] = data["media"]
             record = self.executor.tasks.update(latest, runtime_task_id=identity or "", status="running",
-                runtime_stage=target_stage, provider_state=state,
+                runtime_stage=target_stage, provider_state=state, order_events=events,
                 media=data["media"] if data["status"] == "completed" else latest.media,
                 dispatched_at=data.get("created_at") if identity else None,
                 error={"code": "submission_unknown", "message": "submission_unknown"} if data["stage"] == "submission_unknown" else None)
             if data["status"] == "failed":
-                if data.get("lifecycle", {}).get("cancellation") == "confirmed":
+                if (data.get("lifecycle") or {}).get("cancellation") == "confirmed":
                     return self.executor.tasks.update(record, status="cancelled", runtime_stage="cancelled")
                 accepted = True if identity else None
                 if not identity and data["stage"] == "not_accepted":
