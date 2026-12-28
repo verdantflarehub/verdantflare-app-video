@@ -25,6 +25,7 @@ from ..artifacts import ArtifactNotFound, MAX_ARTIFACT_BYTES
 from ..imports import UUID7, SHA256
 from ..channel_errors import ChannelError
 from ..delivery import BUDGET_ACCESS, CALLER, authorize, request_id
+from ..execution_fields import UPGRADE, submitted, workflow_control
 from ..tasks import TaskConflict, TaskRecord
 from .budget_catalog import decode_receipt
 
@@ -427,6 +428,9 @@ class ComfyUIVideoAdapter:
             if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip():
                 exposed_by_name[item["name"].strip()] = item
 
+        # Published slots can inject defaults or receive automatically bound media.
+        if workflow_control(supplied) or workflow_control(exposed_by_name):
+            raise ValueError("unsupported_parameter")
         unknown_keys = set(supplied) - set(exposed_by_name)
         if unknown_keys:
             raise ValueError("unsupported_parameter")
@@ -960,10 +964,44 @@ class ComfyUIVideoAdapter:
             )
             return self._submit(rec)
 
+    def _guard_legacy_invoke(self, rec, actor, *, cancel=False):
+        """Never reconstruct a retired invocation to discover its remote ID."""
+        field = (workflow_control(rec.request) or workflow_control(rec.provider_state)
+                 or workflow_control(rec.request.get("workflow_params")))
+        if not field:
+            return None
+        authorize(self.executor.client, rec.project_id, actor, require_write=True)
+        tasks = self.executor.tasks
+        with tasks.task_lock(rec.video_task_id, purpose="write"):
+            current = tasks.get(rec.video_task_id)
+            # TaskStore.get recomputes elapsed timing on each read.
+            if (current.runtime_task_id or current.status not in {"queued", "running"}
+                    or current.model_dump(exclude={"timing"}) != rec.model_dump(exclude={"timing"})):
+                return current
+            state = dict(current.provider_state or {})
+            unsent = (current.status == "queued" and current.runtime_stage == "prepared"
+                      and not submitted(current) and not state.get("invoke_dispatched"))
+            if unsent:
+                state["worker_settled"] = True
+                if cancel or state.get("_cancel_requested"):
+                    return tasks.update(current, status="cancelled", runtime_stage="cancelled",
+                                        provider_state=state, error={"code": "cancelled", "message": "Cancelled before submission"})
+                return tasks.update(current, status="failed", runtime_stage="failed", provider_state=state,
+                                    error={"code": "unsupported_parameter", "field": field, "message": UPGRADE,
+                                           "source": "comfyui", "accepted": False, "retryable": False})
+            if cancel and not state.get("_cancel_requested"):
+                state.update(_cancel_requested=True, worker_settled=False)
+                return tasks.update(current, status="running", runtime_stage="canceling", provider_state=state,
+                                    error={"code": "cancel_pending", "message": "ComfyUI cancellation pending remote recovery"})
+            return current
+
     def _submit(self, rec: TaskRecord) -> TaskRecord:
         state = dict(rec.provider_state or {})
         actor = self._resolve_actor(rec.project_id, saved_authority=rec.authority)
         studio_project_id = self._effective_comfy_project_id(rec, state)
+        guarded = self._guard_legacy_invoke(rec, actor)
+        if guarded is not None:
+            return guarded
         invoke_params = self._invoke_params(rec, actor)
 
         already_dispatched = bool(state.get("invoke_dispatched"))
@@ -1321,6 +1359,9 @@ class ComfyUIVideoAdapter:
             studio_project_id = self._effective_comfy_project_id(rec, state)
             if not rec.runtime_task_id:
                 if state.get("_cancel_requested") and not state.get("invoke_dispatched"):
+                    guarded = self._guard_legacy_invoke(rec, actor, cancel=True)
+                    if guarded is not None:
+                        return guarded
                     state["worker_settled"] = True
                     return self.executor.tasks.update(
                         rec,
@@ -1396,6 +1437,9 @@ class ComfyUIVideoAdapter:
             studio_project_id = self._effective_comfy_project_id(rec, state)
 
             if not rec.runtime_task_id:
+                guarded = self._guard_legacy_invoke(rec, actor, cancel=True)
+                if guarded is not None:
+                    return guarded
                 if not state.get("invoke_dispatched") and rec.runtime_stage == "prepared":
                     state["worker_settled"] = True
                     return self.executor.tasks.update(

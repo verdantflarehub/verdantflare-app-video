@@ -793,6 +793,81 @@ class ComfyUIVideoLocalChannelTests(unittest.TestCase):
                 CALLER.reset(tok_same_org)
         self.assertEqual(self.cancel_calls, [])
 
+    def test_workflow_controls_in_defaults_and_automatic_media_slots(self):
+        from app.execution_fields import LIMITS
+        provider = self.executor.comfyui
+        args = dict(project_id=PROJ_A, prompt="private", duration_seconds=5, aspect_ratio=None,
+                    references={}, workflow_params=None, actor={"organization_id": ORG_A, "user_id": USER_A})
+        with mock.patch.object(provider, "_resolve_media", return_value=self.media_id) as resolve:
+            for key in LIMITS:
+                slot = dict(name=key, param_type="integer", default_value=1)
+                with self.assertRaisesRegex(ValueError, "unsupported_parameter"):
+                    provider._validate_and_map_inputs(**args, spec={"exposed_inputs": [slot]})
+            args["references"] = {"images": [{"artifact_id": self.media_id, "purpose": "first_frame"}]}
+            slot = dict(name="points", param_type="artifact_image")
+            with self.assertRaisesRegex(ValueError, "unsupported_parameter"):
+                provider._validate_and_map_inputs(**args, spec={"exposed_inputs": [slot]})
+            resolve.assert_not_called()
+
+    def test_retired_workflow_controls_never_replay_an_unknown_invocation(self):
+        provider = self.executor.comfyui
+        tasks = self.executor.tasks
+        params = {"workflow_params": {"budget_limit": None}, "route": "comfyui"}
+        actor = {"organization_id": ORG_A, "user_id": USER_A, "caller_verified": "true"}
+        def record(key, stage, dispatched=False, remote_id=""):
+            row = tasks.create(project_id=PROJ_A, idempotency_key=key, input_digest="original",
+                               request=params, runtime_task_id=remote_id, status="queued", authority=actor)
+            state = dict(invoke_dispatched=dispatched, endpoint_slug="demo", version="1.0.0",
+                         _comfyui_entry={"spec": _video_workflow_spec()})
+            return tasks.update(row, service="comfyui", runtime_stage=stage, provider_state=state)
+
+        with (mock.patch("app.providers.comfyui.authorize", return_value=actor),
+              mock.patch.object(provider, "_invoke_params", side_effect=AssertionError("bound media")),
+              mock.patch.object(provider, "_call_headless", return_value=(503, {})) as remote):
+            denied = record("denied", "prepared")
+            with mock.patch("app.providers.comfyui.authorize", side_effect=PermissionError):
+                for method in (provider.status, provider.cancel):
+                    with self.assertRaises(PermissionError):
+                        method(denied)
+            self.assertEqual(tasks.get(denied.video_task_id).model_dump(exclude={"timing"}),
+                             denied.model_dump(exclude={"timing"}))
+            pending = record("pending", "prepared")
+            failed = provider.status(pending)
+            self.assertEqual(failed.status, "failed")
+            self.assertEqual(failed.error["code"], "unsupported_parameter")
+            self.assertEqual(failed.error["field"], "budget_limit")
+            self.assertIs(failed.error["accepted"], False)
+            for stage, dispatched in (("prepared", True), ("submitting", True), ("submission_unknown", False)):
+                row = record(stage, stage, dispatched)
+                self.assertEqual(provider.status(row).model_dump(exclude={"timing"}), row.model_dump(exclude={"timing"}))
+                cancelled = provider.cancel(row)
+                self.assertEqual(cancelled.runtime_stage, "canceling")
+                self.assertFalse(cancelled.provider_state["worker_settled"])
+                self.assertEqual(provider.status(cancelled).model_dump(exclude={"timing"}),
+                                 cancelled.model_dump(exclude={"timing"}))
+                self.assertEqual(cancelled.request, params)
+                self.assertEqual(cancelled.input_digest, "original")
+            unsent = record("cancel-prepared", "prepared")
+            self.assertEqual(provider.cancel(unsent).status, "cancelled")
+            stale = record("concurrent-receipt", "prepared")
+            tasks.update(stale, runtime_task_id=REMOTE_TASK_ID, runtime_stage="remote_pending")
+            self.assertEqual(provider._submit(stale).runtime_task_id, REMOTE_TASK_ID)
+            self.assertEqual(tasks.get(stale.video_task_id).runtime_stage, "remote_pending")
+            remote.assert_not_called()
+            existing = record("remote", "remote_pending", True, REMOTE_TASK_ID)
+            provider.status(existing)
+            remote.assert_called_once()
+            self.assertEqual(remote.call_args.kwargs["tool_name"], "task.get")
+            self.assertEqual(remote.call_args.kwargs["arguments"], {"project_id": PROJ_A, "task_id": REMOTE_TASK_ID})
+            remote.reset_mock()
+            provider.cancel(existing)
+            remote.assert_called_once()
+            self.assertEqual(remote.call_args.kwargs["tool_name"], "task.cancel")
+            self.assertEqual(remote.call_args.kwargs["arguments"], {
+                "project_id": PROJ_A, "task_id": REMOTE_TASK_ID,
+                "idempotency_key": f"cancel-{existing.video_task_id}",
+            })
+
     def test_prepared_crash_recovery_and_unconfirmed_cancel_settlement(self) -> None:
         from starlette.testclient import TestClient
 
