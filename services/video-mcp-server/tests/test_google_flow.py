@@ -50,6 +50,8 @@ class GoogleFlowTests(unittest.TestCase):
         self.gate = self.enterContext(patch.object(self.exe,"require_channel"))
         self.loss = None
         self.lost = self.denied = False
+        self.reading_film = False
+        self.project_opens = []
         self.posts = self.reads = self.checks = 0
         self.payloads, self.uploads, self.prepares = [], [], []
         self.digest = hashlib.sha256(self.media).hexdigest()
@@ -91,7 +93,12 @@ class GoogleFlowTests(unittest.TestCase):
     def respond(self, req):
         path = req.url.path
         if path.endswith("/project/open"):
-            self.assertEqual(json.loads(req.content),{"project_id":self.project,"require_write":True})
+            expected = {"project_id": self.project}
+            if not self.reading_film:
+                expected["require_write"] = True
+            body = json.loads(req.content)
+            self.assertEqual(body, expected)
+            self.project_opens.append(body)
             return httpx.Response(403 if self.denied else 200,json={})
         self.checks += 1
         self.assertEqual((req.headers["X-Organization-Id"],req.headers["X-User-Id"],req.headers["X-Project-Id"],
@@ -328,21 +335,27 @@ class GoogleFlowTests(unittest.TestCase):
             cache.rename(cache.with_suffix(".offline"))
         self.assertEqual(self.poll(partial).runtime_stage, "collection_failed")
         from app.generation_orders import action
+        self.project_opens.clear()
         with patch("app.artifact_output.httpx.Client",side_effect=lambda **kw:self.client_type(transport=self.transport,**kw)):
             result = action(self.exe.google_flow, rec.video_task_id, "recover", "a"*32)
+        self.assertIn({"project_id": self.project, "require_write": True}, self.project_opens)
         self.assertEqual(result["delivery"], "validated")
         ready=self.exe.tasks.get(rec.video_task_id)
         self.assertEqual(ready.status,"succeeded")
         from app.native_orders import film_receipt
+        self.project_opens.clear()
+        self.reading_film = True
         with patch("app.providers.membership.httpx.Client",
                    side_effect=lambda **kw:self.client_type(transport=self.transport,**kw)):
             film = film_receipt(self.exe, ready)
+            self.assertEqual(self.project_opens, [{"project_id": self.project}])
             self.assertEqual(film, dict(task_id=rec.video_task_id, project_id=self.project,
                 artifact_id="vfa1_"+self.receipt["version_id"], source=self.source,
                 sha256=self.digest, size=len(self.media)))
             self.denied = True
             with self.assertRaises(PermissionError):
                 film_receipt(self.exe, ready)
+        self.assertEqual(self.project_opens, [{"project_id": self.project}] * 2)
         self.assertEqual(self.posts,1)
         self.assertEqual(self.reads,1)
         self.assertEqual(set(self.prepares),{partial.provider_state["artifact_write_id"]})
