@@ -33,6 +33,10 @@ async function api(action,data){
  if(res.status!==200)throw Error(res.status===422?"请检查原片尺寸、帧数、首帧和参考图":"服务暂不可用，请重试");
  return res.data
 }
+function storageKey(){
+ const ctx=sdk?.context?.get?.()||{};
+ return ["refvsr",ctx.organizationId,ctx.userId,project.value].join(".")
+}
 function reset(){
  scope++;serial++;loading++;rows=[];inputs={};selected=ticket=null;key="";busy=false;
  clearView();dispose();gallery();fields();$("events").replaceChildren();$("workers").replaceChildren();
@@ -58,8 +62,10 @@ async function media(row,role,id,sha){
  guard(s===scope);return remember(new Blob([data],{type:receipt.mime}))
 }
 async function upload(file){
+ const n=serial;
+ if(file.type==="video/mp4"){const video=node("video"),url=URL.createObjectURL(file);try{await new Promise((ok,fail)=>{video.onloadedmetadata=ok;video.onerror=()=>fail(Error("无法读取原片"));video.src=url});if(video.videoWidth!==720||video.videoHeight!==1280)throw Error("原片必须为 720 × 1280")}finally{URL.revokeObjectURL(url)}}
  if(!file.size||file.size>134217728)throw Error("单个文件须在 128 MiB 以内");
- const n=serial,sha256=await hash(await file.arrayBuffer()),now=Date.now().toString(16).padStart(12,"0");
+ const sha256=await hash(await file.arrayBuffer()),now=Date.now().toString(16).padStart(12,"0");
  guard(n===serial);
  const id=now.slice(0,8)+"-"+now.slice(8)+"-7"+crypto.randomUUID().slice(15);
  const body={mode:"prepare_media",write_id:id,source:{kind:"user_import",project_id:project.value},mime:file.type,size:file.size,sha256};
@@ -145,29 +151,31 @@ function fields(){
  $("submit").disabled=busy||!!live||!inputs.source||!inputs.first||!inputs.reference;
  $("submit").textContent=ticket?"确认开始超分":"开始超分";$("dismiss").hidden=!ticket;
  $("cancel").hidden=!live;$("cancel").disabled=busy;$("taskProgress").hidden=!live;
- $("hint").textContent=live?(selected.stage||state(selected)):ticket?"预检通过 · 1440 × 2560 · 保留原片和音频":
+ $("hint").textContent=live?(selected.stage||state(selected)):ticket?"预检通过 · 1440 × 2560 · 保存到"+project.selectedOptions[0].textContent+" · "+Object.values(inputs).map(x=>x.id.slice(-6)).join(" / "):
  selected?.error||($("submit").disabled?"请选择原片、首帧和参考图":"单卡 2× · 提交前预检");
  $("resultTag").textContent=selected?state(selected):"待创建";
  document.querySelector("article h2").textContent=selected?title(selected):"作品预览"
 }
-function draft(){serial++;selected=ticket=null;key="";clearView();fields();gallery()}
+function draft(){sessionStorage.removeItem(storageKey());serial++;selected=ticket=null;key="";clearView();fields();gallery()}
 function create(){serial++;busy=false;inputs={};draft();go("editor")}
 async function choose(row){
- const n=++serial;busy=false;clearView();selected=row;key="";ticket=null;inputs={};notify("");
+ const n=++serial;sessionStorage.setItem(storageKey(),row.task_id);busy=false;clearView();selected=row;key="";ticket=null;inputs={};notify("");
  const ids=[row.source_artifact_id,row.first_frame_artifact_id,...row.reference_artifact_ids];
  ids.forEach((id,i)=>{if(id)inputs[roles[i]]={id,name:captions[i]+" · "+id.slice(-6)}});
  go("editor");fields();gallery();$("blocked").textContent=row.error||row.stage||state(row);
  for(const [role,item] of Object.entries(inputs)){
-  media(row,role,item.id).then(url=>{if(n===serial&&item===inputs[role]&&selected===row){item.url=url;fields();if(role==="source"){src.src=url;if(dst.src)mode(0)}}}).catch(()=>{})
+  media(row,role,item.id).then(url=>{if(n===serial&&item===inputs[role]&&selected===row){item.url=url;fields();if(role==="source"){notify("");src.src=url;if(dst.src)mode(0);src.onloadedmetadata=()=>{if(n===serial)$("resultTag").textContent=state(row)+" · "+src.videoWidth+" × "+src.videoHeight+" · "+src.duration.toFixed(2)+" 秒"}}}}).catch(()=>{})
  }
  if(active(row)){timer=setTimeout(run(()=>poll(row,n)),4000);return}
  if(row.status!=="succeeded")return;
  $("blocked").textContent="读取成片…";
  try{
   const r=await api("result",{task_id:row.task_id});guard(n===serial);
+  if(r.task_id!==row.task_id||!fixed.test(r.artifact_id))throw Error("成片回执不匹配");
   const url=await media(row,"output",r.artifact_id,r.sha256);guard(n===serial);
   dst.src=url;$("download").href=url;$("download").hidden=false;
-  $("blocked").hidden=true;document.querySelector(".controls").hidden=false;$("modes").hidden=false;mode(src.src?0:2)
+  $("blocked").hidden=true;document.querySelector(".controls").hidden=false;$("modes").hidden=false;mode(src.src?0:2);
+  if(!src.src)notify("原片暂不可用，可先取回成片")
  }catch(e){if(n===serial)$("blocked").textContent="成片读取失败，点击作品重试";throw e}
 }
 async function poll(row,n){
@@ -188,7 +196,7 @@ async function submit(){
   if(!ticket){const r=await api("preflight",args);guard(n===serial);ticket=r.confirmation}
   else{const row=await api("submit",{...args,confirmation:ticket});guard(n===serial);
    rows=[row,...rows.filter(r=>r.task_id!==row.task_id)];await choose(row)}
- }catch(e){if(n===serial)ticket=null;throw e}finally{if(n===serial){busy=false;fields()}}
+ }catch(e){if(n===serial){ticket=null;notify(e.message)}throw e}finally{if(n===serial){busy=false;fields()}}
 }
 function pause(){src.pause();dst.pause();$("play").innerHTML=icon("play")}
 function mode(i){
@@ -251,7 +259,10 @@ async function init(){
  for(const p of items)for(const el of [project,$("scope")])el.add(new Option(p.name,p.project_id));
  if(!items.length){notify("暂无可访问项目");return}
  const saved=sessionStorage.getItem("refvsr.project");
- await change(items.find(p=>p.project_id===saved)?.project_id||items[0].project_id)
+ await change(items.find(p=>p.project_id===saved)?.project_id||items[0].project_id);
+ const selectedId=sessionStorage.getItem(storageKey());
+ const restored=rows.find(r=>r.task_id===selectedId);
+ if(restored&&performance.getEntriesByType("navigation")[0]?.type==="reload")await choose(restored)
 }
 sdk?.context?.subscribe?.(run(init));
 window.addEventListener("pagehide",reset);

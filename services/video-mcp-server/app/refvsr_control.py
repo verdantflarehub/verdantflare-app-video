@@ -13,7 +13,9 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from . import __version__
+from . import __version__ as image_version
+
+__version__ = os.getenv("VF_APP_VERSION", image_version)
 
 APP = "video-refvsr"
 POLICY = APP + "-operator-v1"
@@ -101,7 +103,7 @@ async def engine():
                         "gpu", "startedAt", "desiredState") if k in status}, leased=bool(status.get("leaseHolder")),
                         events=[dict(timestamp=e.get("timestamp"), reason=e.get("reason")) for e in events.get("items", [])[:10]],
                         logs=safe_logs(logs.get("text") or logs.get("logs") or ""))
-        return dict(version=__version__, items=await asyncio.gather(fetch(APP + "-control"), fetch(APP)))
+        return dict(version=__version__, items=await asyncio.gather(fetch(APP), fetch(APP + "-worker")))
 
 
 async def api(req):
@@ -159,3 +161,10 @@ if __name__ == "__main__":
     (dest / "asset-index.json").write_bytes(INDEX)
     (dest / "dashboard-declaration.json").write_bytes(DECLARATION)
     (dest / "registration.json").write_bytes(encode(registration()))
+    # The Chart mounts the control adapter and desktop bundle on its CPU pod.
+    if "--control" in sys.argv:
+        files = dest.parent / "files"
+        files.mkdir(exist_ok=True)
+        (files / "refvsr_control.py").write_bytes(Path(__file__).read_bytes())
+        for key, value in ASSETS.items():
+            (files / Path(key).name).write_bytes(value)
