@@ -2814,7 +2814,11 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             caller["tela_bridge"] = True
         context_token = CALLER.set(caller if tokens else None)
         try:
-            response = await call_next(request)
+            dispatch = getattr(mcp, "muse_execution_dispatch", None)
+            if dispatch is not None and tokens and not is_bridge and not ref_bridge:
+                response = await dispatch(request, caller, call_next)
+            else:
+                response = await call_next(request)
         finally:
             CALLER.reset(context_token)
         if norm_path in {"/mcp", "/api/tasks", "/api/artifacts/import"} or norm_path.endswith("/result"):
@@ -2823,6 +2827,9 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
 
 
 def _muse_creation():
+    if os.getenv("MUSE_VIDEO_CREATION"):
+        from muse_execution import installed_creation
+        return installed_creation(mcp, "video", CALLER, expected_video_bearer_tokens())
     if getattr(mcp, "muse_execution_policy", None) is None:
         if getattr(mcp, "muse_host", None) is not None:
             raise ValueError("unmanaged_muse_host")

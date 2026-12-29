@@ -9,7 +9,7 @@ FROM scratch AS dashboard-dist
 COPY --from=frontend-build /frontend/dist /dist
 
 FROM scratch AS muse-client
-ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#16c014fc22ddbcfe49c9ae3bd56658089ea0ed41:clients/python /client/
+ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#004d075f0acb45bb84647f8e717b444976b3c8d2:clients/python /client/
 
 FROM docker.io/library/python:3.11.10-slim
 
@@ -29,7 +29,7 @@ COPY frontend ./frontend
 COPY --from=frontend-build /frontend/dist ./frontend/dist
 COPY --from=muse-client /client/muse_*.py /opt/muse-client/
 ENV PYTHONPATH=/opt/muse-client
-RUN python3 -B -c "from muse_notice import Notice; from muse_collection import collection_session; from muse_installation import creation_session, collect_original, private_server, text_host, video_reader, video_input_reader, frame_selector; from app.delivery import authorize; from app.tasks import TaskStore; import muse_output, muse_studio, muse_video"
+RUN python3 -B -c "from muse_notice import Notice; from muse_collection import collection_session; from muse_execution import installed_creation; from muse_installation import creation_session, collect_original, private_server, text_host, video_reader, video_input_reader, frame_selector; from app.delivery import authorize; from app.tasks import TaskStore; import muse_output, muse_studio, muse_video"
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)" || exit 1
