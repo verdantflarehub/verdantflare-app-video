@@ -8,6 +8,9 @@ RUN pnpm run build
 FROM scratch AS dashboard-dist
 COPY --from=frontend-build /frontend/dist /dist
 
+FROM scratch AS muse-client
+ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#416a32a9329386745d08c076b4bbd91b230b5e7b:clients/python /client/
+
 FROM docker.io/library/python:3.11.10-slim
 
 ARG PYPI_INDEX_URL=https://pypi.org/simple
@@ -24,6 +27,9 @@ COPY app/refvsr.py /opt/refvsr/refvsr.py
 RUN pip install --no-cache-dir --index-url "${PYPI_INDEX_URL}" . && pip check
 COPY frontend ./frontend
 COPY --from=frontend-build /frontend/dist ./frontend/dist
+COPY --from=muse-client /client/muse_*.py /opt/muse-client/
+ENV PYTHONPATH=/opt/muse-client
+RUN python3 -B -c "from muse_installation import text_host, video_reader; from app.delivery import authorize; from app.tasks import TaskStore; import muse_output, muse_studio, muse_video"
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)" || exit 1
