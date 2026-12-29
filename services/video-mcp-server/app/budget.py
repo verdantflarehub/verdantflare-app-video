@@ -377,7 +377,22 @@ def _estimate(executor, authorize, tool, args, schema):
     if "project_id" in required and not (project or "").strip():
         return invalid("project_id")
     access = {}
-    if tool == "video.archive_candidate":
+    if tool == "video.production_shoot":
+        from .imports import UUID7
+        if not UUID7.fullmatch(project):
+            return invalid("project_id")
+        if not UUID7.fullmatch(args["attempt"]):
+            return invalid("attempt")
+        action = args["action"]
+        if action not in ("preflight", "status", "submit"):
+            return invalid("action")
+        # Project snapshots use bare hex. Only Video preflight adds the algorithm prefix.
+        if not re.fullmatch(r"[0-9a-f]{64}", args["input_digest"]):
+            return invalid("input_digest")
+        native = args.get("preflight_digest")
+        if native and not re.fullmatch(r"sha256:[0-9a-f]{64}", native):
+            return invalid("preflight_digest")
+    elif tool == "video.archive_candidate":
         from .video_candidate import invalid_candidate
         field = invalid_candidate(project, args["expected_revision_id"], args["task_id"],
                                   args["expected_sha256"], args["direction"], args.get("operation_id"))
@@ -412,14 +427,7 @@ def _estimate(executor, authorize, tool, args, schema):
     result = dict(tool=tool, estimated_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                   basis=basis, status="free", items=[], reason=None, points=None)
     if tool == "video.production_shoot":
-        from .imports import UUID7
-        if not UUID7.fullmatch(project):
-            return invalid("project_id")
-        if not UUID7.fullmatch(args["attempt"]):
-            return invalid("attempt")
         action = args["action"]
-        if action not in ("preflight", "status", "submit"):
-            return invalid("action")
         basis["action"] = action
         if action == "submit":
             from .film import FIXED

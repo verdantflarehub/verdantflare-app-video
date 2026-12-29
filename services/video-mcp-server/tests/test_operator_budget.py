@@ -154,6 +154,29 @@ def test_invalid_operator_specs():
         assert query("video.tela.render", arguments={"points": None})["error"]["code"] == "unsupported_parameter"
 
 
+def test_production_quote_distinguishes_project_and_preflight_digests():
+    fixed = dict(project_id="01990000-0000-7000-8000-000000000001",
+                 attempt="01990000-0000-7000-8000-000000000002",
+                 input_digest="a" * 64, action="submit")
+    native = "sha256:" + "b" * 64
+    with (patch.object(server, "authorize", return_value={}) as auth,
+          patch.object(operator_forward, "operator_url", return_value="http://video-engine-cluster-control:8080/mcp"),
+          patch.object(operator_forward, "forward", side_effect=AssertionError("submitted")),
+          patch.object(server, "video_preflight", side_effect=AssertionError("preflight"))):
+        for field, value in (("input_digest", ""), ("input_digest", native),
+                             ("input_digest", "x" * 64), ("input_digest", "a" * 63),
+                             ("preflight_digest", fixed["input_digest"]),
+                             ("preflight_digest", native + "0"), ("preflight_digest", " ")):
+            quote = query("video.production_shoot", **{**fixed, field: value})
+            assert quote == {"error": {"code": "invalid_argument", "field": "arguments." + field}}
+        auth.assert_not_called()
+        for extra in ({}, {"preflight_digest": ""}, {"preflight_digest": native}):
+            quote = query("video.production_shoot", **fixed, **extra)
+            assert quote["status"] == "free"
+            assert fixed["input_digest"] not in json.dumps(quote) and native not in json.dumps(quote)
+            assert auth.call_args.kwargs["require_write"] is True
+
+
 def test_local_and_fixed_shot_quotes():
     from app.h3_shot import compile_shot
     from test_h3_shot import ShotTests
