@@ -2822,6 +2822,15 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         return response
 
 
+def _muse_creation():
+    if getattr(mcp, "muse_execution_policy", None) is None:
+        if getattr(mcp, "muse_host", None) is not None:
+            raise ValueError("unmanaged_muse_host")
+        return contextlib.nullcontext()
+    from muse_installation import creation_session
+    return creation_session(mcp, "video", expected_video_bearer_tokens())
+
+
 @contextlib.asynccontextmanager
 async def _muse_collection(app):
     policy = getattr(mcp, "muse_collection_policy", None)
@@ -2850,7 +2859,8 @@ async def _muse_collection(app):
 @contextlib.asynccontextmanager
 async def lifespan(app: Starlette):
     async with _muse_collection(app), _service_lifespan(app):
-        yield
+        with _muse_creation():
+            yield
 
 
 @contextlib.asynccontextmanager
