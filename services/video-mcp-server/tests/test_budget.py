@@ -712,6 +712,19 @@ def test_flow_budget_model_absence_requires_valid_catalog_or_explicit_denial():
                      [dict(row, upscale=[" "])]):
             client.post.side_effect = [listing(*rows)]
             assert check()["status"] == "unknown"
+        # A matching model in a malformed listing cannot authorize a price lookup.
+        match = dict(row, model_id=target)
+        for rows in ([{k: v for k, v in match.items() if k != "upscale"}],
+                     [dict(match, reference_count=[0, False])],
+                     [dict(match, aspect_ratio=["16:9", "16:9"])],
+                     [dict(match, upscale=[" "])], [dict(match, points=0)],
+                     [match, dict(match, operation="other")], [match, dict(row, unit="USD")]):
+            client.post.reset_mock()
+            client.post.side_effect = [listing(*rows), httpx.Response(503)]
+            result = check()
+            assert result["status"] == "unknown" and result["items"][0]["amount"] is None
+            assert client.post.call_count == 1
+            assert client.post.call_args.kwargs["json"]["action"] == "list"
         current = listing(dict(row, model_id=target))
         client.post.side_effect = [current, httpx.Response(422, json=error)]
         assert check() == expected

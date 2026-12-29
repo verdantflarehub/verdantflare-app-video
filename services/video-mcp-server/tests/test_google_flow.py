@@ -105,7 +105,7 @@ class GoogleFlowTests(unittest.TestCase):
             row = dict(operation="video.generate", model_id="veo-lite", unit="credits")
             if payload["action"] == "list":
                 return httpx.Response(200, json=dict(source="google-flow", models=[
-                    dict(row, duration_seconds=[4], aspect_ratio=["16:9"], reference_count=[0, 1], video_count=[0])]))
+                    dict(row, duration_seconds=[4], aspect_ratio=["16:9"], reference_count=[0, 1], video_count=[0], upscale=[])]))
             return httpx.Response(200, json=dict(row, source="google-flow", status="estimated",
                                                   amount="3", reason=None, count=1))
         if path=="/v1/inputs":

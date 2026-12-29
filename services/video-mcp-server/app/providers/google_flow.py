@@ -90,8 +90,8 @@ def validate_account(value):
         raise ValueError("invalid_channel_account_id")
 
 
-def catalog_excludes(rows, operation, model):
-    """Only a complete, unambiguous Flow listing can establish absence."""
+def catalog_models(rows, operation):
+    """Return the model IDs only for a complete, unambiguous Flow listing."""
     dimensions = dict(duration_seconds=int, video_count=int, aspect_ratio=str, reference_count=int, upscale=str)
     fields = {"operation", "unit", "model_id", *dimensions}
     option = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:+-]{0,159}")
@@ -100,10 +100,10 @@ def catalog_excludes(rows, operation, model):
         if (not isinstance(row, dict) or row.keys() != fields
                 or row.get("operation") != operation
                 or row.get("unit") != "credits"):
-            return False
+            return None
         name = row.get("model_id")
         if (not isinstance(name, str) or not option.fullmatch(name) or name in seen):
-            return False
+            return None
         seen.add(name)
         for key, kind in dimensions.items():
             values = row.get(key)
@@ -112,8 +112,8 @@ def catalog_excludes(rows, operation, model):
                     or len(set(values)) != len(values)
                     or (kind is str and not all(option.fullmatch(v) for v in values))
                     or (kind is int and min(values) < (1 if key == "duration_seconds" else 0))):
-                return False
-    return bool(seen) and model not in seen
+                return None
+    return seen or None
 
 
 class GoogleFlowAdapter(MembershipAccess):
@@ -290,7 +290,10 @@ class GoogleFlowAdapter(MembershipAccess):
                     video_count=len(request["references"]["videos"]))
         if request.get("upscale"):
             spec["upscale"] = request["upscale"]
-        if catalog_excludes(catalog["models"], operation, model):
+        models = catalog_models(catalog["models"], operation)
+        if models is None:
+            return None
+        if model not in models:
             raise ChannelError("capability_not_supported", source=ROUTE, http_status=422)
         if not supports_quote(catalog["models"], model, operation, "credits", spec):
             return None
