@@ -8,8 +8,15 @@ RUN pnpm run build
 FROM scratch AS dashboard-dist
 COPY --from=frontend-build /frontend/dist /dist
 
+FROM docker.io/library/golang:1.25-bookworm AS muse-proxy
+WORKDIR /src
+ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#e6f8b839d8215a171f148d128e63e85696e76bc7:internal/domainproxy /src/
+ENV CGO_ENABLED=0 GOWORK=off GOPROXY=off
+RUN go mod init github.com/verdantflarehub/verdantflare-app-muse/internal/domainproxy && \
+    go test ./... && go build -trimpath -buildvcs=false -o /muse-domain-proxy ./cmd
+
 FROM scratch AS muse-client
-ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#8b85ffb7beb4dbbd381211a3a39cc9de3d55b131:clients/python /client/
+ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#e6f8b839d8215a171f148d128e63e85696e76bc7:clients/python /client/
 
 FROM docker.io/library/python:3.11.10-slim
 
@@ -27,6 +34,7 @@ COPY app/refvsr.py /opt/refvsr/refvsr.py
 RUN pip install --no-cache-dir --index-url "${PYPI_INDEX_URL}" . && pip check
 COPY frontend ./frontend
 COPY --from=frontend-build /frontend/dist ./frontend/dist
+COPY --from=muse-proxy --chmod=0555 /muse-domain-proxy /usr/local/bin/muse-domain-proxy
 COPY --from=muse-client /client/muse_*.py /opt/muse-client/
 ENV PYTHONPATH=/opt/muse-client
 RUN python3 -B -c "from muse_notice import Notice; from muse_collection import collection_session; from muse_execution import installed_creation; from muse_installation import creation_session, collect_original, private_server, text_host, video_reader, video_input_reader, frame_selector; from app.delivery import authorize; from app.tasks import TaskStore; import muse_output, muse_studio, muse_video"
