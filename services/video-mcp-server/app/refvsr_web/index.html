@@ -1,0 +1,47 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>TaoMate-RefVSR</title><link rel="stylesheet" href="./static/app.css"></head><body>
+<header><h1>TaoMate-RefVSR</h1><small>参考引导视频超分 · 2×</small><span class="grow"></span><small id="notice" role="status"></small>
+<nav class="page-nav" aria-label="模型应用">
+<button class="page-tab active" data-click="0">我的作品 <span class="tab-badge" id="count"></span></button>
+<button class="page-tab" data-click="1">创建与编辑</button>
+<button class="page-tab" data-click="2">引擎监控</button>
+</nav></header>
+<section id="works">
+<div class="tools"><div class="ops">
+<select aria-label="作品项目" id="scope" data-change="3"></select>
+<input type="search" id="query" placeholder="搜索作品或任务号…" aria-label="搜索作品" data-input="4">
+<select id="originFilter" aria-label="来源" data-change="5"><option value="">全部来源</option><option>MCP 调用</option><option>UI 创作</option></select></div>
+<div class="ops"><button data-click="6" id="layout">查看 · 大图</button><button data-click="7">重置</button><button data-click="8">刷新</button><button id="create" data-click="9">＋ 创建超分</button></div></div>
+<div class="bar"><div class="ops" id="filters"></div><small id="summary"></small></div><div id="wall"></div>
+</section>
+<section id="engine" hidden>
+<div class="box row spread"><div><h2>TaoMate-RefVSR</h2><small>RTX 5090 · 参考超分 2× · 由 Video MCP 调度</small></div><button class="border" data-click="10">刷新</button></div>
+<div class="kpis" id="kpis"></div>
+<div class="box"><h3>工作负载</h3><table><thead><tr><th>名称</th><th>状态</th><th>资源</th><th>运行时长</th><th>操作</th></tr></thead><tbody id="workers"></tbody></table></div>
+<div class="box"><h3>最近事件</h3><div id="events"></div></div>
+<div class="box"><div class="row spread"><h3>日志</h3><select id="container" aria-label="日志容器" data-change="11"><option>runtime</option><option>control</option></select></div><pre id="logs"></pre></div></section>
+<main id="editor" hidden><aside>
+<div class="row spread"><h2>参考超分</h2><button class="muted" data-click="12">清空</button></div>
+<div class="field"><label for="project">项目</label><select id="project" data-change="13"></select></div>
+<div id="inputs" style="display:grid;gap:14px"></div>
+<div class="settings"><div class="row spread"><b>输出规格</b><b class="green">2×</b></div><div class="row spread"><span class="muted">分辨率</span><span>1440 × 2560</span></div><div class="row spread"><span class="muted">音频与时序</span><span>跟随原片</span></div></div>
+<div class="bottom"><button id="cancel" hidden>取消任务</button><button id="dismiss" hidden>返回修改</button><small class="center" id="hint">请选择原片、首帧和参考图</small><button class="primary wide" id="submit" data-click="14" data-icon="spark">开始超分</button></div>
+</aside>
+<article><div class="row bar"><h2>作品预览</h2><span class="tag minor" id="resultTag">待创建</span><div class="grow"></div><div class="segment row" id="modes"><button class="selected" data-click="15">并排对比</button><button data-click="16">滑动对比</button><button data-click="17">增强版</button></div><a class="download" id="download" data-icon="download" download="RefVSR-2x.mp4">取回成片</a></div>
+<div class="stage" id="stage">
+<div class="frame" id="before"><video preload="auto" playsinline muted id="src"></video><span class="badge">原片 · 720P</span></div>
+<div class="frame" id="after"><video preload="auto" playsinline muted id="dst"></video><span class="badge">增强 · 2×</span></div>
+<div class="frame" id="slider" hidden style="pointer-events:none;background:transparent"><input style="pointer-events:auto" type="range" min="0" max="100" value="50" id="split" aria-label="对比位置" data-input="18"></div>
+<div id="blocked" hidden></div></div>
+<div class="controls"><input aria-label="播放位置" class="track" type="range" min="0" max="120" value="0" id="seek" data-input="19">
+<div class="row"><button title="上一帧" aria-label="上一帧" data-click="20" data-icon="back"></button><button title="播放或暂停" aria-label="播放或暂停" id="play" data-click="21" data-icon="play"></button><button title="下一帧" aria-label="下一帧" data-click="22" data-icon="next"></button><span class="mono" id="time">00:00.00</span><span class="muted mono" id="duration"></span><div class="grow"></div><span id="frameNo" class="muted minor"></span><select aria-label="播放速度" data-change="23"><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select><button data-click="24" aria-label="切换声音" data-icon="mute"></button><button data-icon="expand" aria-label="全屏" data-click="25"></button></div></div>
+<section id="strip" aria-labelledby="stripTitle">
+ <div class="row strip-head">
+  <h3 id="stripTitle">最近作品</h3><small id="recentCount"></small><div class="grow"></div>
+  <button id="prevWorks" aria-label="上一组作品" data-click="26"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+  <button id="nextWorks" aria-label="下一组作品" data-click="27" data-icon="right"></button>
+  <button id="taskProgress" data-click="28" data-icon="clock">任务进度</button>
+  <button class="all" data-click="29">全部作品 <svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
+ </div>
+ <div id="recent" data-scroll="30"></div>
+</section></article></main>
+<script src="./static/app.js"></script></body></html>

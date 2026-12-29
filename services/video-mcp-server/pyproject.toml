@@ -1,6 +1,6 @@
 [project]
 name = "verdantflare-video-mcp-server"
-version = "0.18.43"
+version = "0.18.44"
 description = "VerdantFlare video-mcp-server service"
 requires-python = ">=3.11"
 dependencies = [
@@ -20,7 +20,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 [tool.setuptools.package-data]
-app = ["channel-catalog.schema.json"]
+app = ["channel-catalog.schema.json", "refvsr_web/index.html", "refvsr_web/static/*"]
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["app", "app.*"]

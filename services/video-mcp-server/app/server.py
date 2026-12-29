@@ -102,7 +102,7 @@ def _frame_authorizer():
 class VideoServer(MCPServer):
     async def list_tools(self):
         # The private Tela bridge invokes its tools by name with separate credentials.
-        return [tool for tool in await super().list_tools() if not tool.name.startswith("video.tela.")]
+        return [tool for tool in await super().list_tools() if not tool.name.startswith("video.tela.") and tool.name != "video.refvsr.workspace"]
 
     async def budget_schema(self, name):
         # Quote the render specification without exposing a callable bridge tool.
@@ -190,6 +190,8 @@ class VideoServer(MCPServer):
 
     async def call_tool(self, name, arguments, context=None):
         bridge = name.startswith("video.tela.") and (CALLER.get() or {}).get("tela_bridge")
+        if name == "video.refvsr.workspace" and (CALLER.get() or {}).get("refvsr_bridge"):
+            bridge = True
         if not bridge and arguments is not None and not valid_arguments(name, arguments):
             reply = _result(budget.invalid("parameters") if name == "video.budget"
                             else {"error": {"code": "invalid_media_arguments"}})
@@ -818,6 +820,19 @@ def video_depth_preview(video_task_id: str) -> types.CallToolResult:
 
 
 # Legacy video.world_reconstruct.* MCP tools were migrated to first-class world-mcp (v0.1.10+).
+
+
+@mcp.tool(name="video.refvsr.workspace")
+@tool_errors
+def refvsr_workspace(action: str, project_id: str, payload: dict) -> types.CallToolResult:
+    """Private Studio RefVSR control bridge."""
+    from .refvsr_workspace import dispatch
+    try:
+        return _result(dispatch(executor, _is_task_nsfw, action, project_id, payload))
+    except PermissionError:
+        return _result({"failure": 403})
+    except (ValueError, TypeError, KeyError, TaskNotFound):
+        return _result({"failure": 422})
 
 
 @mcp.tool(name="video.sr.generate")
@@ -2747,6 +2762,22 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         bridge = os.getenv("TELA_SUBMIT_TOKEN")
         credentials = request.headers.getlist("authorization")
         is_bridge = bool(bridge and len(credentials) == 1 and hmac.compare_digest(credentials[0], "Bearer " + bridge))
+        ref_token = os.getenv("REFVSR_SUBMIT_TOKEN", "")
+        ref_bridge = bool(ref_token and len(credentials) == 1 and
+                          hmac.compare_digest(credentials[0], "Bearer " + ref_token))
+        if ref_bridge:
+            if (len(ref_token) < 32 or ref_token in tokens or is_bridge or request.method != "POST"
+                    or raw_path != "/mcp" or not tokens):
+                return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
+            try:
+                rpc = await request.json()
+            except ValueError:
+                rpc = None
+            if not (isinstance(rpc, dict) and rpc.get("method") == "tools/call"
+                    and isinstance(rpc.get("params"), dict)
+                    and rpc["params"].get("name") == "video.refvsr.workspace"):
+                return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
+            tokens = [ref_token]
         if is_bridge:
             # This credential cannot call any other tool or API, even in a batch.
             if norm_path != "/mcp" or request.method != "POST" or request.url.path != "/mcp":
@@ -2771,6 +2802,8 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             'organization_id': request.headers.get('X-Organization-Id', ''),
             'station_id': request.headers.get('X-Station-Id', ''),
         }
+        if ref_bridge:
+            caller["refvsr_bridge"] = True
         if is_bridge:
             caller["tela_bridge"] = True
         context_token = CALLER.set(caller if tokens else None)
@@ -2832,7 +2865,17 @@ async def lifespan(app: Starlette):
                     await poller
 
 
-app = Starlette(routes=[*dashboard.routes(), Route("/health", health),
+async def refvsr_media(request: Request):
+    from .refvsr_workspace import media_receipt
+    try:
+        data = await asyncio.to_thread(media_receipt, executor, _is_task_nsfw, **request.path_params)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+    except (TaskNotFound, KeyError, TypeError, PermissionError, ValueError):
+        return JSONResponse({"code": "FORBIDDEN"}, status_code=403)
+
+
+app = Starlette(routes=[Route("/api/refvsr/{task:str}/{role:str}", refvsr_media),
+                        *dashboard.routes(), Route("/health", health),
                         Route("/artifacts/{artifact_id:str}/content", artifact_content),
                         Route("/video/artifacts/{artifact_id:str}/content", artifact_content),
                         Route("/runtime-artifacts/{artifact_id:str}/content", artifact_content),
