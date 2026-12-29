@@ -221,6 +221,58 @@ class GoogleFlowTests(unittest.TestCase):
         self.assertEqual(self.poll(rec).runtime_stage,"submission_unknown")
         self.assertEqual(self.posts,1)
 
+    def test_flow_credits_require_a_generation_receipt(self):
+        from app.generation_orders import snapshot
+        self.accepted, self.stage = None, "submission_unknown"
+        rec = self.poll(self.create())
+        self.assertIsNone(snapshot(rec)["charged_credits"])
+        original = self.client.get
+
+        def read(stage, amount, reason=None, accepted=True):
+            def respond(url, **kwargs):
+                if "/v1/jobs/" not in url:
+                    return original(url, **kwargs)
+                self.assertTrue(url.endswith("/v1/jobs/" + self.key))
+                return httpx.Response(200, json=dict(
+                    request_id=self.key, call_id=self.call, state=stage, accepted=accepted,
+                    reason_code=reason, credits=amount, reserved=10))
+            with patch.object(self.client, "get", side_effect=respond):
+                return self.adapter.status(rec, defer_collect=True)
+
+        for amount, reason in [(0, None), (3, "charge_unconfirmed"), (None, None),
+                               (False, "charge_confirmed"), (-1, "charge_confirmed"),
+                               ("10", "charge_confirmed"), (2**31, "charge_confirmed")]:
+            current = read("running", amount, reason)
+            self.assertEqual(current.runtime_stage, "running")
+            self.assertIsNone(snapshot(current)["charged_credits"])
+        self.assertEqual(snapshot(read("running", 7, "charge_confirmed"))["charged_credits"], 7)
+        regressed = read("submission_unknown", 0, accepted=None)
+        self.assertEqual(regressed.runtime_stage, "running")
+        self.assertEqual(snapshot(regressed)["charged_credits"], 7)
+        for amount in (None, 99):
+            self.assertEqual(snapshot(read("running", amount, "charge_confirmed"))["charged_credits"], 7)
+        collected = read("succeeded", None)
+        self.assertEqual(collected.runtime_stage, "collecting")
+        self.assertEqual(snapshot(collected)["charged_credits"], 7)
+        self.assertEqual((self.posts, self.reads), (1, 0))
+
+    def test_flow_confirmed_zero_is_not_an_unknown_charge(self):
+        from app.generation_orders import snapshot
+        rec = self.create()
+        post = self.client.post
+
+        def zero(url, **kwargs):
+            result = post(url, **kwargs)
+            if url.endswith("/v1/jobs"):
+                return httpx.Response(200, json=dict(result.json(), credits=0))
+            return result
+
+        with patch.object(self.client, "post", side_effect=zero):
+            current = self.adapter.status(rec, defer_collect=True)
+        self.assertEqual(current.runtime_stage, "collecting")
+        self.assertEqual(snapshot(current)["charged_credits"], 0)
+        self.assertEqual((self.posts, self.reads), (1, 0))
+
     def test_ambiguous_flow_receipts_only_recover_original_job(self):
         self.loss = "submit"
         rec = self.create()

@@ -385,7 +385,8 @@ class GoogleFlowAdapter(MembershipAccess):
                         or data.get("capability", "video") != "video"
                         or not valid_job_state(stage, accepted)):
                     raise ValueError("invalid_gateway_state")
-                state = dict(record.provider_state, accepted=accepted, actual_credits=data.get("credits"))
+                from ..generation_orders import flow_observation
+                state = flow_observation(record, data)
                 if data.get("upscale_status"):
                     state["upscale_status"] = data["upscale_status"]
                     state["upscale_target"] = data.get("upscale_target")
@@ -432,11 +433,12 @@ class GoogleFlowAdapter(MembershipAccess):
         return record
 
     def public_result(self, record):
+        from ..generation_orders import flow_charge
         state = record.provider_state
         res = dict(task_id=record.video_task_id, video_task_id=record.video_task_id, status=record.status,
                    model=record.request["model"], runtime_route=ROUTE, media=record.media, content_ref=state["content_ref"],
                    download_path=state["download_path"], quoted_credits=state.get("quoted_credits"),
-                   actual_credits=state.get("actual_credits"),input_digest=record.input_digest)
+                   actual_credits=flow_charge(record),input_digest=record.input_digest)
         if state.get("upscale_status"):
             res["upscale_status"] = state["upscale_status"]
             res["upscale_target"] = state.get("upscale_target")

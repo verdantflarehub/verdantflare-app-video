@@ -44,6 +44,35 @@ def finalize(tasks, record, media, ref, download):
             error=None if ok else {"code": code, "message": code})
 
 
+def flow_charge(record):
+    """Read confirmed credits without treating legacy in-flight zeros as settlement."""
+    state = record.provider_state or {}
+    value = state.get("actual_credits")
+    if state.get("accepted") is not True or type(value) is not int or not 0 <= value < 2**31:
+        return None
+    if (state.get("charge_confirmed") is True or record.status == "succeeded"
+            or record.runtime_stage in {"collecting", "collection_failed", "original_only", "completed"}):
+        return value
+    return None
+
+
+def flow_observation(record, data):
+    state = dict(record.provider_state or {})
+    if state.get("accepted") is True and data["accepted"] is not True:
+        raise ValueError("gateway_acceptance_mismatch")
+    actual = flow_charge(record)
+    # 0.3.25 may send 0 before collection, including when acceptance is unknown.
+    # A later download or an incomplete poll must not replace a generation receipt.
+    reason = data.get("reason_code")
+    confirmed = (data["state"] == "succeeded" and reason is None
+                 or data["state"] == "running" and reason == "charge_confirmed")
+    value = data.get("credits")
+    if actual is None and confirmed and type(value) is int and 0 <= value < 2**31:
+        actual = value
+    state.update(accepted=data["accepted"], actual_credits=actual, charge_confirmed=actual is not None)
+    return state
+
+
 def snapshot(record):
     state = record.provider_state or {}
     facts = dict(state.get("channel_lifecycle") or {})
@@ -53,7 +82,7 @@ def snapshot(record):
     if record.service == "google-flow":
         accepted = state.get("accepted")
         facts.update(acceptance="accepted" if accepted is True else "rejected" if accepted is False else "unknown",
-                     charged_credits=state.get("actual_credits"))
+                     charged_credits=flow_charge(record))
         if record.runtime_stage in {"collecting", "collection_failed"}:
             facts["generation"] = "completed"
     if record.service in {"google", "grok", "fal"}:
