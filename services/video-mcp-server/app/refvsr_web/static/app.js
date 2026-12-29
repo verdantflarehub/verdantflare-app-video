@@ -126,6 +126,7 @@ async function change(pid){
  await refresh()
 }
 function go(page){
+ if(project.value)sessionStorage.setItem(storageKey()+".view",page);
  pause();["works","editor","engine"].forEach((id,i)=>{$(id).hidden=id!==page;
  document.querySelectorAll(".page-tab")[i].classList.toggle("active",page===id)});
  if(page==="engine")run(monitor)();if(page==="editor")requestAnimationFrame(arrows);
@@ -188,13 +189,24 @@ async function poll(row,n){
 }
 async function submit(){
  if(busy||$("submit").disabled)return;const n=serial;busy=true;fields();
- key ||= "refvsrui_"+crypto.randomUUID();
+ const pending=storageKey()+".pending";
+ const identity=await hash(new TextEncoder().encode(JSON.stringify([roles.map(role=>inputs[role]?.id),selected?.seed??42,selected?.prompt||""])));guard(n===serial);
+ const prior=JSON.parse(sessionStorage.getItem(pending)||"null");
+ key ||= prior?.identity===identity?prior.key:"refvsrui_"+crypto.randomUUID();
  const args={source_artifact_id:inputs.source.id,first_frame_artifact_id:inputs.first.id,
  reference_artifact_ids:roles.slice(2).filter(k=>inputs[k]).map(k=>inputs[k].id),idempotency_key:key,
  seed:selected?.seed??42,prompt:selected?.prompt||""};
  try{
-  if(!ticket){const r=await api("preflight",args);guard(n===serial);ticket=r.confirmation}
-  else{const row=await api("submit",{...args,confirmation:ticket});guard(n===serial);
+  if(!ticket){
+   const r=await api("preflight",args);guard(n===serial);
+   if(!r?.confirmation?.signature)throw Error("预检回执不可用");
+   ticket=r.confirmation
+  }
+  else{
+   sessionStorage.setItem(pending,JSON.stringify({identity,key}));
+   const row=await api("submit",{...args,confirmation:ticket});guard(n===serial);
+   if(!row.task_id)throw Error("提交回执未确认，请刷新作品后重试");
+   sessionStorage.removeItem(pending);
    rows=[row,...rows.filter(r=>r.task_id!==row.task_id)];await choose(row)}
  }catch(e){if(n===serial){ticket=null;notify(e.message)}throw e}finally{if(n===serial){busy=false;fields()}}
 }
@@ -228,7 +240,7 @@ async function monitor(){
  }
  for(const w of items){
   const s=w.status,tr=node("tr");
-  for(const value of [w.name,s.readyReplicas>0?"运行中":s.replicas===0?"已停止":"未上报",
+  for(const value of [w.name,s.readyReplicas>0?"运行中":s.desiredReplicas===0?"已停止":s.desiredReplicas>0?"启动中":"未上报",
     [s.cpu,s.memory,s.gpu].filter(Boolean).join(" · ")||"未上报",s.startedAt?Math.floor((Date.now()-Date.parse(s.startedAt))/60000)+" 分钟":"未上报","由 Station 管理"])tr.append(node("td",value));
   $("workers").append(tr);
   for(const e of w.events)$("events").append(node("div",[e.timestamp,w.name,e.reason].join(" "),"row"))
@@ -262,7 +274,7 @@ async function init(){
  await change(items.find(p=>p.project_id===saved)?.project_id||items[0].project_id);
  const selectedId=sessionStorage.getItem(storageKey());
  const restored=rows.find(r=>r.task_id===selectedId);
- if(restored&&performance.getEntriesByType("navigation")[0]?.type==="reload")await choose(restored)
+ if(restored&&sessionStorage.getItem(storageKey()+".view")==="editor")await choose(restored)
 }
 sdk?.context?.subscribe?.(run(init));
 window.addEventListener("pagehide",reset);

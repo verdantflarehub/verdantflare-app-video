@@ -7,6 +7,9 @@ import os
 from pathlib import Path
 import re
 import sys
+from datetime import datetime, timezone
+
+STARTED = datetime.now(timezone.utc).isoformat()
 
 import httpx
 from starlette.applications import Starlette
@@ -98,8 +101,11 @@ async def engine():
             return {}
     async with httpx.AsyncClient(trust_env=False, timeout=5) as client:
         async def fetch(name):
+            if name == APP:
+                return dict(name=name, status=dict(readyReplicas=1, desiredReplicas=1, startedAt=STARTED),
+                            events=[dict(timestamp=STARTED, reason="控制服务已启动")], logs=STARTED+"  控制服务已启动")
             status, events, logs = await asyncio.gather(*(read(client, name, k) for k in ("status", "events", "logs")))
-            return dict(name=name, status={k: status[k] for k in ("readyReplicas", "replicas", "cpu", "memory",
+            return dict(name=name, status={k: status[k] for k in ("readyReplicas", "desiredReplicas", "cpu", "memory",
                         "gpu", "startedAt", "desiredState") if k in status}, leased=bool(status.get("leaseHolder")),
                         events=[dict(timestamp=e.get("timestamp"), reason=e.get("reason")) for e in events.get("items", [])[:10]],
                         logs=safe_logs(logs.get("text") or logs.get("logs") or ""))
