@@ -2739,6 +2739,12 @@ async def internal_h3_archive(request: Request):
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
+        if request.url.path == "/internal/muse/collect":
+            notice = getattr(request.app.state, "muse_notice", None)
+            if notice is None:
+                from starlette.responses import Response as EmptyResponse
+                return EmptyResponse(status_code=404)
+            return await notice.handle(request)
         raw_path = request.url.path
         if raw_path in ("/internal/h3/bind", "/internal/lipsync/bind", "/internal/motion/bind",
                         "/internal/charswap/bind") and request.method == "POST":
@@ -2819,15 +2825,25 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
 @contextlib.asynccontextmanager
 async def _muse_collection(app):
     policy = getattr(mcp, "muse_collection_policy", None)
+    notice = None
+    if os.getenv("MUSE_VIDEO_COLLECT_TOKEN"):
+        if policy is not None:
+            raise ValueError("ambiguous_collection_policy")
+        from muse_notice import Notice
+        policy = notice = Notice("video", expected_video_bearer_tokens())
     if policy is None:
         yield
         return
     from muse_collection import collection_session
     async with collection_session("video", policy) as dispatch:
         app.state.muse_collect = dispatch
+        if notice is not None:
+            app.state.muse_notice = notice
         try:
             yield
         finally:
+            if notice is not None:
+                del app.state.muse_notice
             del app.state.muse_collect
 
 
