@@ -2817,7 +2817,28 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
 
 
 @contextlib.asynccontextmanager
+async def _muse_collection(app):
+    policy = getattr(mcp, "muse_collection_policy", None)
+    if policy is None:
+        yield
+        return
+    from muse_collection import collection_session
+    async with collection_session("video", policy) as dispatch:
+        app.state.muse_collect = dispatch
+        try:
+            yield
+        finally:
+            del app.state.muse_collect
+
+
+@contextlib.asynccontextmanager
 async def lifespan(app: Starlette):
+    async with _muse_collection(app), _service_lifespan(app):
+        yield
+
+
+@contextlib.asynccontextmanager
+async def _service_lifespan(app: Starlette):
     artifacts.ensure_ready(); tasks.ensure_ready(); ratings.ensure_ready()
     await registry.start()
     async def film_poll():
