@@ -610,6 +610,9 @@ def _estimate(executor, authorize, tool, args, schema):
                 if quote.get("status") != "estimated" or quote["reason"] is not None or "items" in quote:
                     return result
             reason = quote.get("reason_code") or quote.get("reason")
+            if route == "fal" and reason == "budget_catalog_empty":
+                result["reason"] = reason
+                return result
             if reason in ("price_table_expired", "price_unknown", "rate_unknown", "pricing_review_required",
                           "provider_usage_required", "audio_duration_unknown"):
                 result["reason"] = reason

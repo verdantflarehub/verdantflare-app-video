@@ -374,6 +374,21 @@ def test_fal_budget_metadata_is_bound_to_request():
     with patch.object(server, "executor", executor), patch.object(server, "authorize", return_value={"organization_id": "org"}):
         args = dict(prompt="secret", project_id="p", duration_seconds=5, route="fal", references=refs)
 
+        for listing, reason in (
+            (dict(source="fal", models=[]), "budget_catalog_empty"),
+            (dict(source="other", models=[]), "estimate_unavailable"),
+            (dict(source="fal", models=None), "estimate_unavailable"),
+            (dict(source="fal", models=[], extra=True), "estimate_unavailable"),
+        ):
+            executor.client.post.reset_mock()
+            executor.client.post.side_effect = [httpx.Response(200, json=listing)]
+            result = query("video.create", **args)
+            assert result["status"] == "unknown" and result["reason"] == reason
+            assert result["points"] is None
+            assert result["items"] == [dict(source="fal", unit="USD", amount=None)]
+            executor.client.post.assert_called_once()
+            assert executor.client.post.call_args.kwargs["json"]["action"] == "list"
+
         def check(change):
             catalog = dict(source="fal", models=[row | {k: [v] for k, v in spec.items()}])
             value = dict(row, source="fal", count=1, amount="0.25", status="estimated", reason=None)

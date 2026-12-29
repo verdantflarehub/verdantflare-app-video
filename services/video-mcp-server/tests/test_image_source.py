@@ -464,7 +464,7 @@ class ImageImportTest(unittest.TestCase):
             digest = hashlib.sha256(codec.dumps([model, json["payload"]], sort_keys=True,
                 separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
             return httpx.Response(200, json=dict(schema_version=1, channel_id="fal", can_submit=True,
-                model_id=model, pricing=dict(model_id=model, input_digest=digest, amount=2)))
+                model_id=model, input_digest=digest, pricing=dict(model_id=model, input_digest=digest, amount=2)))
 
         with (patch.object(executor, "require_channel"),
               patch.object(executor.higgsfield, "authorize"),

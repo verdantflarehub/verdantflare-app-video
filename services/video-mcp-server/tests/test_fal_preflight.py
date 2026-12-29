@@ -12,6 +12,8 @@ import test_fal_route
 
 
 class FalPreflightTest(unittest.TestCase):
+    call_id = '11111111-1111-4111-8111-111111111111'
+
     def setUp(self):
         self.fixture = test_fal_route.FalRouteTest()
         self.fixture.setUp()
@@ -34,8 +36,7 @@ class FalPreflightTest(unittest.TestCase):
         digest = hashlib.sha256(json.dumps([body['model_id'], body['payload']], sort_keys=True,
             separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
         return httpx.Response(200, json={'schema_version': 1, 'channel_id': 'fal', 'model_id': body['model_id'],
-            'can_submit': allowed, 'blocked_reason': reason, 'pricing': {'model_id': body['model_id'],
-            'input_digest': digest, 'estimate': {'amount': '0.25', 'unit': 'USD', 'source': 'official_price_table'}}})
+            'can_submit': allowed, 'blocked_reason': reason, 'input_digest': digest})
 
     def test_preflight_payload_equals_create_without_task_or_reservation(self):
         seen = []
@@ -43,7 +44,7 @@ class FalPreflightTest(unittest.TestCase):
             seen.append(request)
             if request.url.path == '/v1/video-preflight':
                 return self.quote(request)
-            return httpx.Response(200, json={'call_id': 'fal-original', 'accepted': True, 'state': 'queued'})
+            return httpx.Response(200, json=test_fal_route.receipt(request, self.call_id))
         executor = self.executor(handler)
         before = list(self.fixture.tasks.root.glob('*.json'))
         quoted = executor.fal.preflight(**self.preflight_inputs())
@@ -61,17 +62,27 @@ class FalPreflightTest(unittest.TestCase):
     def test_digest_only_and_conflicting_legacy_response(self):
         def handler(request):
             data = self.quote(request).json()
-            legacy = data.pop('pricing')
-            if mode != 'missing':
-                data['input_digest'] = legacy['input_digest']
+            if mode == 'wrong_schema':
+                data['schema_version'] = True
+            if mode == 'duplicate':
+                raw = '{"input_digest":"bad",' + json.dumps(data)[1:]
+                return httpx.Response(200, content=raw)
+            if mode in ('both', 'legacy', 'conflict'):
+                data['pricing'] = dict(model_id=data['model_id'], input_digest=data['input_digest'])
+            if mode in ('missing', 'legacy'):
+                del data['input_digest']
             if mode == 'conflict':
-                data['pricing'] = dict(legacy, input_digest='bad')
+                data['pricing']['input_digest'] = 'bad'
+            if mode == 'wrong':
+                data['input_digest'] = 'bad'
             return httpx.Response(200, json=data)
 
         executor = self.executor(handler)
-        mode = 'digest'
-        self.assertTrue(executor.fal.preflight(**self.preflight_inputs())['can_submit'])
-        for mode in ('missing', 'conflict'):
+        for mode in ('digest', 'both'):
+            result = executor.fal.preflight(**self.preflight_inputs())
+            self.assertTrue(result['can_submit'])
+            self.assertNotIn('pricing', result)
+        for mode in ('missing', 'legacy', 'wrong', 'conflict', 'duplicate', 'wrong_schema'):
             with self.subTest(mode=mode), self.assertRaises(ChannelError):
                 executor.fal.preflight(**self.preflight_inputs())
 
@@ -87,8 +98,9 @@ class FalPreflightTest(unittest.TestCase):
     def test_registry_gate_blocks_new_calls_but_not_existing_idempotency(self):
         calls = []
         executor = self.executor(lambda request: calls.append(request) or httpx.Response(200,
-            json={'call_id': 'fal-original', 'accepted': True, 'state': 'queued'}))
+            json=test_fal_route.receipt(request, self.call_id)))
         first = executor.generate(**self.fixture.inputs())
+        self.assertEqual(first.runtime_task_id, self.call_id)
         with mock.patch.object(executor, 'require_channel', side_effect=ChannelError('channel_unavailable', source='fal', accepted=False)):
             self.assertEqual(executor.generate(**self.fixture.inputs()).video_task_id, first.video_task_id)
             with self.assertRaises(ChannelError):
@@ -96,7 +108,7 @@ class FalPreflightTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
     def test_accepted_false_retains_provider_quota_error(self):
-        executor = self.executor(lambda request: httpx.Response(200, json={'call_id': 'fal-rejected',
+        executor = self.executor(lambda request: httpx.Response(200, json=test_fal_route.receipt(request, self.call_id) | {
             'accepted': False, 'state': 'rejected', 'reason_code': 'provider_quota_exhausted', 'error': {
                 'code': 'provider_quota_exhausted', 'message': 'fal account has insufficient credits or quota',
                 'source': 'fal', 'retryable': False, 'accepted': False}}))
@@ -115,10 +127,12 @@ class FalPreflightTest(unittest.TestCase):
         self.assertIn('original attempt', result.error['message'])
 
     def test_terminal_failure_keeps_content_error(self):
+        original = {}
         def handler(request):
             if request.method == 'POST':
-                return httpx.Response(200, json={'call_id': 'fal-original', 'state': 'queued', 'accepted': True})
-            return httpx.Response(200, json={'call_id': 'fal-original', 'state': 'completed', 'accepted': True,
+                original.update(test_fal_route.receipt(request, self.call_id))
+                return httpx.Response(200, json=original)
+            return httpx.Response(200, json=original | {'state': 'completed',
                 'error': {'code': 'provider_content_rejected', 'message': 'fal rejected the request under its content rules',
                           'source': 'fal', 'retryable': False, 'accepted': True}})
         executor = self.executor(handler)

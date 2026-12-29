@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 from PIL import Image
 
-from .budget_catalog import budget_response, supports_quote
+from .budget_catalog import budget_response, decode_receipt, supports_quote
 from ..artifacts import MAX_ARTIFACT_BYTES, ArtifactError, ArtifactNotFound
 from ..generation_orders import matches_native
 from ..native_orders import finish_download, has_download, staged_path, transfer
@@ -340,6 +340,9 @@ class FalAdapter:
             return budget_response(response, "fal", action)
 
         rows = (read("list") or {}).get("models")
+        if rows == []:
+            # The adapter may accept a preflight even when no rate is published for this operation.
+            return dict(unit="USD", amount=None, reason_code="budget_catalog_empty")
         if not supports_quote(rows, provider, operation, "USD", spec):
             return None
         value = read("quote", model_id=provider, count=1, spec=spec)
@@ -548,14 +551,14 @@ class FalAdapter:
             raise ChannelError('channel_unavailable', source='fal', accepted=False) from None
         check_response(response, 'fal', accepted=False)
         try:
-            value = response.json()
+            value = decode_receipt(response)
             legacy = value.get('pricing')
             expected_digest = hashlib.sha256(json.dumps([provider_model, payload], sort_keys=True,
                 separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
-            if (value.get('schema_version') != 1 or value.get('channel_id') != 'fal'
+            if (type(value.get('schema_version')) is not int or value['schema_version'] != 1
+                    or value.get('channel_id') != 'fal'
                     or value.get('model_id') != provider_model or type(value.get('can_submit')) is not bool
-                    or ('input_digest' not in value and 'pricing' not in value)
-                    or value.get('input_digest', expected_digest) != expected_digest
+                    or value.get('input_digest') != expected_digest
                     or ('pricing' in value and (legacy.get('model_id') != provider_model
                                                or legacy.get('input_digest') != expected_digest))):
                 raise ValueError()
