@@ -174,7 +174,9 @@ export function mountCreation(root, { call, detail, preview, backToImage }) {
        <div class="cr-alert" role="status"></div>
      </div>
 
-     <footer><span role="status"></span><button type="submit" disabled>生成` + noun + `</button></footer>
+     <footer><span role="status"></span>
+        <div class="cr-budget" hidden><div role="status"></div><button type="button">取消</button></div>
+        <button type="submit" disabled>生成` + noun + `</button></footer>
    </form>
    <div class="cr-right">
      <div class="cr-row"><span>预览区　/</span><strong class="cr-name">创作预览</strong>
@@ -422,12 +424,75 @@ export function mountCreation(root, { call, detail, preview, backToImage }) {
     return ({adaptive:'自适应','fasth3-nvfp4':'FastH3 · NVFP4','du-0':'Singularity · DU-0'})[value] || value
   }
 
+  const costs = $('.cr-budget')
+  let estimate
+  function costInput() {
+    return {revision:model.revision,model:model.model,path:model.path,
+        prompt:prompt.value.trim(),...draft,...(ref?{reference:ref}:{})}
+  }
+  function discardCost() {
+    estimate = undefined
+    costs.hidden = true
+    $('.cr-budget div').textContent = ''
+  }
+  $('.cr-budget button').onclick = () => { discardCost(); check() }
+  function costLabel() {
+    if (sending) return '正在提交…'
+    if (estimate?.busy) return estimate.prepare ? '正在准备…' : '正在查询…'
+    if (estimate?.prepare) return '准备后询价'
+    if (estimate?.retry) return '重新查询'
+    if (estimate?.project) return estimate.uncertain ? '接受未知费用并生成' : '确认生成'
+    return '查看预计消耗'
+  }
+  async function requestCost() {
+    const input = costInput()
+    const entry = {input, key:JSON.stringify(input), busy:true, prepare:!!estimate?.prepare}
+    estimate = entry
+    const activeDraft = () => active && estimate === entry && model && JSON.stringify(costInput()) === entry.key
+    costs.hidden = false
+    const note = $('.cr-budget div')
+    note.textContent = entry.prepare ? '正在准备创作空间和素材…' : '正在查询整单消耗…'
+    check()
+    try {
+      const intentId = crypto.randomUUID()
+      if (entry.prepare) {
+        const prepared = await call({ action:'prepareReferences', intentId, ...input })
+        if (!activeDraft()) return
+        if (prepared?.status !== 'prepared') throw Error('PREPARATION_FAILED')
+        entry.prepare = false
+      }
+      const reply = await call({ action:'quote', intentId, ...input })
+      if (!activeDraft()) return
+      if (reply?.status === 'needsSpace' || reply?.status === 'needsReferences') {
+        entry.prepare = true
+        note.textContent = (reply.status === 'needsSpace' ? '需先准备创作空间。' : '') +
+          (input.reference || input.references ? '将上传或导入所选素材，再查询消耗。' : '') + '此步骤不会生成作品。'
+        return
+      }
+      if (reply?.status !== 'quoted' || !reply.project || !reply.lines?.length) throw Error('INVALID_QUOTE')
+      entry.project = reply.project
+      entry.uncertain = reply.uncertain
+      note.textContent = reply.lines.join('\n')
+    } catch (error) {
+      if (!activeDraft()) return
+      entry.retry = true
+      note.textContent = /CHECK_PREVIOUS_SUBMISSION/.test(error?.message || error?.code || '')
+        ? '请先查回上次未确认的任务。' : '无法取得报价，已保留输入。请核对模型和素材后重查。'
+    } finally {
+      if (estimate === entry) {
+        entry.busy = false
+        check()
+      }
+    }
+  }
+
   function check() {
     syncSpecs()
     const blocked = !model || model.personalBlockers.length || ((model.referenceCount === 1 || editing) && !ref)
     const tooLong = checkWriting(model?.promptLimit || 2000)
-    submit.disabled = !!(blocked || loading || tooLong || sending || !prompt.value.trim() || intent && !current)
-    submit.textContent = sending ? '正在提交…' : '生成' + noun
+    if (estimate && (loading || !model || blocked || tooLong || !active || JSON.stringify(costInput()) !== estimate.key)) discardCost()
+    submit.disabled = !!(estimate?.busy || blocked || loading || tooLong || sending || !prompt.value.trim() || intent && !current)
+    submit.textContent = costLabel()
     $('footer span').textContent = [optionLabel(draft.aspectRatio), optionLabel(draft.resolution || draft.qualityProfile),
       draft.durationSeconds && draft.durationSeconds + ' 秒'].filter(Boolean).join(' · ')
   }
@@ -949,6 +1014,7 @@ export function mountCreation(root, { call, detail, preview, backToImage }) {
     describe(data.prompt)
   }
   function clear() {
+    discardCost()
     clearTimeout(tick)
     urls.forEach(url=>URL.revokeObjectURL(url))
     urls = []
@@ -1168,6 +1234,8 @@ export function mountCreation(root, { call, detail, preview, backToImage }) {
   $('form').onsubmit=async event=>{
     event.preventDefault()
     if (sending || submit.disabled || !active || !syncSpecs(true)) return
+    if (!estimate?.project || estimate.key !== JSON.stringify(costInput())) return requestCost()
+    const confirmed = estimate
     const serial=clear()
     $('.cr-name').textContent = draftTitle()
     intent=crypto.randomUUID()
@@ -1175,8 +1243,7 @@ export function mountCreation(root, { call, detail, preview, backToImage }) {
     check()
     message('正在准备任务',ref?'核对参考图与生成规格':'核对模型与生成规格',true)
     try {
-      const row=await call({action:'submit',intentId:intent,revision:model.revision,model:model.model,path:model.path,
-        prompt:prompt.value.trim(),...draft,...(ref?{reference:ref}:{})})
+      const row=await call({action:'submit',intentId:intent,...confirmed.input,expectedProject:confirmed.project})
       await update(row,serial)
     } catch {
       if (serial!==seq) return
@@ -1198,6 +1265,7 @@ export function mountCreation(root, { call, detail, preview, backToImage }) {
   }
   async function reload(refreshHistory = true) {
     const version=++catalogVersion
+    discardCost()
     loading = true
     check()
     if (refreshHistory) void history(true)
@@ -1279,6 +1347,7 @@ export function mountCreation(root, { call, detail, preview, backToImage }) {
     hide(leavingApp = false) {
       closeModels()
       releaseCovers()
+      discardCost()
       active=false
       ++rev
       ++catalogVersion
