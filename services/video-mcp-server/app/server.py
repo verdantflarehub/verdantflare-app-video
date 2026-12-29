@@ -223,7 +223,18 @@ class VideoServer(MCPServer):
                 return reply
             if name in {"video.create", "video.generate", "video.preflight"} and muse.selected(
                     arguments.get("route"), arguments.get("model")):
-                reply = _result(muse.unavailable())
+                host = getattr(self, "muse_host", None)
+                if host is not None and name in {"video.create", "video.generate"}:
+                    import sqlite3
+                    try:
+                        data = await asyncio.to_thread(
+                            host.create, "video", dict(arguments), tasks,
+                            lambda project: authorize(executor.client, project, require_write=True))
+                        return _result(data)
+                    except (ValueError, RuntimeError, OSError, sqlite3.Error, httpx.HTTPError):
+                        reply = _result({"error": {"code": "muse_submission_unconfirmed", "retryable": False}})
+                else:
+                    reply = _result(muse.unavailable())
                 reply.is_error = True
                 return reply
         base = ".".join(name.split(".")[:2])
